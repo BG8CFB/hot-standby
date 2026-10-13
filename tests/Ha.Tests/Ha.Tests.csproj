@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="coverlet.collector" Version="6.0.4" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Ha.Core\Ha.Core.csproj" />
+    <ProjectReference Include="..\..\src\Ha.Net\Ha.Net.csproj" />
+    <ProjectReference Include="..\..\src\Ha.Agent\Ha.Agent.csproj" />
+    <ProjectReference Include="..\..\src\Ha.Sync.Files\Ha.Sync.Files.csproj" />
+    <ProjectReference Include="..\..\src\Ha.Sync.SqlServer\Ha.Sync.SqlServer.csproj" />
+    <ProjectReference Include="..\..\src\Ha.Sync.MySql\Ha.Sync.MySql.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Ha.Sync.PostgreSql\Ha.Sync.PostgreSql.csproj" />
+  </ItemGroup>
+</Project>

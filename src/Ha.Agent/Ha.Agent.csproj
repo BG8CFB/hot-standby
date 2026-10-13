@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk.Worker">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UserSecretsId>dotnet-Ha.Agent-8aa9cc0d-1fd5-4230-ad57-c1b2ed1a109d</UserSecretsId>
+    <SelfContained>true</SelfContained>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>embedded</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.9" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.9" />
+    <PackageReference Include="System.IO.Pipes.AccessControl" Version="5.0.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Ha.Core\Ha.Core.csproj" />
+    <ProjectReference Include="..\Ha.Net\Ha.Net.csproj" />
+    <ProjectReference Include="..\Ha.Sync.Files\Ha.Sync.Files.csproj" />
+    <ProjectReference Include="..\Ha.Sync.MySql\Ha.Sync.MySql.csproj" />
+    <ProjectReference Include="..\Ha.Sync.SqlServer\Ha.Sync.SqlServer.csproj" />
+    <ProjectReference Include="..\Ha.Sync.PostgreSql\Ha.Sync.PostgreSql.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.9" />
+  </ItemGroup>
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
+      <_Parameter1>Ha.Tests</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+</Project>

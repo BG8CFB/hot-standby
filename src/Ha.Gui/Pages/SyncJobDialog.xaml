@@ -1,0 +1,286 @@
+<Window x:Class="Ha.Gui.Pages.SyncJobDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="添加同步任务" Height="700" Width="560"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize" ShowInTaskbar="False"
+        WindowStyle="ToolWindow">
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- 步骤指示 -->
+        <TextBlock Grid.Row="0" Text="选择同步类型" Style="{StaticResource H2}" Margin="0,0,0,10"/>
+
+        <!-- 三张大类型按钮 -->
+        <UniformGrid Grid.Row="1" Columns="3" Margin="0,0,0,14">
+            <Button x:Name="KindMySql" Click="Kind_Click" Cursor="Hand" Margin="0,0,8,0" Tag="MySql">
+                <Button.Template>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="White" CornerRadius="10" BorderThickness="2"
+                                BorderBrush="{StaticResource BrushLine}" Padding="14,12" Margin="0,0,6,0">
+                            <StackPanel HorizontalAlignment="Center">
+                                <TextBlock Text="🐬" FontSize="26" HorizontalAlignment="Center"/>
+                                <TextBlock Text="MySQL 数据库" FontSize="14" FontWeight="Bold"
+                                           Foreground="{StaticResource BrushText}" HorizontalAlignment="Center" Margin="0,6,0,0"/>
+                                <TextBlock Text="复制同步" FontSize="11" Foreground="{StaticResource BrushMuted}"
+                                           HorizontalAlignment="Center" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource BrushPrimary}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Button.Template>
+            </Button>
+            <Button x:Name="KindSqlServer" Click="Kind_Click" Cursor="Hand" Margin="0,0,8,0" Tag="SqlServer">
+                <Button.Template>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="White" CornerRadius="10" BorderThickness="2"
+                                BorderBrush="{StaticResource BrushLine}" Padding="14,12" Margin="0,0,6,0">
+                            <StackPanel HorizontalAlignment="Center">
+                                <TextBlock Text="🗂" FontSize="26" HorizontalAlignment="Center"/>
+                                <TextBlock Text="SQL Server" FontSize="14" FontWeight="Bold"
+                                           Foreground="{StaticResource BrushText}" HorizontalAlignment="Center" Margin="0,6,0,0"/>
+                                <TextBlock Text="备份/还原同步" FontSize="11" Foreground="{StaticResource BrushMuted}"
+                                           HorizontalAlignment="Center" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource BrushPrimary}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Button.Template>
+            </Button>
+            <Button x:Name="KindPostgreSql" Click="Kind_Click" Cursor="Hand" Margin="0,0,8,0" Tag="PostgreSql">
+                <Button.Template>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="White" CornerRadius="10" BorderThickness="2"
+                                BorderBrush="{StaticResource BrushLine}" Padding="14,12" Margin="0,0,6,0">
+                            <StackPanel HorizontalAlignment="Center">
+                                <TextBlock Text="🐘" FontSize="26" HorizontalAlignment="Center"/>
+                                <TextBlock Text="PostgreSQL" FontSize="14" FontWeight="Bold"
+                                           Foreground="{StaticResource BrushText}" HorizontalAlignment="Center" Margin="0,6,0,0"/>
+                                <TextBlock Text="流复制同步" FontSize="11" Foreground="{StaticResource BrushMuted}"
+                                           HorizontalAlignment="Center" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource BrushPrimary}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Button.Template>
+            </Button>
+            <Button x:Name="KindFiles" Click="Kind_Click" Cursor="Hand" Tag="Files">
+                <Button.Template>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="White" CornerRadius="10" BorderThickness="2"
+                                BorderBrush="{StaticResource BrushLine}" Padding="14,12">
+                            <StackPanel HorizontalAlignment="Center">
+                                <TextBlock Text="📁" FontSize="26" HorizontalAlignment="Center"/>
+                                <TextBlock Text="文件目录" FontSize="14" FontWeight="Bold"
+                                           Foreground="{StaticResource BrushText}" HorizontalAlignment="Center" Margin="0,6,0,0"/>
+                                <TextBlock Text="实时镜像" FontSize="11" Foreground="{StaticResource BrushMuted}"
+                                           HorizontalAlignment="Center" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource BrushPrimary}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Button.Template>
+            </Button>
+        </UniformGrid>
+
+        <!-- 分割线 -->
+        <Border Grid.Row="1" Height="1" Background="{StaticResource BrushLine}" Margin="0,0,0,2"/>
+
+        <!-- 动态表单宿主 -->
+        <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" Margin="0,10,0,0">
+            <StackPanel x:Name="FormHost">
+                <!-- 公共：任务名 -->
+                <TextBlock Text="任务名称" Style="{StaticResource Lbl}"/>
+                <TextBox x:Name="TbName" Style="{StaticResource TbIn}" Margin="0,0,0,12"/>
+
+                <!-- MySQL -->
+                <StackPanel x:Name="FormMySql" Visibility="Collapsed">
+                    <TextBlock Text="MySQL 主机" Style="{StaticResource Lbl}"/>
+                    <TextBox x:Name="MyHost" Style="{StaticResource TbIn}" Text="127.0.0.1" Margin="0,0,0,10"/>
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="12"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="端口" Style="{StaticResource Lbl}"/>
+                            <TextBox x:Name="MyPort" Style="{StaticResource TbIn}" Text="3306"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="用户名" Style="{StaticResource Lbl}"/>
+                            <TextBox x:Name="MyUser" Style="{StaticResource TbIn}" Text="repl"/>
+                        </StackPanel>
+                    </Grid>
+                    <TextBlock Text="密码" Style="{StaticResource Lbl}"/>
+                    <PasswordBox x:Name="MyPassword" Style="{StaticResource PbIn}" Margin="0,0,0,10"/>
+                    <TextBlock Text="root 密码（备节点接管时重置复制用）" Style="{StaticResource Lbl}"/>
+                    <PasswordBox x:Name="MyRootPassword" Style="{StaticResource PbIn}" Margin="0,0,0,10"/>
+                    <TextBlock Text="MySQL 安装 bin 目录（主备机相同）" Style="{StaticResource Lbl}"/>
+                    <TextBox x:Name="MyBinDir" Style="{StaticResource TbIn}"
+                             Text="C:\Program Files\MySQL\MySQL Server 8.0\bin" Margin="0,0,0,10"/>
+                </StackPanel>
+
+                <!-- SQL Server -->
+                <StackPanel x:Name="FormSqlServer" Visibility="Collapsed">
+                    <TextBlock Text="实例名（如 127.0.0.1\SQLEXPRESS）" Style="{StaticResource Lbl}"/>
+                    <TextBox x:Name="SqlInstance" Style="{StaticResource TbIn}" Text="127.0.0.1\SQLEXPRESS" Margin="0,0,0,10"/>
+                    <TextBlock Text="数据库名" Style="{StaticResource Lbl}"/>
+                    <TextBox x:Name="SqlDatabase" Style="{StaticResource TbIn}" Margin="0,0,0,10"/>
+                    <TextBlock Text="认证方式" Style="{StaticResource Lbl}"/>
+                    <ComboBox x:Name="SqlAuth" Style="{StaticResource CbIn}" Margin="0,0,0,10"
+                              SelectedIndex="1" SelectionChanged="SqlAuth_Changed">
+                        <ComboBoxItem Content="Windows 集成认证（推荐）"/>
+                        <ComboBoxItem Content="SQL Server 账号密码"/>
+                    </ComboBox>
+                    <StackPanel x:Name="SqlAccountPanel" Visibility="Visible">
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="12"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="用户名" Style="{StaticResource Lbl}"/>
+                                <TextBox x:Name="SqlUser" Style="{StaticResource TbIn}" Text="sa"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="密码" Style="{StaticResource Lbl}"/>
+                                <PasswordBox x:Name="SqlPassword" Style="{StaticResource PbIn}"/>
+                            </StackPanel>
+                        </Grid>
+                    </StackPanel>
+                    <TextBlock Text="备份目录（主节点生成备份，备节点还原）" Style="{StaticResource Lbl}"/>
+                    <TextBox x:Name="SqlBackupDir" Style="{StaticResource TbIn}"
+                             Text="C:\HotHA\sqlbackup" Margin="0,0,0,10"/>
+                </StackPanel>
+
+                <!-- 文件目录 -->
+                <StackPanel x:Name="FormFiles" Visibility="Collapsed">
+                    <TextBlock Text="源目录（主节点上的数据目录）" Style="{StaticResource Lbl}"/>
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="FileSource" Style="{StaticResource TbIn}" Text="C:\HotHA\data" TextChanged="FilesField_Changed"/>
+                        <Button x:Name="BtnBrowseSource" Grid.Column="1" Style="{StaticResource BtnOutline}" Content="浏览…"
+                                Click="BtnBrowseSource_Click" Margin="8,0,0,0" Padding="10,4"/>
+                    </Grid>
+                    <TextBlock Text="目标目录（备节点上的接收目录）" Style="{StaticResource Lbl}"/>
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="FileTarget" Style="{StaticResource TbIn}" Text="C:\HotHA\data" TextChanged="FilesField_Changed"/>
+                        <Button x:Name="BtnBrowseTarget" Grid.Column="1" Style="{StaticResource BtnOutline}" Content="浏览…"
+                                Click="BtnBrowseTarget_Click" Margin="8,0,0,0" Padding="10,4"/>
+                    </Grid>
+                    <TextBlock Text="排除规则（分号分隔，支持通配符，如 *.tmp;*.log）" Style="{StaticResource Lbl}"/>
+                    <TextBox x:Name="FileExclude" Style="{StaticResource TbIn}" Text="*.tmp;*.log" Margin="0,0,0,10"/>
+
+                    <!-- 限速与兜底扫描周期（对应引擎 FileSyncSettings：rateLimitMbps / ScanIntervalSec） -->
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="12"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="限速（Mbps，0 = 不限）" Style="{StaticResource Lbl}"/>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="FileRate" Style="{StaticResource TbIn}" Text="0" TextChanged="FilesField_Changed"/>
+                                <!-- 数值步进（WPF 无内建 NumericUpDown，TextBox+RepeatButton 组合等价实现） -->
+                                <StackPanel Grid.Column="1" Margin="4,0,0,0" Width="24">
+                                    <RepeatButton Content="▲" FontSize="7" Padding="0" Height="16" Click="FileRateUp_Click"/>
+                                    <RepeatButton Content="▼" FontSize="7" Padding="0" Height="16" Click="FileRateDown_Click"/>
+                                </StackPanel>
+                            </Grid>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="兜底扫描间隔（秒）" Style="{StaticResource Lbl}"/>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="FileScanInterval" Style="{StaticResource TbIn}" Text="300" TextChanged="FilesField_Changed"/>
+                                <StackPanel Grid.Column="1" Margin="4,0,0,0" Width="24">
+                                    <RepeatButton Content="▲" FontSize="7" Padding="0" Height="16" Click="FileScanIntervalUp_Click"/>
+                                    <RepeatButton Content="▼" FontSize="7" Padding="0" Height="16" Click="FileScanIntervalDown_Click"/>
+                                </StackPanel>
+                            </Grid>
+                        </StackPanel>
+                    </Grid>
+                    <CheckBox x:Name="ChkVerifyChecksum" Style="{StaticResource ChkTxt}" Margin="0,0,0,10"
+                              Content="校验和核对（同步后比对源/目标文件哈希，占用少量 CPU，防静默损坏）"/>
+                </StackPanel>
+
+                <!-- PostgreSQL -->
+                <StackPanel x:Name="FormPostgreSql" Visibility="Collapsed">
+                    <TextBlock Text="PostgreSQL 主机" Style="{StaticResource Lbl}"/>
+                    <TextBox x:Name="PgHost" Style="{StaticResource TbIn}" Text="127.0.0.1" Margin="0,0,0,10"/>
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="12"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="端口" Style="{StaticResource Lbl}"/>
+                            <TextBox x:Name="PgPort" Style="{StaticResource TbIn}" Text="5432"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="用户名" Style="{StaticResource Lbl}"/>
+                            <TextBox x:Name="PgUser" Style="{StaticResource TbIn}" Text="postgres"/>
+                        </StackPanel>
+                    </Grid>
+                    <TextBlock Text="密码" Style="{StaticResource Lbl}"/>
+                    <PasswordBox x:Name="PgPassword" Style="{StaticResource PbIn}" Margin="0,0,0,10"/>
+                    <TextBlock Text="复制槽名称（主备机一致）" Style="{StaticResource Lbl}"/>
+                    <TextBox x:Name="PgSlot" Style="{StaticResource TbIn}" Text="hotha_slot" Margin="0,0,0,10"/>
+                    <TextBlock Text="PostgreSQL bin 目录（含 pg_basebackup/pg_ctl，主备机相同；留空自动探测）" Style="{StaticResource Lbl}"/>
+                    <TextBox x:Name="PgBinDir" Style="{StaticResource TbIn}" Margin="0,0,0,10"/>
+                </StackPanel>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- 底部按钮 -->
+        <Grid Grid.Row="3" Margin="0,14,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock x:Name="HintText" Grid.Column="0" Text="" FontSize="12" Foreground="{StaticResource BrushWarn}"
+                       VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,12,0"/>
+            <Button Grid.Column="1" Style="{StaticResource BtnGhost}" Content="取消" Click="BtnCancel_Click" Margin="0,0,8,0"/>
+            <Button x:Name="BtnOk" Grid.Column="2" Style="{StaticResource BtnPrimary}" Content="添加任务" Click="BtnOk_Click" IsEnabled="False"/>
+        </Grid>
+    </Grid>
+</Window>

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project>
+  <!-- HotHA 发布配置：单文件 EXE（self-contained），目标 net10.0-windows x64
+       发布命令：dotnet publish src/Ha.Agent -c Release -r win-x64
+       产出：bin\Release\net10.0-windows\win-x64\publish\ 下的独立 exe -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <SelfContained>true</SelfContained>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <PublishTrimmed>false</PublishTrimmed>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
+    <DebugType>embedded</DebugType>
+    <!-- 版本号唯一事实源 = 仓库根 Directory.Build.props（若本文件被 csproj 导入，不得在此覆盖版本，防止再漂移） -->
+    <Company>HotHA Project</Company>
+    <Product>HotHA 双机热备</Product>
+    <Description>HotHA Windows 双机热备：虚拟IP漂移 + 数据库同步 + 文件同步</Description>
+    <Copyright>Open Source</Copyright>
+  </PropertyGroup>
+</Project>

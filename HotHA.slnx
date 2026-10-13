@@ -1,0 +1,16 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Ha.Agent/Ha.Agent.csproj" />
+    <Project Path="src/Ha.Cli/Ha.Cli.csproj" />
+    <Project Path="src/Ha.Core/Ha.Core.csproj" />
+    <Project Path="src/Ha.Gui/Ha.Gui.csproj" />
+    <Project Path="src/Ha.Net/Ha.Net.csproj" />
+    <Project Path="src/Ha.Sync.Files/Ha.Sync.Files.csproj" />
+    <Project Path="src/Ha.Sync.MySql/Ha.Sync.MySql.csproj" />
+    <Project Path="src/Ha.Sync.PostgreSql/Ha.Sync.PostgreSql.csproj" />
+    <Project Path="src/Ha.Sync.SqlServer/Ha.Sync.SqlServer.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Ha.Tests/Ha.Tests.csproj" />
+  </Folder>
+</Solution>

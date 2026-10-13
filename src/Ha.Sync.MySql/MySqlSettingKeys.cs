@@ -1,0 +1,100 @@
+namespace Ha.Sync.MySql;
+
+/// <summary>
+/// MySQL 同步任务 Settings 键约定（唯一权威定义，UI/文档以此为准）。
+/// 设计模型：主备各自守护「本机」MySQL 实例（默认 localhost:3306），
+/// Settings 描述「本机实例连接信息」+「对端实例地址」，复制流量走对端 IP。
+/// </summary>
+public static class MySqlSettingKeys
+{
+    /// <summary>本机 MySQL 地址（默认 localhost，主备各填各的本地实例）。</summary>
+    public const string Host = "Host";
+
+    /// <summary>本机 MySQL 端口（默认 3306）。</summary>
+    public const string Port = "Port";
+
+    /// <summary>对端 MySQL 地址（复制连接目标；缺省与 Host 同值）。</summary>
+    public const string PeerHost = "PeerHost";
+
+    /// <summary>对端 MySQL 端口（缺省与本机 Port 同值）。</summary>
+    public const string PeerPort = "PeerPort";
+
+    /// <summary>复制账号（需 REPLICATION SLAVE 权限，两机共用同一账号密码）。</summary>
+    public const string User = "User";
+
+    /// <summary>复制账号密码。绝不写入日志。</summary>
+    public const string Password = "Password";
+
+    /// <summary>本机管理员（root）密码：执行 CHANGE REPLICATION/SET GLOBAL 需要管理员连接。</summary>
+    public const string RootPassword = "RootPassword";
+
+    /// <summary>管理员用户名（缺省 root）。</summary>
+    public const string AdminUser = "AdminUser";
+
+    /// <summary>MySQL 客户端工具目录（含 mysqldump.exe / mysql.exe），缺省从 PATH 查找。</summary>
+    public const string BinDir = "BinDir";
+
+    /// <summary>本机 server_id（缺省用本机 IP 末段自动生成）。</summary>
+    public const string ServerId = "ServerId";
+
+    /// <summary>对端 server_id（缺省用对端 IP 末段自动生成；两机必须不同）。</summary>
+    public const string PeerServerId = "PeerServerId";
+
+    /// <summary>要同步的数据库列表（逗号分隔，如 "appdb,userdb"）；缺省=全部数据库）。</summary>
+    public const string Databases = "Databases";
+
+    public const int DefaultPort = 3306;
+}
+
+/// <summary>从 SyncJobDefinition.Settings 解析出的强类型配置。密码仅存在内存，禁止 ToString/日志输出。</summary>
+internal sealed class MySqlJobSettings
+{
+    public string Host { get; init; } = "localhost";
+    public int Port { get; init; } = MySqlSettingKeys.DefaultPort;
+    public string PeerHost { get; init; } = "localhost";
+    public int PeerPort { get; init; } = MySqlSettingKeys.DefaultPort;
+    public string User { get; init; } = "repl";
+    public string Password { get; init; } = "";
+    public string AdminUser { get; init; } = "root";
+    public string RootPassword { get; init; } = "";
+    public string? BinDir { get; init; }
+    public uint? ServerId { get; init; }
+    public uint? PeerServerId { get; init; }
+    /// <summary>解析后的库名列表（已去空白、去空项）；空列表 = 全库。</summary>
+    public IReadOnlyList<string> Databases { get; init; } = Array.Empty<string>();
+
+    /// <summary>对端地址：PeerHost 显式填写优先，缺省回落 SyncRuntime.PeerAddress（心跳地址），再缺省与 Host 同值。</summary>
+    public string EffectivePeerHost(string? runtimePeerAddress) =>
+        PeerHost != "localhost" ? PeerHost
+            : !string.IsNullOrWhiteSpace(runtimePeerAddress) ? runtimePeerAddress!
+            : Host;
+
+    public static MySqlJobSettings From(IDictionary<string, string> s) => new()
+    {
+        Host = Get(s, MySqlSettingKeys.Host, "localhost"),
+        Port = GetInt(s, MySqlSettingKeys.Port, MySqlSettingKeys.DefaultPort),
+        PeerHost = Get(s, MySqlSettingKeys.PeerHost, "localhost"),
+        PeerPort = GetInt(s, MySqlSettingKeys.PeerPort, GetInt(s, MySqlSettingKeys.Port, MySqlSettingKeys.DefaultPort)),
+        User = Get(s, MySqlSettingKeys.User, "repl"),
+        Password = Get(s, MySqlSettingKeys.Password, ""),
+        AdminUser = Get(s, MySqlSettingKeys.AdminUser, "root"),
+        RootPassword = Get(s, MySqlSettingKeys.RootPassword, ""),
+        BinDir = GetOrNull(s, MySqlSettingKeys.BinDir),
+        ServerId = GetUInt(s, MySqlSettingKeys.ServerId),
+        PeerServerId = GetUInt(s, MySqlSettingKeys.PeerServerId),
+        Databases = Get(s, MySqlSettingKeys.Databases, "")
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
+    };
+
+    private static string Get(IDictionary<string, string> s, string key, string def) =>
+        s.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v) ? v.Trim() : def;
+
+    private static string? GetOrNull(IDictionary<string, string> s, string key) =>
+        s.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v) ? v.Trim() : null;
+
+    private static int GetInt(IDictionary<string, string> s, string key, int def) =>
+        int.TryParse(Get(s, key, ""), out var n) && n > 0 && n <= 65535 ? n : def;
+
+    private static uint? GetUInt(IDictionary<string, string> s, string key) =>
+        uint.TryParse(Get(s, key, ""), out var n) && n > 0 ? n : null;
+}

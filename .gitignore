@@ -1,0 +1,15 @@
+# 构建产物
+bin/
+obj/
+dist/
+*.user
+
+# IDE
+.vs/
+.vscode/
+.idea/
+
+# 临时
+.ai_temp/
+*.tmp
+*.log

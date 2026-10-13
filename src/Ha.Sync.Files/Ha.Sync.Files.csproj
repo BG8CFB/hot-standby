@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Ha.Core\Ha.Core.csproj" />
+    <!-- Ha.Net：HTTP 传输通道的增强能力接口（分块限速流式推送/SHA256/目录递归删除）在此定义，
+         文件同步 Provider 按能力检测使用；依赖方向为高层同步模块→低层网络模块，不构成环。 -->
+    <ProjectReference Include="..\Ha.Net\Ha.Net.csproj" />
+  </ItemGroup>
+
+</Project>

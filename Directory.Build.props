@@ -1,0 +1,20 @@
+﻿<Project>
+  <!-- 仓库级版本唯一事实源（MSBuild 父目录下全部项目自动生效，含测试/工具）。
+       iscc 打包时由 build/publish-all.cmd 读取本 Version 传 /DMyAppVersion，禁止在安装器/README/csproj 重复硬编码。
+       本文件必须保存为 UTF-8（带 BOM），供 publish-all.cmd 的 PowerShell XML 解析按 UTF-8 读取。 -->
+  <PropertyGroup>
+    <Version>1.3.0</Version>
+    <AssemblyVersion>1.3.0.0</AssemblyVersion>
+    <FileVersion>1.3.0.0</FileVersion>
+    <Company>HotHA Project</Company>
+    <Product>HotHA 双机热备</Product>
+    <Copyright>Open Source (MIT)</Copyright>
+    <Description>HotHA Windows 双机热备：虚拟IP漂移 + 数据库同步 + 文件同步</Description>
+  </PropertyGroup>
+  <!-- 测试可见 internal 成员（仓库级统一声明，避免各 csproj 重复）：
+       Ha.Tests 需触发 Provider 的 internal EventSink.Warn/Error、断言 Ha.Core/Alerter 的级别门，
+       这些成员不对外公开是刻意的（EventSink 只允许 Provider 内部发布，防止宿主绕过限频直接刷事件）。 -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="Ha.Tests" />
+  </ItemGroup>
+</Project>
