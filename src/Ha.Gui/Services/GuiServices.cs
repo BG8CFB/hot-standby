@@ -53,6 +53,7 @@ public static class Zh
     {
         "Running" => "运行中",
         "Stopped" => "已停止",
+        "PendingPair" => "待配对",
         "Paused" => "已暂停",
         "Starting" => "启动中",
         "Stopping" => "停止中",
@@ -86,9 +87,36 @@ public static class Zh
         "sqlserver" => "SQL Server",
         _ => kind ?? "未知"
     };
+
+    /// <summary>切换归因（FailoverReason 枚举名字符串）转中文；空/未知原样返回（向前兼容新增枚举）。</summary>
+    public static string FailoverReason(string? r) => r switch
+    {
+        null or "" => "切换",
+        "StartupNegotiation" => "启动协商",
+        "HeartbeatTimeout" => "心跳超时",
+        "WeakArbitration" => "弱仲裁接管",
+        "WitnessArbitration" => "见证仲裁接管",
+        "ManualCommand" => "手动倒换",
+        "ForceCommand" => "强制接管",
+        "AutoFailback" => "自动回切",
+        "PeerDirected" => "对端指令",
+        "DualPrimaryResolution" => "双主收敛",
+        _ => r
+    };
 }
 
 /// <summary>GUI 侧管道调用的安全包装：所有方法吞异常并返回结果 + 中文错误说明，绝不让 UI 崩溃。</summary>
+/// <summary>
+/// Dictionary 取值兜底：net48/net462 无 CollectionExtensions.GetValueOrDefault，且兼容层
+/// 不能加同名扩展（net10 上与系统扩展产生 CS0121 歧义），故按程序集内 helper 落地。
+/// fallback 缺省 ""：对既有调用点（行填充/插值/IsNullOrWhiteSpace）与 null 语义等价。
+/// </summary>
+internal static class DictVal
+{
+    public static string Get(IReadOnlyDictionary<string, string> dict, string key, string fallback = "") =>
+        dict.TryGetValue(key, out var v) && v is not null ? v : fallback;
+}
+
 public static class GuiPipe
 {
     /// <summary>状态快照。ok=false 时 err 为中文原因。超时 2s：这是 2s 轮询路径，超时必须小于轮询间隔，避免 UI 线程排队堆积。</summary>
@@ -123,10 +151,10 @@ public static class GuiPipe
             if (resp is not { Ok: true, ProbeResult: not null }) return null;
             return resp.ProbeResult.Select(r => new PortRow
             {
-                Proto = r.GetValueOrDefault("proto", ""),
-                Port = r.GetValueOrDefault("port", ""),
-                Status = r.GetValueOrDefault("status", ""),
-                Owner = r.GetValueOrDefault("owner", "")
+                Proto = DictVal.Get(r, "proto"),
+                Port = DictVal.Get(r, "port"),
+                Status = DictVal.Get(r, "status"),
+                Owner = DictVal.Get(r, "owner")
             }).ToList();
         }
         catch { return null; }
@@ -145,11 +173,11 @@ public static class GuiPipe
             if (resp is not { Ok: true, ProbeResult: not null }) return null;
             return resp.ProbeResult.Select(r => new DbRow
             {
-                Kind = r.GetValueOrDefault("kind", ""),
-                Name = r.GetValueOrDefault("name", ""),
-                Port = r.GetValueOrDefault("port", ""),
-                Version = r.GetValueOrDefault("version", ""),
-                Source = r.GetValueOrDefault("source", "")
+                Kind = DictVal.Get(r, "kind"),
+                Name = DictVal.Get(r, "name"),
+                Port = DictVal.Get(r, "port"),
+                Version = DictVal.Get(r, "version"),
+                Source = DictVal.Get(r, "source")
             }).ToList();
         }
         catch { return null; }
@@ -173,6 +201,20 @@ public static class GuiPipe
     }
     public sealed record PortRow(string Proto = "", string Port = "", string Status = "", string Owner = "");
     public sealed record DbRow(string Kind = "", string Name = "", string Port = "", string Version = "", string Source = "");
+
+    /// <summary>签发一次性配对码（op=pair.code；应答 Error 字段承载码原文，diag.collect 复用先例）。
+    /// 服务未运行返回 ok=false——配对端点也随服务走，此时应引导用户用「导出配置文件」离线方式。</summary>
+    public static (bool Ok, string Code, string Err) PairCode()
+    {
+        try
+        {
+            var resp = ControlClient.CallAsync(new ControlRequest { Op = "pair.code" }, 6000).GetAwaiter().GetResult();
+            return resp is { Ok: true, Error: not null and not "" }
+                ? (true, resp.Error, "")
+                : (false, "", resp?.Error ?? "服务拒绝签发配对码");
+        }
+        catch (Exception ex) { return (false, "", Friendly(ex)); }
+    }
 
     /// <summary>保存配置并让服务热加载（服务未运行时 ok=false 但配置已落盘）。</summary>
     public static (bool Ok, string Err) SaveConfig(ClusterConfig cfg)
@@ -216,21 +258,26 @@ public static class GuiPipe
         catch (Exception ex) { return (false, Friendly(ex)); }
     }
 
+    /// <summary>手动切换超时预算（毫秒）。文案秒数由此常量换算，禁止单独改数字造成文案漂移。</summary>
+    public const int FailoverTimeoutMs = 150_000;
+
     /// <summary>手动切换（主备倒换）。
-    /// 超时预算（审计缺陷 C5）：服务端链路 = 对端升主命令 15s + 对端追平等待（WaitBuilt 10s +
-    /// CatchUp 30s）+ 本机停服务与解绑 VIP——15s 管道超时会在慢但正常的倒换上误报失败而倒换仍在
-    /// 后台完成（状态界面随后自相矛盾）。预算对齐 CLI 的 60s 再加追平余量 = 120s；
-    /// 超时文案明示「可能仍在后台进行」。</summary>
+    /// 超时预算（审计缺陷 C5）：服务端链路 = 对端升主命令 60s（覆盖其内部 WaitBuilt 10s +
+    /// CatchUp 30s + 升主余量）+ 本机观测对端更高 epoch（≈5s）+ 本机降级（逐个停受控服务，
+    /// 每个 ≤30s 超时 + 解绑 VIP）——预算须覆盖该最坏和 = 150s（CLI DoFailover 同步对齐）；
+    /// 超时文案明示「可能仍在后台进行」。
+    /// 注意超时异常形态：ControlClient 经 CancelAfter 到点取消，实际抛 OperationCanceledException
+    /// （TaskCanceledException 为其子类），TimeoutException 仅按其类注释契约防御性兼收。</summary>
     public static (bool Ok, string Err) Failover()
     {
         try
         {
-            var resp = ControlClient.CallAsync(new ControlRequest { Op = "failover" }, 120_000).GetAwaiter().GetResult();
+            var resp = ControlClient.CallAsync(new ControlRequest { Op = "failover" }, FailoverTimeoutMs).GetAwaiter().GetResult();
             return resp is { Ok: true } ? (true, "") : (false, resp?.Error ?? "切换被服务拒绝");
         }
-        catch (TimeoutException)
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
         {
-            return (false, "切换等待超时（120 秒）。倒换可能仍在后台进行，请稍后查看主页状态，勿重复点击。");
+            return (false, $"切换等待超时（{FailoverTimeoutMs / 1000} 秒）。倒换可能仍在后台进行，请稍后查看主页状态，勿重复点击。");
         }
         catch (Exception ex) { return (false, Friendly(ex)); }
     }
@@ -246,6 +293,142 @@ public static class GuiPipe
             return (false, new(), resp?.Error ?? "服务返回错误");
         }
         catch (Exception ex) { return (false, new(), Friendly(ex)); }
+    }
+
+    /// <summary>强制本机升主（Op=takeover，人工兜底）。引擎侧
+    /// 拒绝「对端心跳仍在线」的强制接管（防脑裂责任在操作者），错误原样透出供确认框展示。
+    /// 服务端链路：对端存活检查 + 副本未就绪告警 + TakeoverAsync（WaitBuilt 10s + CatchUp 30s）→ 预算 60s。</summary>
+    public static (bool Ok, string Err) Takeover()
+    {
+        try
+        {
+            var resp = ControlClient.CallAsync(new ControlRequest { Op = "takeover" }, 60_000).GetAwaiter().GetResult();
+            return resp is { Ok: true } ? (true, "") : (false, resp?.Error ?? "强制接管被服务拒绝");
+        }
+        catch (Exception ex) { return (false, Friendly(ex)); }
+    }
+
+    /// <summary>手动切换（force=true：回切偏差校验被阻断后，操作者确认强制倒换）。</summary>
+    public static (bool Ok, string Err) Failover(bool force)
+    {
+        try
+        {
+            var resp = ControlClient.CallAsync(new ControlRequest { Op = "failover", Force = force }, FailoverTimeoutMs)
+                .GetAwaiter().GetResult();
+            return resp is { Ok: true } ? (true, "") : (false, resp?.Error ?? "切换被服务拒绝");
+        }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+        {
+            return (false, $"切换等待超时（{FailoverTimeoutMs / 1000} 秒）。倒换可能仍在后台进行，请稍后查看主页状态，勿重复点击。");
+        }
+        catch (Exception ex) { return (false, Friendly(ex)); }
+    }
+
+    /// <summary>数据源选择（Op=elect.source：本机声明为权威端升主 + 全部任务全量重推覆盖对端。
+    /// 后端要求对端心跳离线（在线场景应走手动倒换），拒绝原因原样透出供弹窗展示。
+    /// 重推链路长，预算 60s 与 CLI DoElectSource 对齐；超时明示「可能仍在后台进行」）。</summary>
+    public static (bool Ok, string Err) ElectSource()
+    {
+        try
+        {
+            var resp = ControlClient.CallAsync(new ControlRequest { Op = "elect.source" }, 60_000).GetAwaiter().GetResult();
+            return resp is { Ok: true } ? (true, "") : (false, resp?.Error ?? "操作被服务拒绝");
+        }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+        {
+            return (false, "数据源选择等待超时（60 秒）。全量重推可能仍在后台进行，请稍后在首页查看各任务状态。");
+        }
+        catch (Exception ex) { return (false, Friendly(ex)); }
+    }
+
+    /// <summary>暂停单个任务（per-JobId；数据菜单「完全镜像▶暂停」）。</summary>
+    public static (bool Ok, string Err) PauseSync(string jobId) => SyncOp("pause", jobId);
+
+    /// <summary>恢复单个任务（per-JobId；数据菜单「完全镜像▶恢复」）。</summary>
+    public static (bool Ok, string Err) ResumeSync(string jobId) => SyncOp("resume", jobId);
+
+    private static (bool Ok, string Err) SyncOp(string op, string jobId)
+    {
+        try
+        {
+            var resp = ControlClient.CallAsync(new ControlRequest { Op = op, JobId = jobId }, 10_000).GetAwaiter().GetResult();
+            return resp is { Ok: true } ? (true, "") : (false, resp?.Error ?? "操作被服务拒绝");
+        }
+        catch (Exception ex) { return (false, Friendly(ex)); }
+    }
+
+    /// <summary>单任务完全镜像（op=job.resync；R3 语义：对端该任务数据将被覆盖，调用前必须用户确认）。
+    /// 服务端链路：reconcile 立即重推（大库可达小时级）在后台进行，应答只表达「已启动」→ 预算 15s。</summary>
+    public static (bool Ok, string Err) ResyncJob(string jobId)
+    {
+        try
+        {
+            var resp = ControlClient.CallAsync(new ControlRequest { Op = "job.resync", JobId = jobId }, 15_000).GetAwaiter().GetResult();
+            return resp is { Ok: true } ? (true, "") : (false, resp?.Error ?? "完全镜像被服务拒绝");
+        }
+        catch (Exception ex) { return (false, Friendly(ex)); }
+    }
+
+    /// <summary>启动手动校验（op=job.verify；异步执行，结果经事件日志透出到在线消息）。</summary>
+    public static (bool Ok, string Err) VerifyJob(string jobId)
+    {
+        try
+        {
+            var resp = ControlClient.CallAsync(new ControlRequest { Op = "job.verify", JobId = jobId }, 6_000).GetAwaiter().GetResult();
+            return resp is { Ok: true } ? (true, "") : (false, resp?.Error ?? "校验启动被服务拒绝");
+        }
+        catch (Exception ex) { return (false, Friendly(ex)); }
+    }
+
+    /// <summary>停止手动校验（op=job.verify.stop）。</summary>
+    public static (bool Ok, string Err) VerifyJobStop()
+    {
+        try
+        {
+            var resp = ControlClient.CallAsync(new ControlRequest { Op = "job.verify.stop" }, 6_000).GetAwaiter().GetResult();
+            return resp is { Ok: true } ? (true, "") : (false, resp?.Error ?? "停止校验被服务拒绝");
+        }
+        catch (Exception ex) { return (false, Friendly(ex)); }
+    }
+
+    /// <summary>备机侧协调接管（op=takeover.guarded）。服务端链路 = 对端降级命令 60s
+    /// + 观测窗 ≤10s + 带守卫接管（WaitBuilt 10s + CatchUp 30s + 升主停服务）→ 预算与手动切换同档 150s。</summary>
+    public static (bool Ok, string Err) GuardedTakeover()
+    {
+        try
+        {
+            var resp = ControlClient.CallAsync(new ControlRequest { Op = "takeover.guarded" }, FailoverTimeoutMs)
+                .GetAwaiter().GetResult();
+            return resp is { Ok: true } ? (true, "") : (false, resp?.Error ?? "接管被服务拒绝");
+        }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+        {
+            return (false, $"接管等待超时（{FailoverTimeoutMs / 1000} 秒）。接管可能仍在后台进行，请稍后查看主页状态，勿重复点击。");
+        }
+        catch (Exception ex) { return (false, Friendly(ex)); }
+    }
+
+    /// <summary>清除本机集群配置（op=config.clear；R3：调用前必须两段确认）。停引擎 + 删 cluster.json/node-state.json。</summary>
+    public static (bool Ok, string Err) ClearConfig()
+    {
+        try
+        {
+            var resp = ControlClient.CallAsync(new ControlRequest { Op = "config.clear" }, 15_000).GetAwaiter().GetResult();
+            return resp is { Ok: true } ? (true, "") : (false, resp?.Error ?? "清除配置被服务拒绝");
+        }
+        catch (Exception ex) { return (false, Friendly(ex)); }
+    }
+
+    /// <summary>资源监控快照（op=stats；2s 轮询路径，预算与状态轮询对齐）。</summary>
+    public static (bool Ok, ResourceStatsDto? Stats, string Err) GetStats()
+    {
+        try
+        {
+            var resp = ControlClient.CallAsync(new ControlRequest { Op = "stats" }, 2000).GetAwaiter().GetResult();
+            if (resp is { Ok: true, Stats: not null }) return (true, resp.Stats, "");
+            return (false, null, resp?.Error ?? "服务返回错误");
+        }
+        catch (Exception ex) { return (false, null, Friendly(ex)); }
     }
 
     /// <summary>管道异常 → 面向网管的中文提示。</summary>
@@ -346,7 +529,9 @@ public static class NetProbe
         catch { return -1; }
     }
 
-    /// <summary>本地端口探测兜底（服务未运行时向导预检用；UDP/TCP 试绑定+netstat 找占用者）。</summary>
+    /// <summary>本地端口探测兜底（服务未运行时向导预检用）。
+    /// netstat 行匹配先行、试绑定降为兜底：UDP 试绑定绑的是通配 0.0.0.0，Windows 允许
+    /// 通配与特定地址共存绑定——已有人监听时试绑仍成功，报「空闲」是假阴性（见 ControlServer 同款修复）。</summary>
     public static List<GuiPipe.PortRow> LocalPortProbe(int heartbeatPort, int transferPort)
     {
         var rows = new List<GuiPipe.PortRow>();
@@ -357,6 +542,9 @@ public static class NetProbe
 
     private static GuiPipe.PortRow ProbeOne(string proto, int port)
     {
+        var owner = GetPortOwner(proto, port);
+        if (owner is not null)
+            return new GuiPipe.PortRow(proto, port.ToString(), "occupied", owner);
         try
         {
             if (proto == "UDP")
@@ -370,128 +558,47 @@ public static class NetProbe
         }
         catch
         {
-            var owner = "?";
-            try
+            return new GuiPipe.PortRow(proto, port.ToString(), "occupied",
+                "未知进程（试绑定被拒但 netstat 未见监听，可能是权限不足）");
+        }
+    }
+
+    /// <summary>netstat 找端口监听行，返回 "PID x（进程名）"；null=未见监听。
+    /// UDP 行 4 列（无状态列）、TCP 行 5 列（含 LISTENING），末列均为 PID。
+    /// PID 4 = http.sys 内核监听：HttpListener 型服务端口由内核代理、进程归属不可见，
+    /// 标注形态供调用方区分，勿当普通 System 进程冲突处理。</summary>
+    private static string? GetPortOwner(string proto, int port)
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("netstat", $"-ano -p {proto.ToLowerInvariant()}")
+            { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true };
+            using var p = System.Diagnostics.Process.Start(psi)!;
+            var output = p.StandardOutput.ReadToEnd();
+            p.WaitForExit(5000);
+            foreach (var line in output.Split('\n'))
             {
-                var psi = new System.Diagnostics.ProcessStartInfo("netstat", $"-ano -p {proto.ToLowerInvariant()}")
-                { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true };
-                using var p = System.Diagnostics.Process.Start(psi)!;
-                var output = p.StandardOutput.ReadToEnd();
-                p.WaitForExit(4000);
-                foreach (var line in output.Split('\n'))
+                if (!line.Contains($":{port} ")) continue;
+                var parts = line.Trim().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                var minCols = proto.Equals("UDP", StringComparison.OrdinalIgnoreCase) ? 4 : 5;
+                if (parts.Length >= minCols && int.TryParse(parts[^1], out var pid))
                 {
-                    if (!line.Contains($":{port} ")) continue;
-                    var parts = line.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                    if (parts.Length >= 5 && int.TryParse(parts[^1], out var pid))
-                    {
-                        var name = "?";
-                        try { name = System.Diagnostics.Process.GetProcessById(pid).ProcessName; } catch { }
-                        owner = $"PID {pid}（{name}）";
-                        break;
-                    }
+                    if (pid == 4)
+                        return "PID 4（http.sys 内核监听：HttpListener 服务端口属正常形态，netsh http show servicestate 可查注册方）";
+                    var name = "?";
+                    try { name = System.Diagnostics.Process.GetProcessById(pid).ProcessName; } catch { }
+                    return $"PID {pid}（{name}）";
                 }
             }
-            catch { }
-            return new GuiPipe.PortRow(proto, port.ToString(), "occupied", owner);
+            return null;
         }
+        catch { return null; }
     }
 
     public static bool IsIPv4(string text) =>
         System.Net.IPAddress.TryParse(text, out var ip) &&
         ip.AddressFamily == AddressFamily.InterNetwork &&
         text.Split('.').Length == 4;
-
-    /// <summary>
-    /// 对端时间偏差探测：GET http://{ip}:{port}/hotha/info 读 serverTimeUtc（与引擎 CheckTimeSkewAsync 同协议同 Token）。
-    /// 返回 ok=false 时 err 为中文原因（对端未装 HotHA / 传输端口不通 / Token 不符等）。同步阻塞（含 5s HTTP 超时），调用方应放 Task.Run。
-    /// </summary>
-    public static (bool Ok, double SkewSeconds, string Err) PeerTimeSkew(string ip, int port = 5391)
-    {
-        try
-        {
-            // Token 与引擎同源解析（HOTHA_TOKEN > 配置目录 token.txt > 生成）：两节点配对后共享同一 Token，
-            // 本机 Token 即对端 Token；绝不回落公开默认值（那等于拆掉对端鉴权，会被 401 拒收）
-            var token = NodeStateStore.GetOrCreateToken().Token;
-            using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(5) };
-            using var req = new System.Net.Http.HttpRequestMessage(
-                System.Net.Http.HttpMethod.Get, $"http://{ip}:{port}/hotha/info");
-            req.Headers.Add("X-HotHA-Token", token);
-            var t0 = DateTime.UtcNow;
-            using var resp = http.Send(req);
-            if (!resp.IsSuccessStatusCode)
-                return (false, 0, $"对端 HTTP 状态 {(int)resp.StatusCode}（Token 不符或版本过旧）");
-            using var doc = System.Text.Json.JsonDocument.Parse(resp.Content.ReadAsStream());
-            if (!doc.RootElement.TryGetProperty("serverTimeUtc", out var el))
-                return (false, 0, "对端响应缺少 serverTimeUtc 字段");
-            var peerTime = el.GetDateTime();
-            var rtt = DateTime.UtcNow - t0;
-            // 与引擎一致：偏差 = 对端时间 - 本地时间，扣单程 RTT 一半（告警精度足够）
-            var skew = peerTime - (t0 + TimeSpan.FromTicks(rtt.Ticks / 2));
-            return (true, skew.TotalSeconds, "");
-        }
-        catch (TimeoutException) { return (false, 0, "对端 5 秒内未响应"); }
-        // HttpClient 同步超时实际抛 TaskCanceledException（OperationCanceledException 派生），单列避免英文原文案
-        catch (OperationCanceledException) { return (false, 0, "对端 5 秒内未响应"); }
-        catch (Exception ex) { return (false, 0, ex.Message); }
-    }
-
-    /// <summary>本地路径所在盘剩余空间（GB）。known=false 表示路径非本地盘（网络路径/无法解析），由调用方决定提示方式。</summary>
-    public static (bool Known, double FreeGb, string Root) LocalDriveFreeGb(string path)
-    {
-        try
-        {
-            if (string.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path) || path.StartsWith(@"\\"))
-                return (false, 0, "");
-            var root = Path.GetPathRoot(Path.GetFullPath(path))!;
-            var di = new DriveInfo(root);
-            return (true, di.TotalFreeSpace / 1024.0 / 1024 / 1024, root);
-        }
-        catch { return (false, 0, ""); }
-    }
-}
-
-/// <summary>对端配置导出：把本机视角的配置镜像成对端视角（Self/Peer 互换、角色取反）。</summary>
-public static class PeerConfigExporter
-{
-    /// <summary>生成对端机器使用的等价配置。两台机器各跑一次向导、或对端直接导入此文件，结果一致。</summary>
-    public static ClusterConfig BuildPeer(ClusterConfig cfg)
-    {
-        var local = cfg.Self;
-        var peer = cfg.Peer;
-        return new ClusterConfig
-        {
-            Version = cfg.Version,
-            Name = cfg.Name,
-            // 对端的"自己"= 本机的对端节点描述；地址语义互换
-            Self = new NodeInfo
-            {
-                Name = peer.Name,
-                LocalAddress = peer.LocalAddress,
-                PeerAddress = local.LocalAddress,
-                HeartbeatPort = peer.HeartbeatPort
-            },
-            Peer = new NodeInfo
-            {
-                Name = local.Name,
-                LocalAddress = local.LocalAddress,
-                PeerAddress = peer.LocalAddress,
-                HeartbeatPort = local.HeartbeatPort
-            },
-            PreferPrimary = !cfg.PreferPrimary,
-            Heartbeat = cfg.Heartbeat,
-            Vip = cfg.Vip,
-            GuardedServices = new List<string>(cfg.GuardedServices),
-            SyncJobs = cfg.SyncJobs.Select(j => new SyncJobDefinition
-            {
-                Id = j.Id,
-                Kind = j.Kind,
-                Name = j.Name,
-                Enabled = j.Enabled,
-                Settings = new Dictionary<string, string>(j.Settings),
-                WaitForCatchUpOnFailover = j.WaitForCatchUpOnFailover
-            }).ToList()
-        };
-    }
 }
 
 /// <summary>GUI 本地事件（管道不可用时的日志兜底 + 界面操作留痕）。线程安全。</summary>

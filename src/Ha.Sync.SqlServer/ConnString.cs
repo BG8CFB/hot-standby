@@ -51,7 +51,7 @@ public static class ConnString
 
         if (string.IsNullOrWhiteSpace(instance))
             return peerHost;
-        var inst = instance.Trim();
+        var inst = instance!.Trim(); // net4x 引用程序集无 NotNullWhen 注解，守卫后需显式断言（下同）
 
         if (inst is "." or "(local)" or "(localhost)" or "localhost")
             return peerHost;

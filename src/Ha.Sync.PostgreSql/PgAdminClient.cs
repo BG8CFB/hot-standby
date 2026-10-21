@@ -37,14 +37,15 @@ internal sealed class PgAdminClient : IAsyncDisposable, IDisposable
     public async Task<string?> ExecuteScalarAsync(string sql, CancellationToken ct)
     {
         await EnsureOpenAsync(ct);
-        await using var cmd = new NpgsqlCommand(sql, _conn!);
+        // Npgsql 8（net4x 轨）的 NpgsqlCommand 未实现 IAsyncDisposable，两轨统一同步释放
+        using var cmd = new NpgsqlCommand(sql, _conn!);
         return await cmd.ExecuteScalarAsync(ct) is { } v ? v.ToString() : null;
     }
 
     public async Task ExecuteAsync(string sql, CancellationToken ct)
     {
         await EnsureOpenAsync(ct);
-        await using var cmd = new NpgsqlCommand(sql, _conn!);
+        using var cmd = new NpgsqlCommand(sql, _conn!);
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
@@ -52,7 +53,7 @@ internal sealed class PgAdminClient : IAsyncDisposable, IDisposable
     public async Task<Dictionary<string, string>?> QuerySingleRowAsync(string sql, CancellationToken ct)
     {
         await EnsureOpenAsync(ct);
-        await using var cmd = new NpgsqlCommand(sql, _conn!);
+        using var cmd = new NpgsqlCommand(sql, _conn!);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         if (!await reader.ReadAsync(ct)) return null;
         var row = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -104,7 +105,7 @@ internal sealed class PgAdminClient : IAsyncDisposable, IDisposable
     public async Task<string?> ShowAsync(string name, CancellationToken ct)
     {
         await EnsureOpenAsync(ct);
-        await using var cmd = new NpgsqlCommand($"SHOW {name}", _conn!);
+        using var cmd = new NpgsqlCommand($"SHOW {name}", _conn!);
         var v = await cmd.ExecuteScalarAsync(ct);
         return v?.ToString();
     }

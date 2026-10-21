@@ -1,3 +1,5 @@
+using Ha.Core.Support;
+
 namespace Ha.Sync.MySql;
 
 /// <summary>
@@ -43,6 +45,15 @@ public static class MySqlSettingKeys
     /// <summary>要同步的数据库列表（逗号分隔，如 "appdb,userdb"）；缺省=全部数据库）。</summary>
     public const string Databases = "Databases";
 
+    /// <summary>复制源地址（CHANGE ... SOURCE_HOST 用，即「备库 MySQL 视角」能解析的地址）。
+    /// 缺省与 PeerHost 同值。何时需要显式填写：MySQL 跑在容器/NAT 后而 Agent 在宿主机时，
+    /// Agent 可用的对端地址（如 127.0.0.1+映射端口）在备库实例内不可达、甚至指向备库自身
+    ///（单机双容器实测：IO 线程连到自己 → server_id 相同被拒）。常规双机部署无需填写。</summary>
+    public const string ReplicationSourceHost = "ReplicationSourceHost";
+
+    /// <summary>复制源端口（备库视角；缺省与 PeerPort 同值）。容器部署对内端口与宿主映射端口不同时填写。</summary>
+    public const string ReplicationSourcePort = "ReplicationSourcePort";
+
     public const int DefaultPort = 3306;
 }
 
@@ -62,6 +73,12 @@ internal sealed class MySqlJobSettings
     public uint? PeerServerId { get; init; }
     /// <summary>解析后的库名列表（已去空白、去空项）；空列表 = 全库。</summary>
     public IReadOnlyList<string> Databases { get; init; } = Array.Empty<string>();
+
+    /// <summary>复制源地址（备库视角）；null=沿用 PeerHost。语义见 MySqlSettingKeys.ReplicationSourceHost。</summary>
+    public string? ReplicationSourceHost { get; init; }
+
+    /// <summary>复制源端口（备库视角）；null=沿用 PeerPort。</summary>
+    public int? ReplicationSourcePort { get; init; }
 
     /// <summary>对端地址：PeerHost 显式填写优先，缺省回落 SyncRuntime.PeerAddress（心跳地址），再缺省与 Host 同值。</summary>
     public string EffectivePeerHost(string? runtimePeerAddress) =>
@@ -83,7 +100,11 @@ internal sealed class MySqlJobSettings
         ServerId = GetUInt(s, MySqlSettingKeys.ServerId),
         PeerServerId = GetUInt(s, MySqlSettingKeys.PeerServerId),
         Databases = Get(s, MySqlSettingKeys.Databases, "")
-            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
+            .SplitTrim(','),
+        ReplicationSourceHost = GetOrNull(s, MySqlSettingKeys.ReplicationSourceHost),
+        ReplicationSourcePort = GetInt(s, MySqlSettingKeys.ReplicationSourcePort, 0) > 0
+            ? GetInt(s, MySqlSettingKeys.ReplicationSourcePort, 0)
+            : null,
     };
 
     private static string Get(IDictionary<string, string> s, string key, string def) =>

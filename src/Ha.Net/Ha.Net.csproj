@@ -1,11 +1,16 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFrameworks>net10.0-windows;net48;net462</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <CodePages>true</CodePages>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Ha.Core\Ha.Core.csproj" />
+    <!-- HttpClient 在 net4x 属 System.Net.Http.dll（不在 SDK 默认引用集，需显式引用）；
+         HttpListener 在 System.dll，两轨均内置 -->
+    <Reference Include="System.Net.Http" Condition="'$(TargetFramework)' != 'net10.0-windows'" />
+    <!-- GetFromJsonAsync 等 JSON-over-HTTP 便捷 API：8.0.x 仍带 net462 目标组，三轨同源可用 -->
+    <PackageReference Include="System.Net.Http.Json" Version="8.0.1" />
   </ItemGroup>
 </Project>

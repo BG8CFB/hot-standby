@@ -1,20 +1,16 @@
 <Project Sdk="Microsoft.NET.Sdk.Worker">
   <PropertyGroup>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFrameworks>net10.0-windows;net48;net462</TargetFrameworks>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UserSecretsId>dotnet-Ha.Agent-8aa9cc0d-1fd5-4230-ad57-c1b2ed1a109d</UserSecretsId>
-    <SelfContained>true</SelfContained>
-    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
-    <PublishSingleFile>true</PublishSingleFile>
-    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
-    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <!-- 单文件/自包含/RID 属性移至 publish-all.cmd 按轨传入：多目标下常驻会连带 net4x 轨强制 RID，
+         令 net462 无法产出 x86；dotnet build 阶段不需要这些发布属性 -->
     <DebugType>embedded</DebugType>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.9" />
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.9" />
-    <PackageReference Include="System.IO.Pipes.AccessControl" Version="5.0.0" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Ha.Core\Ha.Core.csproj" />
@@ -25,7 +21,12 @@
     <ProjectReference Include="..\Ha.Sync.PostgreSql\Ha.Sync.PostgreSql.csproj" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.9" />
+    <!-- ServiceController：net10 走 NuGet 包；net4x 用框架内置 System.ServiceProcess.dll -->
+  <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.9" Condition="'$(TargetFramework)' == 'net10.0-windows'" />
+  <Reference Include="System.ServiceProcess" Condition="'$(TargetFramework)' != 'net10.0-windows'" />
+  <!-- WMI（ServiceGuard 三段式停止的 PID 查询）：net10 走 NuGet 包；net4x 用框架 System.Management.dll（与 Ha.Gui 同款双轨） -->
+  <PackageReference Include="System.Management" Version="10.0.0" Condition="'$(TargetFramework)' == 'net10.0-windows'" />
+  <Reference Include="System.Management" Condition="'$(TargetFramework)' != 'net10.0-windows'" />
   </ItemGroup>
   <ItemGroup>
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">

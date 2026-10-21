@@ -52,7 +52,9 @@ public class FailbackPolicyTests
         Assert.True(fb.IsAutoEffective(vip)); // 归一仍放行（新字段优先）——文档声明以 Policy 为准
     }
 
-    // ---------- T4: DecidePrimary 收敛 ----------
+    // ---------- T4: DecidePrimary 收敛（直测引擎真实实现：internal + InternalsVisibleTo） ----------
+    // 此前测试侧用「逐字复制的镜像」测纯逻辑，引擎改动时镜像会漂移成测替身——已删除，
+    // 改为直接调用 ClusterEngine.DecidePrimary（引擎侧该方法已由 private 改 internal）。
 
     [Theory]
     [InlineData("NODE-A", "NODE-B", true)]   // 互斥：A prefer → A 主
@@ -62,8 +64,8 @@ public class FailbackPolicyTests
     public void DecidePrimary_Mutex_AlwaysExactlyOne(string self, string peer, bool selfPrefer)
     {
         // 互斥配置（向导保证）：self prefer 与 peer prefer 相反 → 恰好一方 true
-        var mePrimary = DecidePrimaryForTest(self, selfPrefer, peer);
-        var peerPrimary = DecidePrimaryForTest(peer, !selfPrefer, self);
+        var mePrimary = ClusterEngine.DecidePrimary(self, selfPrefer, peer);
+        var peerPrimary = ClusterEngine.DecidePrimary(peer, !selfPrefer, self);
         Assert.True(mePrimary != peerPrimary, $"互斥分歧: {self}={mePrimary} {peer}={peerPrimary}");
         Assert.True(mePrimary == selfPrefer, "互斥时 prefer=true 方必须胜");
     }
@@ -75,21 +77,27 @@ public class FailbackPolicyTests
         // 各自都返回 true（引擎侧无法本地判明）。此场景的收敛不靠 DecidePrimary，
         // 而靠两层既有兜底：① 在任者优先（NegotiateAsync v2：对端 Role=Primary 即让位）
         // ② 双主冲突 Epoch 仲裁（OnPeerHeartbeat）。本用例固化该契约：
-        var a = DecidePrimaryForTest("NODE-A", true, "NODE-B");
-        var b = DecidePrimaryForTest("NODE-B", true, "NODE-A");
+        var a = ClusterEngine.DecidePrimary("NODE-A", true, "NODE-B");
+        var b = ClusterEngine.DecidePrimary("NODE-B", true, "NODE-A");
         Assert.True(a && b, "双 true 时两侧均自认主（预期，靠在任者规则收敛）");
         // 互斥正常配置不受影响：
-        var a2 = DecidePrimaryForTest("NODE-A", true, "NODE-B");
-        var b2 = DecidePrimaryForTest("NODE-B", false, "NODE-A");
+        var a2 = ClusterEngine.DecidePrimary("NODE-A", true, "NODE-B");
+        var b2 = ClusterEngine.DecidePrimary("NODE-B", false, "NODE-A");
         Assert.True(a2 && !b2, "互斥配置恰好一方主");
     }
 
-    // 复制引擎的 DecidePrimary 纯逻辑（private static；镜像必须与引擎逐字同语义，引擎改动须同步此处）
-    private static bool DecidePrimaryForTest(string selfName, bool selfPrefer, string peerName)
+    [Fact]
+    public void DecidePrimary_DoubleFalse_BothDefer_DocumentedNoLocalRescue()
     {
-        var peerPrefer = !selfPrefer; // 互斥假设
-        if (selfPrefer != peerPrefer) return selfPrefer;
-        return string.Compare(selfName, peerName, StringComparison.Ordinal) < 0;
+        // 诚实边界（与上方双 true 用例同款披露）：心跳协议不携带对端 prefer，引擎本地无法判明
+        // 「对端也不想做主」——双 false 异常配置下两侧 DecidePrimary 各自返回 false。
+        // 与双 true 不同（有在任者优先 + Epoch 仲裁两层自动收敛），双 false 没有自动收敛层：
+        // 两侧都待命、服务中断，直至人工纠正配置或一侧宕机触发接管——因此向导端必须保证
+        // prefer 互斥（上方互斥矩阵用例即守护该契约）。本用例固化真实行为，防止未来误以为
+        // 名字序平局在此生效而悄悄改变契约：
+        var a = ClusterEngine.DecidePrimary("NODE-A", false, "NODE-B");
+        var b = ClusterEngine.DecidePrimary("NODE-B", false, "NODE-A");
+        Assert.False(a || b, $"双 false 时两侧均应自认备（实际: NODE-A={a} NODE-B={b}）——本地信息不可判明，无自动收敛层");
     }
 
     // ---------- T3: Manual 语义（引擎循环不自动回切——以配置对象语义固化） ----------

@@ -1,12 +1,13 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFrameworks>net10.0-windows;net48;net462</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- 2.6.2 自带 net462/471/48/netstandard2.0 目标组，三轨同版本，无需条件 -->
     <PackageReference Include="MySqlConnector" Version="2.6.2" />
   </ItemGroup>
 

@@ -65,4 +65,39 @@ public class PairingTokenTests : IDisposable
         var (adopted2, _) = NodeStateStore.AdoptPairingToken("   ");
         Assert.False(adopted2);
     }
+
+    /// <summary>地址语义回归（复核发现的部署级缺陷）：引擎以 Peer.PeerAddress 为对端可达地址
+    /// （心跳发送/来源白名单/对端命令/Transfer 目标，ClusterEngine 10 处消费）。
+    /// 向导曾按镜像约定写 Peer.PeerAddress=本机 IP → 真实双机心跳发给自己、白名单拒真对端；
+    /// 单测/e2e 全用 127.0.0.1 故结构性无法发现。本用例以可区分的 IP 锁死字段语义。</summary>
+    [Fact]
+    public void BuildPeer地址语义_导出配置的对端地址指向本机()
+    {
+        var cfgA = new Ha.Core.Models.ClusterConfig
+        {
+            Self = new Ha.Core.Models.NodeInfo { Name = "A", LocalAddress = "10.1.1.11", PeerAddress = "10.1.1.22" },
+            Peer = new Ha.Core.Models.NodeInfo { Name = "B", LocalAddress = "10.1.1.22", PeerAddress = "10.1.1.22" }
+        };
+        var cfgB = PeerConfigExporter.BuildPeer(cfgA);
+
+        // B 机配置：Self 是 B 自己（本机地址 22），Peer 是 A——引擎发送目标必须是 A 的地址
+        Assert.Equal("10.1.1.22", cfgB.Self.LocalAddress);
+        Assert.Equal("10.1.1.11", cfgB.Self.PeerAddress);
+        Assert.Equal("10.1.1.11", cfgB.Peer.PeerAddress); // 引擎消费字段：心跳/命令/传输目标
+        Assert.Equal("10.1.1.11", cfgB.Peer.LocalAddress);
+    }
+
+    /// <summary>旧镜像约定写出的 cluster.json（Peer.PeerAddress=本机 IP）经 BuildPeer 也能得到引擎可用的对端配置：
+    /// Peer.PeerAddress 取 Self.LocalAddress（本机真实地址），与旧新两种写法都兼容。</summary>
+    [Fact]
+    public void BuildPeer兼容旧镜像约定_仍导出正确对端地址()
+    {
+        var legacyA = new Ha.Core.Models.ClusterConfig
+        {
+            Self = new Ha.Core.Models.NodeInfo { Name = "A", LocalAddress = "10.1.1.11", PeerAddress = "10.1.1.22" },
+            Peer = new Ha.Core.Models.NodeInfo { Name = "B", LocalAddress = "10.1.1.22", PeerAddress = "10.1.1.11" } // 旧约定：PeerAddress=本机
+        };
+        var cfgB = PeerConfigExporter.BuildPeer(legacyA);
+        Assert.Equal("10.1.1.11", cfgB.Peer.PeerAddress); // 修复点：不再继承旧值 10.1.1.22（那是 B 自己）
+    }
 }

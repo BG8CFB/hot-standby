@@ -249,8 +249,8 @@ public class MySqlSqlTextTests
         Assert.Contains("--single-transaction", args);
         Assert.Contains("--result-file=C:\\tmp\\seed.sql", args);
         Assert.Equal("--databases", args[^3]);
-        Assert.Equal("`appdb`", args[^2]);
-        Assert.Equal("`user_db`", args[^1]);
+        Assert.Equal("appdb", args[^2]);   // CLI 参数原样直传：反引号是 SQL 语法，mysqldump 会当库名一部分（e2e 实测 1049）
+        Assert.Equal("user_db", args[^1]);
         Assert.DoesNotContain("--master-data=2", args);
         Assert.DoesNotContain(args, a => a.Contains("password", StringComparison.OrdinalIgnoreCase));
     }
@@ -488,5 +488,55 @@ public class MySqlSqlTextTests
     {
         var id = SqlText.SuggestServerId("not-an-ip");
         Assert.True(id >= 1000, $"随机 server_id 应 >=1000，实际 {id}");
+    }
+
+    // ---- 升主自带复制账号（Hyper-V 矩阵实测缺陷：方向翻转后新主缺 repl 账号）----
+
+    [Theory]
+    // 授权词实测（8.0.46 实机）：REPLICATION REPLICA 并非合法权限名（1064），全系用 REPLICATION SLAVE
+    [InlineData("8.0.46", "GRANT REPLICATION SLAVE")]
+    [InlineData("8.4.0", "GRANT REPLICATION SLAVE")]
+    [InlineData("8.0.22", "GRANT REPLICATION SLAVE")]
+    [InlineData("5.7.44", "GRANT REPLICATION SLAVE")]
+    public void BuildEnsureReplicationUser_IdempotentAndVersionedGrant(string ver, string grant)
+    {
+        var sql = SqlText.BuildEnsureReplicationUser(MySqlVersion.Parse(ver), "repl", "P'w\\d");
+        Assert.Contains("CREATE USER IF NOT EXISTS 'repl'@'%' IDENTIFIED BY 'P''w\\\\d'", sql);
+        Assert.Contains(grant, sql);
+        Assert.Contains("ON *.* TO 'repl'@'%'", sql);
+        Assert.EndsWith("FLUSH PRIVILEGES", sql);
+    }
+
+    /// <summary>PromoteAsync 真实行为（经 MySqlAdminClient.ExecOverride 假执行，含版本探测）：
+    /// 升主时必须发出「确保复制账号」语句——这是方向翻转后备机重挂的认证前提
+    /// （Hyper-V 矩阵实测：缺它则副本永挂不上、回切被接管守卫永久阻断）。</summary>
+    [Fact]
+    public async Task Promote_EnsuresReplicationUserLocally()
+    {
+        var job = new Ha.Core.Models.SyncJobDefinition { Id = "myw-1", Kind = Ha.Core.Models.SyncKind.MySql, Name = "myw" };
+        job.Settings[Ha.Sync.MySql.MySqlSettingKeys.Host] = "127.0.0.1";
+        job.Settings[Ha.Sync.MySql.MySqlSettingKeys.User] = "repl";
+        job.Settings[Ha.Sync.MySql.MySqlSettingKeys.Password] = "pw123";
+        var executed = new List<string>();
+        Ha.Sync.MySql.MySqlAdminClient.ExecOverride = (sql, ct) =>
+        {
+            lock (executed) executed.Add(sql);
+            return Task.FromResult<object?>(sql.Contains("SELECT VERSION()") ? "8.0.46" : 0);
+        };
+        Ha.Sync.MySql.MySqlAdminClient.QueryRowsOverride = (sql, ct) =>
+            Task.FromResult(new List<Ha.Sync.MySql.MySqlRow>()); // SHOW REPLICA STATUS 无行=未配置复制（幂等跳过停复制步骤）
+        try
+        {
+            var provider = new Ha.Sync.MySql.MySqlSyncProvider();
+            var err = await provider.PromoteAsync(job);
+            Assert.Null(err);
+            lock (executed)
+            {
+                Assert.Contains(executed, s => s.Contains("CREATE USER IF NOT EXISTS 'repl'@'%'")
+                                            && s.Contains("GRANT REPLICATION SLAVE ON *.* TO 'repl'@'%'"));
+                Assert.Contains(executed, s => s.Contains("CREATE USER IF NOT EXISTS") && s.Contains("'pw123'"));
+            }
+        }
+        finally { Ha.Sync.MySql.MySqlAdminClient.ExecOverride = null; Ha.Sync.MySql.MySqlAdminClient.QueryRowsOverride = null; }
     }
 }

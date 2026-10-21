@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
+using Ha.Core.Support;
 
 namespace Ha.Sync.MySql;
 
@@ -88,24 +89,42 @@ public static class SqlText
     private static readonly string[] SystemDatabases =
         { "mysql", "information_schema", "performance_schema", "sys" };
 
-    private static bool IsIdentifierChar(char c) => char.IsAsciiLetterOrDigit(c) || c == '_' || c == '$';
+    private static bool IsIdentifierChar(char c) => CharCompat.IsAsciiLetterOrDigit(c) || c == '_' || c == '$';
 
-    /// <summary>校验并反引号包裹标识符（库名）。非法字符（引号/分号/空格/横杠等）抛 ArgumentException——宁拒勿险；≥U+4E00 的 CJK 库名放行。</summary>
-    public static string QuoteIdentifier(string name)
+    /// <summary>校验标识符（库名）白名单：非法字符（引号/分号/空格/横杠等）抛 ArgumentException——
+    /// 宁拒勿险；≥U+4E00 的 CJK 库名放行。校验通过返回原名（CLI 参数直传用：无 shell 参与时
+    /// 反引号会被 mysqldump 当作库名的一部分，e2e 实测 1049 Unknown database）。</summary>
+    public static string ValidateIdentifier(string name)
     {
         if (string.IsNullOrWhiteSpace(name) || name.Length > 64)
             throw new ArgumentException($"非法的 MySQL 标识符: '{name}'", nameof(name));
         foreach (var c in name)
             if (!IsIdentifierChar(c) && c < 0x4E00)
                 throw new ArgumentException($"非法的 MySQL 标识符: '{name}'", nameof(name));
-        return $"`{name}`";
+        return name;
     }
+
+    /// <summary>校验并反引号包裹标识符（库名），用于 SQL 文本内拼接（CLI 参数一律用 ValidateIdentifier）。</summary>
+    public static string QuoteIdentifier(string name) => $"`{ValidateIdentifier(name)}`";
 
     /// <summary>单引号字符串字面量转义（反斜杠与单引号双写）。</summary>
     public static string EscapeLiteral(string value) => "'" + (value ?? "").Replace("\\", "\\\\").Replace("'", "''") + "'";
 
     /// <summary>CHANGE 命令内字段前缀：8.0.23+ 用 SOURCE_，旧版用 MASTER_。</summary>
     public static string SourceKeyword(MySqlVersion v) => v.UsesReplicaSyntax ? "SOURCE" : "MASTER";
+
+    /// <summary>
+    /// 构造「确保本机存在复制账号」（升主路径执行；Hyper-V 双 VM 矩阵实测缺陷）：
+    /// 备机的 mysql 系统库独立初始化、初始种子只导业务库 → 方向翻转后新主上没有 repl 账号，
+    /// 原主降级重挂 CHANGE REPLICATION 时认证失败 → 副本永挂不上 → 接管前置守卫永久阻断回切。
+    /// 幂等（CREATE USER IF NOT EXISTS）；授权词实测（8.0.46 实机验证）：GRANT 权限名在 5.7~8.x
+    /// 全系仍是 REPLICATION SLAVE——8.0.23 的 REPLICA 改名只覆盖复制命令/状态（CHANGE REPLICATION
+    /// SOURCE / SHOW REPLICA STATUS 等），并未引入权限别名，写 REPLICATION REPLICA 直接 1064 语法错。
+    /// 文本含密码，禁止入日志。
+    /// </summary>
+    public static string BuildEnsureReplicationUser(MySqlVersion v, string user, string password) =>
+        $"CREATE USER IF NOT EXISTS {EscapeLiteral(user)}@'%' IDENTIFIED BY {EscapeLiteral(password)}; "
+        + $"GRANT REPLICATION SLAVE ON *.* TO {EscapeLiteral(user)}@'%'; FLUSH PRIVILEGES";
 
     /// <summary>
     /// 构造 CHANGE REPLICATION SOURCE TO / CHANGE MASTER TO（在从库侧执行）。
@@ -188,7 +207,7 @@ public static class SqlText
             $"--result-file={outputFile}",
             "--databases",
         };
-        args.AddRange(databases.Select(QuoteIdentifier));
+        args.AddRange(databases.Select(ValidateIdentifier));
         return args;
     }
 
@@ -247,11 +266,11 @@ public static class SqlText
     {
         if (string.IsNullOrWhiteSpace(gtidSet)) return 0;
         long total = 0;
-        foreach (var seg in gtidSet.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        foreach (var seg in gtidSet!.SplitTrim(','))
         {
             var colon = seg.IndexOf(':');
             if (colon <= 0 || colon == seg.Length - 1) continue; // 非 "<uuid>:<区间>" 形态跳过
-            foreach (var iv in seg[(colon + 1)..].Split(':', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            foreach (var iv in seg[(colon + 1)..].SplitTrim(':'))
             {
                 var dash = iv.IndexOf('-');
                 if (dash < 0)
@@ -314,7 +333,7 @@ public static class SqlText
         var parts = (ipAddress ?? "").Split('.');
         if (parts.Length == 4 && int.TryParse(parts[3], out var last) && last > 0)
             return (uint)last;
-        return (uint)Random.Shared.Next(1000, int.MaxValue);
+        return (uint)CryptoCompat.Shared.Next(1000, int.MaxValue);
     }
 
     private static bool IsYes(string? v) => string.Equals(v, "Yes", StringComparison.OrdinalIgnoreCase);

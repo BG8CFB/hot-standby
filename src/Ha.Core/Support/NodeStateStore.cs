@@ -67,11 +67,11 @@ public static class NodeStateStore
                 // 长度门槛过滤半截/损坏文件（原子写保证正常文件要么完整要么不存在，此为双保险）
                 if (existing.Length >= 32) return (existing, false);
             }
-            var token = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+            var token = HexCompat.ToHexString(CryptoCompat.SecureRandomBytes(32));
             Directory.CreateDirectory(ConfigDir);
             var tmp = TokenPath + ".tmp";
             File.WriteAllText(tmp, token);
-            File.Move(tmp, TokenPath, overwrite: true);
+            FileCompat.MoveWithOverwrite(tmp, TokenPath);
             return (token, true);
         }
         catch
@@ -81,7 +81,7 @@ public static class NodeStateStore
             var t = Volatile.Read(ref _ephemeralToken);
             if (t is null)
             {
-                t = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+                t = HexCompat.ToHexString(CryptoCompat.SecureRandomBytes(32));
                 Interlocked.CompareExchange(ref _ephemeralToken, t, null);
                 t = _ephemeralToken;
             }
@@ -112,7 +112,7 @@ public static class NodeStateStore
             Directory.CreateDirectory(ConfigDir);
             var tmp = TokenPath + ".tmp";
             File.WriteAllText(tmp, pairingToken.Trim());
-            File.Move(tmp, TokenPath, overwrite: true);
+            FileCompat.MoveWithOverwrite(tmp, TokenPath);
             return (true, null);
         }
         catch
@@ -144,7 +144,7 @@ public static class NodeStateStore
             Directory.CreateDirectory(dir);
             var tmp = StatePath + ".tmp";
             File.WriteAllText(tmp, JsonSerializer.Serialize(state, JsonOpts));
-            File.Move(tmp, StatePath, overwrite: true);
+            FileCompat.MoveWithOverwrite(tmp, StatePath);
         }
         catch
         {

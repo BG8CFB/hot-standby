@@ -43,4 +43,31 @@ public static class SettingsKeys
 
     /// <summary>同步滞后告警阈值（秒），默认 300。主/备侧 LagSeconds 超过即写告警事件（限频 5 分钟），供 Alerter 告警链消费。</summary>
     public const string LagWarnSec = "LagWarnSec";
+
+    /// <summary>
+    /// 推送到对端的带宽上限（MB/s，十进制）。0=不限速（默认）。种子分片与日志 .trn 推送统一过令牌桶
+    /// （任务书§5.1 资源限额；审计缺陷 C15）。限速导致滞后增大时界面如实显示滞后量并按 LagWarnSec 告警，
+    /// 绝不为追赶进度自动突破限额。
+    /// </summary>
+    public const string MaxMBPerSec = "MaxMBPerSec";
+
+    /// <summary>
+    /// 初始全量种子的备份分片数（STRIPE，1~64），默认 1。分片=分批推送与暂停/恢复/断点续传的粒度边界；
+    /// 大库建议 4~8（SQL Server 自动均衡各片大小）。
+    /// </summary>
+    public const string StripeCount = "StripeCount";
+
+    /// <summary>
+    /// 初始全量同步的低峰时间窗 "HH:mm-HH:mm"（本机本地时间，支持跨零点，如 22:00-06:00）；留空=不限时间。
+    /// 窗口外不启动种子（引擎每 60s 重试，窗口开启后自动开始）；已开始的种子不因窗口结束而中止。
+    /// 命名与文件同步模块的 InitialSyncWindow 对齐。
+    /// </summary>
+    public const string InitialSyncWindow = "InitialSyncWindow";
+
+    /// <summary>
+    /// "false"/"0" = 关闭服务器级登录名同步（默认开启）。开启时主侧把 SQL 认证登录名（SID+密码哈希）
+    /// 与 Windows 登录/组脚本化重建到对端 master（审计缺陷 C17），接管后应用方可登录；
+    /// 范围与限制见 LoginSync 类注释（msdb 作业/链接服务器不覆盖）。
+    /// </summary>
+    public const string SyncLogins = "SyncLogins";
 }

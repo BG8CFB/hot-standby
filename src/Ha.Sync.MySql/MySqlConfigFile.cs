@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.RegularExpressions;
+using Ha.Core.Support;
 
 namespace Ha.Sync.MySql;
 
@@ -24,7 +25,7 @@ internal static class MySqlConfigFile
     /// </summary>
     public static string? TryPersistServerId(MySqlAdminClient admin, uint serverId, string? binDir, CancellationToken ct)
     {
-        if (!OperatingSystem.IsWindows())
+        if (!OsCompat.IsWindows())
             return $"自动持久化仅支持 Windows；请手工在 MySQL 配置文件 [mysqld] 段设置 server-id={serverId} 并重启 MySQL";
 
         foreach (var ini in LocateIniCandidates(admin, binDir, ct))
@@ -107,13 +108,13 @@ internal static class MySqlConfigFile
             if (p is not null)
             {
                 var output = p.StandardOutput.ReadToEnd();
-                if (!p.WaitForExit(15000)) try { p.Kill(entireProcessTree: true); } catch { /* 已退出 */ }
+                if (!p.WaitForExit(15000)) try { ProcessCompat.KillEntireProcessTree(p); } catch { /* 已退出 */ }
 
                 var m = Regex.Match(output,
                     @"Default options are read from the following files in the given order:\s*\r?\n\s*(?<files>[^\r\n]+)");
                 if (m.Success)
                 {
-                    foreach (var tok in m.Groups["files"].Value.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    foreach (var tok in m.Groups["files"].Value.SplitTrim(' '))
                     {
                         if (Directory.Exists(tok))
                         {

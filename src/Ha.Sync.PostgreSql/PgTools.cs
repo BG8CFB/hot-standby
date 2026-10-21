@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using Ha.Core.Support;
 
 namespace Ha.Sync.PostgreSql;
 
@@ -14,7 +15,7 @@ public static class PgTools
     /// <summary>找 exe 全路径；找不到返回 null（调用方给中文指引：填 Settings["binDir"]）。</summary>
     public static string? Find(string exeName, string? binDir)
     {
-        var name = OperatingSystem.IsWindows() && !exeName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+        var name = OsCompat.IsWindows() && !exeName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
             ? exeName + ".exe"
             : exeName;
 
@@ -57,7 +58,7 @@ public static class PgTools
     private static bool TryFindOnPath(string exe, out string? found)
     {
         var path = Environment.GetEnvironmentVariable("PATH") ?? "";
-        foreach (var dir in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        foreach (var dir in path.SplitTrim(Path.PathSeparator))
         {
             try
             {
@@ -74,27 +75,33 @@ public static class PgTools
     /// 运行 pg 工具（pg_basebackup / pg_rewind / pg_ctl）。
     /// 密码经 PGPASSWORD 环境变量传入（不出现在命令行与日志）。
     /// 返回 (exitCode, stderr 摘要)。超时或取消时杀进程树并返回错误；pg_basebackup 默认 4h、其余 10min。
+    /// detachOutput：用于会孵化常驻子进程的命令（pg_ctl start 拉起 postgres）。重定向时 postgres
+    /// 继承管道写端且不关闭，ReadToEndAsync 等 EOF 永不返回，只能靠超时兜底（实测死等 10min）；
+    /// detach 模式不建管道、pg_ctl 自身退出即返回，错误看 -l 指定的 server.log。
     /// </summary>
     public static async Task<(int ExitCode, string Error)> RunAsync(
         string exePath, IReadOnlyList<string> args, string password,
-        CancellationToken ct, int timeoutSeconds = 600)
+        CancellationToken ct, int timeoutSeconds = 600, bool detachOutput = false)
     {
         var psi = new ProcessStartInfo
         {
             FileName = exePath,
-            RedirectStandardOutput = true, // 必须吃掉 stdout（pg_basebackup -P 的进度表），防管道塞死
-            RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8,
         };
-        foreach (var a in args) psi.ArgumentList.Add(a);
+        if (!detachOutput)
+        {
+            psi.RedirectStandardOutput = true; // 必须吃掉 stdout（pg_basebackup -P 的进度表），防管道塞死
+            psi.RedirectStandardError = true;
+            psi.StandardOutputEncoding = Encoding.UTF8;
+            psi.StandardErrorEncoding = Encoding.UTF8;
+        }
+        ProcessCompat.SetArguments(psi, args);
         psi.Environment["PGPASSWORD"] = password ?? ""; // 不落在命令行/日志
 
         using var proc = new Process { StartInfo = psi };
         if (!proc.Start()) return (-1, "进程启动失败");
-        if (OperatingSystem.IsWindows())
+        if (OsCompat.IsWindows())
         {
             try { proc.PriorityClass = ProcessPriorityClass.BelowNormal; }
             catch { /* 权限不足或已退出时忽略 */ }
@@ -102,8 +109,8 @@ public static class PgTools
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
         linked.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
-        var errTask = proc.StandardError.ReadToEndAsync(linked.Token);
-        var outTask = proc.StandardOutput.ReadToEndAsync(linked.Token);
+        Task<string>? errTask = detachOutput ? null : proc.StandardError.ReadToEndAsync(linked.Token);
+        Task<string>? outTask = detachOutput ? null : proc.StandardOutput.ReadToEndAsync(linked.Token);
         try
         {
             await proc.WaitForExitAsync(linked.Token);
@@ -118,8 +125,8 @@ public static class PgTools
             if (!proc.HasExited) TryKill(proc);
         }
 
-        var stderr = await SafeAwait(errTask);
-        await SafeAwait(outTask);
+        var stderr = errTask is not null ? await SafeAwait(errTask) : "";
+        if (outTask is not null) await SafeAwait(outTask);
         return (proc.ExitCode, Truncate(stderr.Trim(), 2000));
     }
 
@@ -131,7 +138,7 @@ public static class PgTools
         {
             "-h", host,
             "-p", port.ToString(),
-            "-u", user,
+            "-U", user,
             "-D", destDir,
             "-Fp",
             "-Xs",
@@ -160,7 +167,7 @@ public static class PgTools
 
     private static void TryKill(Process p)
     {
-        try { p.Kill(entireProcessTree: true); } catch { /* 已退出 */ }
+        try { ProcessCompat.KillEntireProcessTree(p); } catch { /* 已退出 */ }
     }
 
     private static string Truncate(string s, int max) => string.IsNullOrEmpty(s) || s.Length <= max ? s : s[..max] + "…";

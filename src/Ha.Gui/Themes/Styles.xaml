@@ -300,10 +300,41 @@
         </Setter>
     </Style>
 
-    <!-- 复选框文字色 -->
-    <Style x:Key="ChkTxt" TargetType="CheckBox">
+    <!-- 复选/单选框文字色（TargetType=ToggleButton：CheckBox 与 RadioButton 共同基类，单套样式两者可用；
+         实测教训：原 TargetType=CheckBox 被 ResourceMonitorWindow 的 RadioButton 引用，窗口打开即 XamlParseException） -->
+    <Style x:Key="ChkTxt" TargetType="ToggleButton">
         <Setter Property="Foreground" Value="{StaticResource BrushText}"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <!-- 页签条：ToggleButton 组模拟属性对话框页签（TaskEditorDialog/ServerPropertiesDialog 共用），选中=品牌蓝底白字 -->
+    <Style x:Key="TabBtn" TargetType="ToggleButton">
+        <Setter Property="Padding" Value="18,7"/>
+        <Setter Property="FontSize" Value="13"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="BorderBrush" Value="{StaticResource BrushLine}"/>
+        <Setter Property="BorderThickness" Value="0,0,1,0"/>
+        <Setter Property="Foreground" Value="{StaticResource BrushMuted}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ToggleButton">
+                    <Border x:Name="bd" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}"
+                            BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="bd" Property="Background" Value="{StaticResource BrushPrimary}"/>
+                            <Setter Property="Foreground" Value="White"/>
+                            <Setter Property="FontWeight" Value="Bold"/>
+                        </Trigger>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="bd" Property="Background" Value="{StaticResource BrushPrimaryLight}"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
     </Style>
 </ResourceDictionary>

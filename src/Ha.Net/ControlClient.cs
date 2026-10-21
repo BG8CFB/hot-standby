@@ -21,28 +21,47 @@ public static class ControlClient
         // 管道 Token 鉴权（审计缺陷 C8）：自动携带本机 Token（与 Agent 服务共享同一配置目录文件，
         // 取或建语义保证两侧一致），服务端不匹配即拒绝执行
         req.Token ??= NodeStateStore.GetOrCreateToken().Token;
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeoutMs);
+        // NamedPipe 的 ConnectAsync/ReadAsync 在 Windows 上对 CancellationToken 的取消不可靠：
+        // token 触发后底层等待仍可能不返回（实测 Win11 26100：GUI 预检 IsServiceUp 卡死 8 分钟+，
+        // 线程栈证实在 ConnectAsync 内）。连接经 PipeCompat 传超时（与外层总限同值），
+        // 并保留外层 WhenAny 硬超时兜底：超时后放弃底层任务，pipe 句柄由其 using + GC 终结器延迟回收。
+        var io = CoreAsync(req, timeoutMs, cts.Token);
+        var winner = await Task.WhenAny(io, Task.Delay(timeoutMs, CancellationToken.None)).ConfigureAwait(false);
+        if (winner != io)
+        {
+            cts.Cancel();
+            throw new TimeoutException($"控制管道调用 {timeoutMs}ms 超时");
+        }
+        return await io.ConfigureAwait(false);
+    }
+
+    private static async Task<ControlResponse> CoreAsync(ControlRequest req, int connectTimeoutMs, CancellationToken ct)
+    {
         // 不用 CurrentUserOnly：服务端是 LocalSystem、客户端是登录管理员进程，用户不同
         //（服务端管道已用显式 DACL 限定 SYSTEM+Administrators，见 ControlServer.BuildPipeSecurity）
         using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut,
             PipeOptions.Asynchronous);
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(timeoutMs);
-        await pipe.ConnectAsync(cts.Token);
+        // 本类全链路 ConfigureAwait(false)：控制面库无线程亲和，而 UI 线程一旦同步 GetResult() 等待，
+        // 捕获 Dispatcher 上下文的 continuation 会 Post 回被阻塞的队列——WhenAny 硬超时的
+        // continuation 同样需要 Dispatcher，救不了，形成永久死锁（向导 Finish 实测冻结根因）。
+        await PipeCompat.ConnectAsync(pipe, connectTimeoutMs, ct).ConfigureAwait(false);
 
         var json = JsonSerializer.Serialize(req, JsonOpts);
         var bytes = Encoding.UTF8.GetBytes(json);
         var lenBuf = BitConverter.GetBytes((uint)bytes.Length);
-        await pipe.WriteAsync(lenBuf, cts.Token);
-        await pipe.WriteAsync(bytes, cts.Token);
-        await pipe.FlushAsync(cts.Token);
+        await StreamCompat.WriteAsync(pipe, lenBuf, ct).ConfigureAwait(false);
+        await StreamCompat.WriteAsync(pipe, bytes, ct).ConfigureAwait(false);
+        await pipe.FlushAsync().ConfigureAwait(false); // net4x 无带 ct 重载，取消语义丢失可接受（外层 WhenAny 兜底）
 
         // 读应答：4 字节长度 + JSON
         var respLen = new byte[4];
-        await ReadExactAsync(pipe, respLen, cts.Token);
+        await ReadExactAsync(pipe, respLen, ct).ConfigureAwait(false);
         int total = BitConverter.ToInt32(respLen, 0);
         if (total is < 0 or > 64 * 1024 * 1024) throw new IOException("管道应答长度非法");
         var body = new byte[total];
-        await ReadExactAsync(pipe, body, cts.Token);
+        await ReadExactAsync(pipe, body, ct).ConfigureAwait(false);
         return JsonSerializer.Deserialize<ControlResponse>(body, JsonOpts) ?? new ControlResponse { Ok = false, Error = "应答解析失败" };
     }
 
@@ -55,7 +74,7 @@ public static class ControlClient
         int off = 0;
         while (off < buf.Length)
         {
-            int n = await s.ReadAsync(buf.AsMemory(off), ct);
+            int n = await StreamCompat.ReadAsync(s, buf.AsMemory(off), ct).ConfigureAwait(false);
             if (n <= 0) throw new EndOfStreamException("管道提前关闭");
             off += n;
         }

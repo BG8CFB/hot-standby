@@ -18,8 +18,10 @@ public interface ISyncProviderHost
     /// <summary>所有任务降级（参数=新主地址）。</summary>
     Task DemoteAllAsync(string newPrimaryAddress);
 
-    /// <summary>接管前追平（WaitForCatchUpOnFailover=true 的任务）。</summary>
-    Task CatchUpAllAsync(TimeSpan budget);
+    /// <summary>接管前追平（WaitForCatchUpOnFailover=true 的任务）。
+    /// 返回未能在预算内追平的任务名清单（空=全部追平/无任务需等待）——计划内切换（协调倒换）
+    /// 据此取消升主保证 RPO=0，故障接管按可用性优先忽略。</summary>
+    Task<IReadOnlyList<string>> CatchUpAllAsync(TimeSpan budget);
 
     /// <summary>暂停所有任务（暂停/维护模式用）。</summary>
     Task PauseAllAsync();
@@ -41,9 +43,55 @@ public interface ISyncProviderHost
     /// <summary>等待 Provider 构建完成（首次 Rebuild 在后台执行，大库 InitialSync 可达小时级）；超时返回 false（可用性优先，切换继续）。</summary>
     Task<bool> WaitBuiltAsync(TimeSpan timeout);
 
+    /// <summary>
+    /// 接管前置校验（引擎阻断空库升主用）：逐任务询问 Provider「本侧数据副本是否就绪可升主」，
+    /// 返回未就绪的 (任务名, 原因) 列表；空列表=全部就绪。无任务视为就绪（无可保护数据则无丢失面）。
+    /// </summary>
+    IReadOnlyList<(string JobName, string Reason)> ReplicaUnready();
+
+    /// <summary>
+    /// 回切/倒换前偏差检测：逐任务收集被动侧相对权威侧的
+    /// 偏差文件清单。DivergentFiles=null 表示该任务检测不可用（引擎按「未知=阻断」处理）；
+    /// 未实现 ISwitchDivergenceProbe 的任务（数据库类——收敛由水位门控表达）记 0。
+    /// </summary>
+    Task<IReadOnlyList<(string JobName, List<string>? DivergentFiles)>> GetSwitchDivergenceAsync(CancellationToken ct = default);
+
     Task StopAllAsync();
 
     List<SyncJobStatus> GetAllStatuses();
+
+    /// <summary>暂停单个任务（数据菜单「完全镜像▶暂停」per-JobId 语义）。返回错误或 null（任务不存在/暂停异常）。</summary>
+    Task<string?> PauseJobAsync(string jobId);
+
+    /// <summary>恢复单个任务（按当前角色重启）。返回错误或 null。</summary>
+    Task<string?> ResumeJobAsync(string jobId, NodeRole role);
+
+    /// <summary>
+    /// 接管数据新鲜度聚合查询（patroni maximum_lag_on_failover 对标）：逐任务调用实现了
+    /// IReplicaLagProbe 的 Provider 取滞后状态；未实现该能力的任务返回 Implemented=false（引擎跳过）。
+    /// 查询异常按「检测异常」返回（引擎按阻断处理——宁可不接管也不赌数据面，与 ReplicaUnready 同口径）。
+    /// </summary>
+    IReadOnlyList<ReplicaLagState> GetReplicaLags();
+
+    /// <summary>
+    /// 手动校验单个任务：Files 任务经 ISwitchDivergenceProbe 比对被动侧差异文件
+    /// （只读，不镜像）；DB 任务走 GetStatus 水位/副本状态检查。结果行经事件日志透出给 GUI 在线消息。
+    /// 支持 ct 取消（job.verify.stop）。
+    /// </summary>
+    Task<JobVerifyResult> VerifyJobAsync(string jobId, CancellationToken ct);
+}
+
+/// <summary>接管数据新鲜度门控的单任务滞后状态（引擎按 ISyncProviderHost.GetReplicaLags 聚合消费）。
+/// Implemented=false=Provider 无 IReplicaLagProbe 能力（不参与门控）；三值语义见 IReplicaLagProbe 注释。</summary>
+public sealed record ReplicaLagState(string JobName, bool Implemented, TimeSpan? Lag, string? BlockReason);
+
+/// <summary>手动校验结果。Error=null 表示校验已执行；Ok=无差异/水位健康；Lines=报告行（逐行进事件日志）。</summary>
+public sealed class JobVerifyResult
+{
+    public string? Error { get; set; }
+    public string JobName { get; set; } = "";
+    public bool Ok { get; set; }
+    public List<string> Lines { get; set; } = new();
 }
 
 /// <summary>默认实现：一 job 一 runtime，工厂来自 DI（Ha.Agent 组合根注册三种 Provider）。</summary>
@@ -53,7 +101,7 @@ public sealed class SyncProviderHost : ISyncProviderHost
     private readonly Action<string> _log;
     private readonly object _lock = new();
     private List<(SyncJobDefinition Job, ISyncProvider Provider, CancellationTokenSource Cts)> _runtimes = new();
-    private readonly TaskCompletionSource _built = new();
+    private readonly TaskCompletionSource<bool> _built = new(); // net4x 无非泛型 TCS；Task 仅作完成信号，bool 占位
     private int _started; // 0=未启动过 1=进行中 2=完成
 
     public bool IsBuilt => Volatile.Read(ref _started) == 2;
@@ -121,12 +169,12 @@ public sealed class SyncProviderHost : ISyncProviderHost
                 }
             }
             Interlocked.Exchange(ref _started, 2);
-            _built.TrySetResult();
+            _built.TrySetResult(true);
         }
         catch
         {
             // 构建失败也要放行等待者（切换可用性优先），但保持 _started=1 下次可重试
-            _built.TrySetResult();
+            _built.TrySetResult(true);
             throw;
         }
     }
@@ -195,8 +243,21 @@ public sealed class SyncProviderHost : ISyncProviderHost
         {
             try
             {
-                if (Ha.Core.Support.NodeStateStore.GetInitialSyncDone(job.Id)) continue;
-                _log($"检测到任务 {job.Name} 需要重新种子，执行 reconcile");
+                if (Ha.Core.Support.NodeStateStore.GetInitialSyncDone(job.Id))
+                {
+                    // 复核（Hyper-V 矩阵实测缺陷）：主侧自身标记=true 不代表对端有副本——
+                    // failover 后新主标记为真，而空手归队的新备既无种子可等也无 rewind 时机，
+                    // 只看自身标记会让新备永久停在无副本状态（守卫随之永久阻断其接管）。
+                    // 实现了 IPeerReplicaProbe 的 Provider（PG 流复制）据实探测对端，无副本即重推种子。
+                    if (provider is not Ha.Core.Contracts.IPeerReplicaProbe probe) continue;
+                    bool peerHas;
+                    try { peerHas = await probe.PeerHasReplicaAsync(job, cts.Token); }
+                    catch { continue; } // 探测自身异常：宁可不重种子也不误触发全量推送
+                    if (peerHas) continue;
+                    _log($"检测到任务 {job.Name} 对端无副本挂载，重新推送种子");
+                }
+                else
+                    _log($"检测到任务 {job.Name} 需要重新种子，执行 reconcile");
                 var verr = provider.ValidateSettings(job, onPrimary: true);
                 if (verr is not null)
                 {
@@ -231,18 +292,56 @@ public sealed class SyncProviderHost : ISyncProviderHost
         }
     }
 
-    public async Task CatchUpAllAsync(TimeSpan budget)
+    /// <summary>接管前追平。返回未追平任务名清单（空=全部追平或无任务需等待）——
+    /// 计划内切换（协调倒换/回切）据此取消升主保证 RPO=0（patroni graceful demote 对标）：
+    /// 故障接管路径忽略该结果（可用性优先，既有语义）。</summary>
+    public async Task<IReadOnlyList<string>> CatchUpAllAsync(TimeSpan budget)
     {
+        var notCaughtUp = new List<string>();
         foreach (var (job, provider, cts) in SnapshotRuntimes())
         {
             if (!job.WaitForCatchUpOnFailover) continue;
             try
             {
                 var ok = await provider.CatchUpAsync(job, budget, cts.Token);
-                if (!ok) _log($"任务 [{job.Name}] 接管前未能在 {budget.TotalSeconds:0}s 内追平（继续切换，可用性优先）");
+                if (!ok)
+                {
+                    notCaughtUp.Add(job.Name);
+                    _log($"任务 [{job.Name}] 接管前未能在 {budget.TotalSeconds:0}s 内追平");
+                }
             }
-            catch (Exception ex) { _log($"任务 [{job.Name}] CatchUp 异常: {ex.Message}"); }
+            catch (Exception ex)
+            {
+                notCaughtUp.Add(job.Name);
+                _log($"任务 [{job.Name}] CatchUp 异常: {ex.Message}");
+            }
         }
+        return notCaughtUp;
+    }
+
+    /// <summary>滞后聚合（接口语义见 ISyncProviderHost.GetReplicaLags）。异常按「检测异常」BlockReason 返回。</summary>
+    public IReadOnlyList<ReplicaLagState> GetReplicaLags()
+    {
+        var result = new List<ReplicaLagState>();
+        foreach (var (job, provider, _) in SnapshotRuntimes())
+        {
+            if (provider is not Ha.Core.Contracts.IReplicaLagProbe probe)
+            {
+                result.Add(new ReplicaLagState(job.Name, Implemented: false, Lag: null, BlockReason: null));
+                continue;
+            }
+            try
+            {
+                // 同步等待（Provider 内部是短查询；门控发生在接管路径，本就该串行拿全结果再决策）
+                var (lag, reason) = probe.GetReplicaLagAsync(job, CancellationToken.None).GetAwaiter().GetResult();
+                result.Add(new ReplicaLagState(job.Name, Implemented: true, lag, reason));
+            }
+            catch (Exception ex)
+            {
+                result.Add(new ReplicaLagState(job.Name, Implemented: true, Lag: null, BlockReason: $"滞后检测异常: {ex.Message}"));
+            }
+        }
+        return result;
     }
 
     public Task StopAllAsync()
@@ -277,8 +376,129 @@ public sealed class SyncProviderHost : ISyncProviderHost
         return result;
     }
 
+    public IReadOnlyList<(string JobName, string Reason)> ReplicaUnready()
+    {
+        var result = new List<(string, string)>();
+        foreach (var (job, provider, _) in SnapshotRuntimes())
+        {
+            try
+            {
+                var reason = provider.ReplicaReady(job);
+                if (reason is not null) result.Add((job.Name, reason));
+            }
+            catch (Exception ex)
+            {
+                // 判定异常按未就绪处理（宁可暂不接管也不赌数据面）
+                result.Add((job.Name, $"就绪检查异常: {ex.Message}"));
+            }
+        }
+        return result;
+    }
+
+    public async Task<IReadOnlyList<(string JobName, List<string>? DivergentFiles)>> GetSwitchDivergenceAsync(CancellationToken ct = default)
+    {
+        var result = new List<(string, List<string>?)>();
+        foreach (var (job, provider, _) in SnapshotRuntimes())
+        {
+            if (provider is not Ha.Core.Contracts.ISwitchDivergenceProbe probe)
+            {
+                result.Add((job.Name, new List<string>())); // 无该能力的任务（DB 类）：偏差由水位门控表达
+                continue;
+            }
+            try
+            {
+                var files = await probe.GetSwitchDivergentFilesAsync(job, ct);
+                result.Add((job.Name, files));
+            }
+            catch (Exception ex)
+            {
+                _log($"任务 [{job.Name}] 回切偏差检测异常: {ex.Message}");
+                result.Add((job.Name, null)); // 异常=未知（阻断语义由引擎决定）
+            }
+        }
+        return result;
+    }
+
     private List<(SyncJobDefinition, ISyncProvider, CancellationTokenSource)> SnapshotRuntimes()
     {
         lock (_lock) return _runtimes.ToList();
+    }
+
+    public async Task<string?> PauseJobAsync(string jobId)
+    {
+        var rt = SnapshotRuntimes().FirstOrDefault(r => r.Item1.Id == jobId);
+        if (rt == default) return $"任务不存在: {jobId}";
+        var (job, provider, _) = rt;
+        try
+        {
+            await provider.StopAsync(job);
+            _log($"任务 [{job.Name}] 已暂停");
+        }
+        catch (Exception ex) { return $"暂停异常: {ex.Message}"; }
+        return null;
+    }
+
+    public async Task<string?> ResumeJobAsync(string jobId, NodeRole role)
+    {
+        var rt = SnapshotRuntimes().FirstOrDefault(r => r.Item1.Id == jobId);
+        if (rt == default) return $"任务不存在: {jobId}";
+        var (job, provider, cts) = rt;
+        try
+        {
+            await provider.StartAsync(job, role, cts.Token);
+            _log($"任务 [{job.Name}] 已恢复（角色 {role}）");
+        }
+        catch (Exception ex) { return $"恢复异常: {ex.Message}"; }
+        return null;
+    }
+
+    public async Task<JobVerifyResult> VerifyJobAsync(string jobId, CancellationToken ct)
+    {
+        var rt = SnapshotRuntimes().FirstOrDefault(r => r.Item1.Id == jobId);
+        if (rt == default) return new JobVerifyResult { Error = $"任务不存在: {jobId}" };
+        var (job, provider, _) = rt;
+        var result = new JobVerifyResult { JobName = job.Name };
+        ct.ThrowIfCancellationRequested();
+        try
+        {
+            if (provider is ISwitchDivergenceProbe probe)
+            {
+                // 文件任务：真实差异比对（被动侧相对权威侧的多余/更新文件；只读不动数据）
+                var files = await probe.GetSwitchDivergentFilesAsync(job, ct);
+                if (files is null)
+                {
+                    result.Ok = false;
+                    result.Lines.Add("差异比对不可用（对端扫描失败或任务未运行），无结论");
+                    return result;
+                }
+                result.Ok = files.Count == 0;
+                result.Lines.Add(result.Ok
+                    ? "校验通过：被动侧与权威侧无差异文件"
+                    : $"发现 {files.Count} 个差异文件（被动侧多余/更新——权威侧缺失对应数据）");
+                foreach (var f in files.Take(50)) result.Lines.Add("  " + f);
+                if (files.Count > 50) result.Lines.Add($"  …共 {files.Count} 个，仅列出前 50 个");
+            }
+            else
+            {
+                // 数据库任务：差异由水位/追平门控表达——校验=副本状态与延迟水位检查
+                var st = provider.GetStatus(job.Id);
+                var lagDesc = !string.IsNullOrEmpty(st.Lag) ? st.Lag
+                    : st.LagSeconds is not null ? $"落后 {st.LagSeconds}s" : "无水位数据";
+                result.Lines.Add($"状态: {st.State}；初始同步: {(st.InitialSyncDone ? "已完成" : "未完成")}；延迟: {lagDesc}");
+                if (st.QueueDepth is not null) result.Lines.Add($"队列积压: {st.QueueDepth}");
+                if (!string.IsNullOrEmpty(st.LastError)) result.Lines.Add($"最近错误: {st.LastError}");
+                if (st.State == "Syncing") result.Lines.Add("尚在追赶中（实时复制滞后属正常水位，非差异）");
+                result.Ok = st.InitialSyncDone && st.State != "Error" && st.State != "Idle";
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            result.Error = "校验已取消";
+        }
+        catch (Exception ex)
+        {
+            result.Error = $"校验异常: {ex.Message}";
+        }
+        return result;
     }
 }

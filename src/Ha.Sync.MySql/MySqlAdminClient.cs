@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using Ha.Core.Support;
 using MySqlConnector;
 
 namespace Ha.Sync.MySql;
@@ -49,15 +50,28 @@ internal sealed class MySqlAdminClient : IAsyncDisposable
 
     public async Task<object?> ExecuteScalarAsync(string sql, CancellationToken ct)
     {
+        var hook = ExecOverride;
+        if (hook is not null) return await hook(sql, ct);
         await using var cmd = await CreateCommandAsync(sql, ct);
         return await cmd.ExecuteScalarAsync(ct);
     }
 
     public async Task<int> ExecuteAsync(string sql, CancellationToken ct)
     {
+        var hook = ExecOverride;
+        if (hook is not null)
+            return await hook(sql, ct) is int boxed ? boxed : 0; // 测试桩常见应答 0/版本串：非 int 视作 0 行
         await using var cmd = await CreateCommandAsync(sql, ct);
         return await cmd.ExecuteNonQueryAsync(ct);
     }
+
+    /// <summary>
+    /// 单元测试注入点（与 Ha.Sync.SqlServer.Sql.ExecOverride 同款模式）：非 null 时
+    /// Execute/ExecuteScalar 不触达真实数据库，直接委托（升主路径「确保复制账号」等行为断言用）。
+    /// 仅测试程序集（仓库级 InternalsVisibleTo Ha.Tests）会设置，生产行恒为 null。
+    /// 版本探测（EnsureVersionAsync）同样经此钩子——测试注入 "SELECT VERSION()" 应答即可完整驱动。
+    /// </summary>
+    internal static Func<string, CancellationToken, Task<object?>>? ExecOverride;
 
     /// <summary>执行并返回首行（列名→值文本），无行返回 null。用于 SHOW VARIABLES / SHOW REPLICA STATUS。</summary>
     public async Task<MySqlRow?> QuerySingleRowAsync(string sql, CancellationToken ct)
@@ -69,6 +83,8 @@ internal sealed class MySqlAdminClient : IAsyncDisposable
     /// <summary>执行并返回全部行（列名→值文本）。用于 SHOW DATABASES 等多行结果。</summary>
     public async Task<List<MySqlRow>> QueryRowsAsync(string sql, CancellationToken ct)
     {
+        var hook = QueryRowsOverride;
+        if (hook is not null) return await hook(sql, ct);
         var rows = new List<MySqlRow>();
         await using var cmd = await CreateCommandAsync(sql, ct);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -81,6 +97,9 @@ internal sealed class MySqlAdminClient : IAsyncDisposable
         }
         return rows;
     }
+
+    /// <summary>QueryRows 的测试注入点（同 ExecOverride 模式，生产行恒为 null）。</summary>
+    internal static Func<string, CancellationToken, Task<List<MySqlRow>>>? QueryRowsOverride;
 
     private async Task<MySqlCommand> CreateCommandAsync(string sql, CancellationToken ct)
     {
@@ -174,7 +193,7 @@ internal static class MySqlTools
     /// <summary>按 BinDir → PATH 顺序查找工具；找不到返回 null（调用方提示把 MySQL bin 目录填进 Settings["BinDir"]）。</summary>
     public static string? Locate(string? binDir, string tool)
     {
-        var exe = OperatingSystem.IsWindows() ? tool + ".exe" : tool;
+        var exe = OsCompat.IsWindows() ? tool + ".exe" : tool;
         var candidates = new List<string>();
         if (!string.IsNullOrWhiteSpace(binDir))
             candidates.Add(Path.Combine(binDir.Trim(), exe));
@@ -229,7 +248,7 @@ internal static class MySqlTools
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
         };
-        foreach (var a in args) psi.ArgumentList.Add(a);
+        ProcessCompat.SetArguments(psi, args);
         psi.Environment["MYSQL_PWD"] = password ?? ""; // 不落在命令行/日志
 
         using var proc = new Process { StartInfo = psi };
@@ -245,9 +264,9 @@ internal static class MySqlTools
         {
             if (stdinFilePath is not null)
             {
-                await using var fs = File.OpenRead(stdinFilePath);
-                await fs.CopyToAsync(proc.StandardInput.BaseStream, timeoutCts.Token);
-                await proc.StandardInput.FlushAsync(timeoutCts.Token);
+                using var fs = File.OpenRead(stdinFilePath);
+                await fs.CopyToAsync(proc.StandardInput.BaseStream, 81920, timeoutCts.Token); // net48 无 CopyToAsync(Stream, ct) 重载，81920=两轨缺省缓冲
+                await proc.StandardInput.FlushAsync();
                 proc.StandardInput.Close();
             }
             await proc.WaitForExitAsync(timeoutCts.Token);
@@ -275,12 +294,12 @@ internal static class MySqlTools
 
     private static void TryKill(Process p)
     {
-        try { p.Kill(entireProcessTree: true); } catch { /* 已退出 */ }
+        try { ProcessCompat.KillEntireProcessTree(p); } catch { /* 已退出 */ }
     }
 
     private static void TryKillIfAlive(Process p)
     {
-        try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { /* 已退出 */ }
+        try { if (!p.HasExited) ProcessCompat.KillEntireProcessTree(p); } catch { /* 已退出 */ }
     }
 
     private static string Truncate(string s, int max) => string.IsNullOrEmpty(s) || s.Length <= max ? s : s[..max] + "…";

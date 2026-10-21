@@ -52,7 +52,7 @@ public static class DiagCollector
             AddText(archive, "reason.txt", reason);
         }
 
-        File.Move(tmp, zipPath, overwrite: true);
+        FileCompat.MoveWithOverwrite(tmp, zipPath);
         await Task.CompletedTask;
         return zipPath;
     }
@@ -108,7 +108,7 @@ public static class DiagCollector
                 block.Clear();
             }
         }
-        sb.AppendLine(outLines.Count > 0 ? string.Join('\n', outLines) : "（无 HotHA 相关规则）");
+        sb.AppendLine(outLines.Count > 0 ? string.Join("\n", outLines) : "（无 HotHA 相关规则）");
 
         sb.AppendLine("\r\n===== route print =====");
         sb.AppendLine(RunCapture("route", "print"));

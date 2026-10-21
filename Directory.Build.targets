@@ -1,0 +1,32 @@
+<Project>
+  <!-- 三轨兼容的中央补给层。放在 targets（而非 props）是因为 Directory.Build.props 先于各 csproj
+       求值，读不到 TargetFramework，无法按 TFM 加条件。
+       轨道划分：net10.0-windows=现代轨(Win10 1607+/Server 2016+)；net48=老系统轨(Server 2008 R2 SP1
+       ~2012 R2/Win7~8.1，4.8 为该段最高可装 .NET Fx)；net462=2008 SP2 轨(该系统最高仅 4.6.2)。 -->
+  <ItemGroup Condition="'$(TargetFrameworkIdentifier)' == '.NETFramework'">
+    <!-- 免装 4.6.2/4.8 targeting pack：任何机器上都能编译 net4x 目标 -->
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="All" />
+    <!-- await using / IAsyncDisposable 与 ValueTask 在 .NET Fx 上的载体。
+         版本须 ≥ 传递链最高要求（Hosting 10.0.9/MDS 7.1.1 链要求 ≥10.0.x），钉低会触发 NU1605 -->
+    <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" Version="10.0.10" />
+    <PackageReference Include="System.Memory" Version="4.6.3" />
+    <PackageReference Include="System.Threading.Tasks.Extensions" Version="4.6.3" />
+    <!-- JSON：net4x 无 in-box System.Text.Json，走 NuGet。版本须 ≥ Hosting 10.0.9→
+         Configuration.Json 传递要求的 10.0.9（NU1605 降级探测实证该版本存在且链路可达 net462） -->
+    <PackageReference Include="System.Text.Json" Version="10.0.9" />
+    <!-- ZipArchive/ZipFile：net4x 框架程序集（4.6.2 起 in-box，不在 SDK 默认引用集） -->
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+  </ItemGroup>
+  <!-- 语言级 polyfill 源生成器：net4x 上补 IsExternalInit(record/init)、Index/Range、
+       ArgumentNullException.ThrowIfNull 等；net10 轨上检测到特性齐全则不生成，零影响。
+       只由 Ha.Core 生成且 public：其余项目统一经 ProjectReference 消费同一份类型——
+       若各库各自内嵌副本，经 InternalsVisibleTo 直窥库内部的 Ha.Tests 会同时看见
+       多份 System.Index/System.Range，触发 CS8356 预定义类型重复声明 -->
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'Ha.Core'">
+    <PackageReference Include="PolySharp" Version="1.15.0" PrivateAssets="All" ExcludeAssets="runtime" />
+  </ItemGroup>
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'Ha.Core'">
+    <PolySharpUsePublicAccessibilityForGeneratedTypes>true</PolySharpUsePublicAccessibilityForGeneratedTypes>
+  </PropertyGroup>
+</Project>

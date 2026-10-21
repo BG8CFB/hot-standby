@@ -34,7 +34,7 @@ public static class VersionCapabilities
         if (string.IsNullOrWhiteSpace(productVersion))
             return false;
 
-        var parts = productVersion.Trim().Split('.');
+        var parts = productVersion!.Trim().Split('.');
         if (parts.Length < 2)
             return false;
         if (!int.TryParse(parts[0], out var major) || !int.TryParse(parts[1], out var minor))

@@ -2,19 +2,15 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFrameworks>net10.0-windows;net48;net462</TargetFrameworks>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <RootNamespace>Ha.Gui</RootNamespace>
     <AssemblyName>HotHA.Gui</AssemblyName>
-    <!-- 版本号不在本文件声明：由仓库级 Directory.Build.props 统一（1.2.1），此处覆盖曾导致 GUI 与安装器版本漂移 -->
-    <SelfContained>true</SelfContained>
-    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
-    <PublishSingleFile>true</PublishSingleFile>
-    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
-    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <!-- 版本号不在本文件声明：由仓库级 Directory.Build.props 统一，此处覆盖曾导致 GUI 与安装器版本漂移 -->
+    <!-- 单文件/自包含/RID 属性移至 publish-all.cmd 按轨传入（理由同 Ha.Agent.csproj 注释） -->
     <DebugType>embedded</DebugType>
   </PropertyGroup>
 
@@ -24,6 +20,15 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="System.Management" Version="10.0.0" />
+    <!-- WMI：net10 走 NuGet 包；net4x 用框架 System.Management.dll -->
+    <PackageReference Include="System.Management" Version="10.0.0" Condition="'$(TargetFramework)' == 'net10.0-windows'" />
+    <Reference Include="System.Management" Condition="'$(TargetFramework)' != 'net10.0-windows'" />
+    <!-- ServiceController（服务器属性▸资源监控选受控 NT 服务）：与 Ha.Agent 同款双轨 -->
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.9" Condition="'$(TargetFramework)' == 'net10.0-windows'" />
+    <Reference Include="System.ServiceProcess" Condition="'$(TargetFramework)' != 'net10.0-windows'" />
+    <!-- net4x 轨 FolderBrowserDialog 兜底选目录（OpenFolderDialog 是 .NET 8+ 类型）。
+         用裸程序集引用而非 UseWindowsForms：后者会同名注入 WinForms/Drawing 的 global using，
+         与 WPF 的 Application/Button/Brush 等类型全量 CS0104 撞名 -->
+    <Reference Include="System.Windows.Forms" Condition="'$(TargetFramework)' != 'net10.0-windows'" />
   </ItemGroup>
 </Project>

@@ -31,7 +31,9 @@ Check '服务 Running（安装后自启）' ($svc.Status -eq 'Running') "status=
 
 # 3) 看门狗与防火墙（安装期应已配置）
 $qf = & sc.exe qfailure HotHA 2>&1 | Out-String
-Check '看门狗 sc failure 已配置（RESTART 动作）' ($qf -match 'RESTART')
+# 断言用 locale 无关证据：重置周期 86400 + 三段重启延迟数字。
+# 不能匹配动作名——中文系统 sc.exe 输出「重启动」而非 "RESTART"（2026-10-14 实测假阴性）。
+Check '看门狗 sc failure 已配置（reset 86400 + 重启延迟 5s/10s/60s）' ($qf -match '86400' -and $qf -match '5000' -and $qf -match '10000' -and $qf -match '60000')
 $fw = & netsh advfirewall firewall show rule name=all 2>&1 | Out-String
 Check '防火墙规则 HotHA-Heartbeat/Transfer 已放行' ($fw -match 'HotHA-Heartbeat' -and $fw -match 'HotHA-Transfer')
 

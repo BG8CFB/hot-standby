@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFrameworks>net10.0-windows;net48;net462</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
@@ -9,9 +9,13 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Ha.Core\Ha.Core.csproj" />
+    <!-- Ha.Net：HTTP 传输通道的增强能力接口（分块限速流式推送）在此定义，种子/日志推送按能力检测使用；
+         依赖方向为高层同步模块→低层网络模块，不构成环（与 Ha.Sync.Files 同款引用理由）。 -->
+    <ProjectReference Include="..\Ha.Net\Ha.Net.csproj" />
   </ItemGroup>
 
   <ItemGroup>
+    <!-- 7.1.1 自带 net462 目标组（SNI 走 Framework 原生包），三轨同版本 -->
     <PackageReference Include="Microsoft.Data.SqlClient" Version="7.1.1" />
   </ItemGroup>
 

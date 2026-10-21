@@ -40,7 +40,7 @@ public static class SqlText
             return false;
         if (!PathCharsPattern.IsMatch(path))
             return false;
-        return DriveRootedPattern.IsMatch(path) || path.StartsWith(@"\\", StringComparison.Ordinal);
+        return DriveRootedPattern.IsMatch(path) || path!.StartsWith(@"\\", StringComparison.Ordinal);
     }
 
     /// <summary>

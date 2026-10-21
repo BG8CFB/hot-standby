@@ -1,5 +1,7 @@
+using System.IO;
 using System.Windows;
 using System.Windows.Threading;
+using Ha.Gui.Services;
 
 namespace Ha.Gui;
 
@@ -32,9 +34,39 @@ public partial class App : Application
 
     private static void ShowError(Exception? ex)
     {
-        var msg = ex is null
-            ? "发生未知错误。"
-            : $"{ex.Message}\r\n\r\n{ex.GetType().Name}\r\n{ex.StackTrace?.Split('\n').FirstOrDefault()?.Trim()}";
+        if (ex is null)
+        {
+            MessageBox.Show("发生未知错误。", "HotHA 管理平台 - 错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
+        }
+        // 完整异常链落盘：XamlParseException 的 Message 不含根因，根因在 InnerException 与行号里
+        var logPath = WriteErrorLog(ex);
+        var inner = ex.InnerException;
+        var msg = $"{ex.Message}\r\n\r\n{ex.GetType().Name}\r\n{ex.StackTrace?.Split('\n').FirstOrDefault()?.Trim()}";
+        if (inner is not null)
+        {
+            msg += $"\r\n\r\n内部异常：{inner.Message}\r\n（完整详情已写入 {logPath}）";
+        }
         MessageBox.Show(msg, "HotHA 管理平台 - 错误", MessageBoxButton.OK, MessageBoxImage.Error);
+    }
+
+    /// <summary>把完整异常链（含 InnerException 与堆栈）追加到 logs\gui-errors.log；
+    /// ProgramData 不可写时退回 %TEMP%。返回实际写入路径。</summary>
+    private static string WriteErrorLog(Exception ex)
+    {
+        var detail = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}]{Environment.NewLine}{ex}{Environment.NewLine}{new string('-', 60)}{Environment.NewLine}";
+        foreach (var dir in new[] { System.IO.Path.Combine(AppPaths.ConfigDir, "logs"), System.IO.Path.Combine(System.IO.Path.GetTempPath(), "HotHA-logs") })
+        {
+            try
+            {
+                Directory.CreateDirectory(dir);
+                var path = System.IO.Path.Combine(dir, "gui-errors.log");
+                File.AppendAllText(path, detail);
+                return path;
+            }
+            catch (IOException) { /* 换下一个目录 */ }
+            catch (UnauthorizedAccessException) { /* 换下一个目录 */ }
+        }
+        return "（日志写入失败）";
     }
 }

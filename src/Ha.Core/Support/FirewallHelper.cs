@@ -20,10 +20,15 @@ public static class FirewallHelper
         return exit == 0 && output.Contains(ruleName);
     }
 
-    /// <summary>确保入站放行规则存在（幂等；失败返回中文错误）。</summary>
+    /// <summary>确保入站放行规则存在且端口一致（幂等；失败返回中文错误）。
+    /// P1 修复：此前只按规则名判存在——端口改配后旧规则被放行（假放行），新端口实际未开。
+    /// 现校验 show 输出含当前端口号，不符则删除重建（show name=X 的输出中唯一数字源即端口号）。</summary>
     public static string? EnsureInbound(string ruleName, string protocol, int port)
     {
-        if (RuleExists(ruleName)) return null;
+        var (showExit, showOut) = RunNetsh($"advfirewall firewall show rule name=\"{ruleName}\"");
+        if (showExit == 0 && showOut.Contains(ruleName) && showOut.Contains(port.ToString()))
+            return null;
+        RunNetsh($"advfirewall firewall delete rule name=\"{ruleName}\""); // 幂等清旧（不存在时也容忍）
         var (exit, output) = RunNetsh(
             $"advfirewall firewall add rule name=\"{ruleName}\" dir=in action=allow protocol={protocol} localport={port}");
         return exit == 0 ? null : $"添加防火墙规则失败（需管理员）: {output}";
@@ -35,14 +40,22 @@ public static class FirewallHelper
         RunNetsh($"advfirewall firewall delete rule name=\"{ruleName}\"");
     }
 
-    /// <summary>一键放行 HotHA 全部端口（引擎启动自愈 + 安装期共用）。</summary>
-    public static List<string> EnsureAll(int heartbeatPort, int transferPort)
+    /// <summary>一键放行 HotHA 全部端口（引擎启动自愈 + 安装期共用）。
+    /// P1 修复：附加心跳链路（ExtraLinks）端口此前未放行——多链路冗余部署下备用链路
+    /// 被防火墙吞掉，主链路一断冗余形同虚设。附加端口各建独立规则（HotHA-Heartbeat-Extra-&lt;port&gt;）。</summary>
+    public static List<string> EnsureAll(int heartbeatPort, int transferPort, IEnumerable<int>? extraHeartbeatPorts = null)
     {
         var errs = new List<string>();
         var e1 = EnsureInbound(RuleHeartbeat, "UDP", heartbeatPort);
         if (e1 is not null) errs.Add(e1);
         var e2 = EnsureInbound(RuleTransfer, "TCP", transferPort);
         if (e2 is not null) errs.Add(e2);
+        foreach (var p in (extraHeartbeatPorts ?? Enumerable.Empty<int>())
+                     .Where(p => p is >= 1 and <= 65535 && p != heartbeatPort).Distinct())
+        {
+            var e = EnsureInbound($"{RuleHeartbeat}-Extra-{p}", "UDP", p);
+            if (e is not null) errs.Add(e);
+        }
         return errs;
     }
 

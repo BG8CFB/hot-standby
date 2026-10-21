@@ -1,13 +1,16 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFrameworks>net10.0-windows;net48;net462</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Ha.Core\Ha.Core.csproj" />
-    <PackageReference Include="Npgsql" Version="10.0.3" />
+    <!-- Npgsql 分轨：10.x 最低 TFM 已到 net8；.NET Fx 轨锁定 8.0.8
+         （官方 release notes 明示 8.0 是最后支持 .NET Framework 的版本线） -->
+    <PackageReference Include="Npgsql" Version="10.0.3" Condition="'$(TargetFramework)' == 'net10.0-windows'" />
+    <PackageReference Include="Npgsql" Version="8.0.8" Condition="'$(TargetFramework)' != 'net10.0-windows'" />
   </ItemGroup>
 </Project>

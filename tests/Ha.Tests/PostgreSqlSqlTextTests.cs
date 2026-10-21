@@ -208,4 +208,41 @@ public class PostgreSqlSqlTextTests
     [Fact]
     public void RestoreCommand_CorruptJson_ReturnsNull()
         => Assert.Null(RestoreCommand.Deserialize("{ not valid json !!!"));
+
+    // ---------- PgTools 命令行参数（e2e 实测教训：-u 小写导致 pg_basebackup illegal option 直接退出） ----------
+
+    [Fact]
+    public void PrimaryConnInfo_FullQuotedLine_PasswordDoubledQuotes()
+    {
+        var line = PgConnString.PrimaryConnInfo("127.0.0.1", 5432, "postgres", "p'w");
+        // 整体单引号包裹（裸写会让 PG 报 .0 语法错误拒绝启动）+ 内层单引号双写
+        Assert.StartsWith("primary_conninfo = '", line);
+        Assert.EndsWith("'", line);
+        Assert.Contains("host=127.0.0.1 port=5432 user=postgres password=p''w", line);
+    }
+
+    [Fact]
+    public void BaseBackupArgs_UsesCapitalU_ForUsername()
+    {
+        var args = PgTools.BaseBackupArgs("127.0.0.1", 5432, "postgres", @"C:\seed", "hotha_slot");
+        // pg_basebackup 用户名参数是大写 -U；小写 -u 是非法选项（退出码 1，illegal option -- u）
+        var userIndex = args.Select((a, i) => (a, i)).First(t => t.a == "postgres").i;
+        Assert.Equal("-U", args[userIndex - 1]);
+        Assert.DoesNotContain("-u", args);
+        Assert.Contains("-D", args);
+        Assert.Contains("-R", args);
+        Assert.Contains("--slot=hotha_slot", args);
+    }
+
+    [Fact]
+    public void RewindArgs_SourceServer_ContainsHostPortUser_NoPassword()
+    {
+        var args = PgTools.RewindArgs(@"D:\pgdata", "10.0.0.2", 5433, "postgres");
+        var src = args.Single(a => a.StartsWith("--source-server=", StringComparison.Ordinal));
+        Assert.Contains("host=10.0.0.2", src);
+        Assert.Contains("port=5433", src);
+        Assert.Contains("user=postgres", src);
+        // 密码只走 PGPASSWORD，绝不出现在命令行
+        Assert.DoesNotContain("password", string.Join(" ", args), StringComparison.OrdinalIgnoreCase);
+    }
 }

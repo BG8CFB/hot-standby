@@ -1,0 +1,41 @@
+<Window x:Class="Ha.Gui.Dialogs.BackupConfigDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="备份配置" Height="300" Width="520" MinWidth="500"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize" ShowInTaskbar="False">
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <TextBlock Grid.Row="0" Style="{StaticResource H2}" Text="备份集群配置" Margin="0,0,0,4"/>
+        <TextBlock Grid.Row="1" Style="{StaticResource TxtMuted}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,12"
+                   Text="把当前集群配置（cluster.json：节点/心跳/见证/任务/受控服务，不含集群 Token）另存为文件。恢复用「工具 ▸ 恢复配置」。"/>
+
+        <TextBlock Grid.Row="2" Text="备份文件" Style="{StaticResource Lbl}"/>
+        <Grid Grid.Row="3" Margin="0,0,0,4">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBox x:Name="TbPath" Style="{StaticResource TbIn}" VerticalAlignment="Top"/>
+            <Button x:Name="BtnBrowse" Grid.Column="1" Style="{StaticResource BtnOutline}" Content="浏览(B)…" Click="BtnBrowse_Click" Margin="8,0,0,0"/>
+        </Grid>
+
+        <Grid Grid.Row="4" Margin="0,10,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock x:Name="HintText" Grid.Column="0" FontSize="12" Foreground="{StaticResource BrushWarn}"
+                       VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,12,0"/>
+            <Button Grid.Column="1" Style="{StaticResource BtnGhost}" Content="取消(C)" Click="BtnCancel_Click" Margin="0,0,8,0"/>
+            <Button x:Name="BtnOk" Grid.Column="2" Style="{StaticResource BtnPrimary}" Content="备份(B)" Click="BtnOk_Click"/>
+        </Grid>
+    </Grid>
+</Window>

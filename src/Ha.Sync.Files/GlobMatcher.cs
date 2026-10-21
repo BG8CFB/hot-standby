@@ -1,3 +1,5 @@
+using Ha.Core.Support;
+
 namespace Ha.Sync.Files;
 
 /// <summary>
@@ -10,17 +12,32 @@ public static class GlobMatcher
 {
     /// <summary>切分 Exclusions 字符串为模式数组（空项剔除）。</summary>
     public static string[] Split(string? exclusions) =>
-        (exclusions ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        (exclusions ?? "").SplitTrim(';');
 
     /// <summary>相对路径（以 / 或 \ 分隔）是否命中任一排除规则。</summary>
     public static bool IsExcluded(string relativePath, IReadOnlyList<string> patterns)
     {
         if (patterns.Count == 0) return false;
+        return HitAny(relativePath, patterns);
+    }
+
+    /// <summary>相对路径是否命中任一包含规则（include 白名单）。
+    /// 空规则集 = 全部包含（未配置 include 时的既有语义，向后兼容）。
+    /// 与 IsExcluded 组合语义：先 include 选入（空=全选），再 exclude 剔除——交集。</summary>
+    public static bool IsIncluded(string relativePath, IReadOnlyList<string>? patterns)
+    {
+        if (patterns is null || patterns.Count == 0) return true;
+        return HitAny(relativePath, patterns);
+    }
+
+    /// <summary>模式命中核心（文件名模式按纯名匹配、路径模式按全串匹配，语义同 IsExcluded）。</summary>
+    private static bool HitAny(string relativePath, IReadOnlyList<string> patterns)
+    {
         var fileName = GetFileName(relativePath);
         foreach (var p in patterns)
         {
             if (p.Length == 0) continue;
-            // 纯文件名模式（无分隔符）：按文件名匹配，覆盖 "排除所有 *.tmp" 的语义
+            // 纯文件名模式（无分隔符）：按文件名匹配，覆盖 "包含/排除所有 *.tmp" 的语义
             if (p.IndexOf('/') < 0 && p.IndexOf('\\') < 0)
             {
                 if (Match(fileName, p)) return true;

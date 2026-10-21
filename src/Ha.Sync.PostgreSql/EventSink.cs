@@ -11,8 +11,10 @@ namespace Ha.Sync.PostgreSql;
 /// </summary>
 public static class EventSink
 {
-    /// <summary>(level, message)，level ∈ WARN/ERROR，与 RingEventLog 级别对齐，供宿主转发进事件日志。</summary>
+    /// <summary>(level, message)，level ∈ INFO/WARN/ERROR，与 RingEventLog 级别对齐，供宿主转发进事件日志。</summary>
     public static event Action<string, string>? OnEvent;
+
+    internal static void Info(string message) => Raise("INFO", message);
 
     internal static void Warn(string message) => Raise("WARN", message);
 

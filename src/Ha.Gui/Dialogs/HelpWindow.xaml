@@ -1,0 +1,16 @@
+<Window x:Class="Ha.Gui.Dialogs.HelpWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="HotHA 帮助" Width="720" Height="560"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False">
+    <!-- 帮助窗口：按实际功能组织的快速上手 + 功能范围说明。 -->
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="200" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+        <TreeView x:Name="Topics" Grid.Column="0" BorderThickness="0,0,1,0" Background="#F7F9FB"
+                  SelectedItemChanged="Topics_Selected" />
+        <FlowDocumentScrollViewer x:Name="DocViewer" Grid.Column="1" Padding="12" />
+    </Grid>
+</Window>

@@ -1,6 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <!-- 测试双轨：net10 跑全量；net48 在 Win11（4.8 就地运行时）上跑，验证 Fx 轨兼容层真实行为。
+         net462 不设：Win11 只装 4.8 运行时（4.x 就地更新无并行），net48 轨已覆盖 Fx 语义。
+         目标产物三轨编译覆盖由各 src 工程保证。 -->
+    <TargetFrameworks>net10.0-windows;net48</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>

@@ -1,6 +1,7 @@
 using Ha.Core.Support;
 using SqlServerEventSink = Ha.Sync.SqlServer.EventSink;
 using PostgreSqlEventSink = Ha.Sync.PostgreSql.EventSink;
+using MySqlEventSink = Ha.Sync.MySql.EventSink;
 
 namespace Ha.Agent.Composition;
 
@@ -22,6 +23,7 @@ internal static class ProviderEventBridge
     // 持有订阅 lambda 的引用：Attach 幂等（先解绑再挂接），防同一进程内服务热重启（Stop→Start）重复转发
     private static Action<string, string>? _sqlServer;
     private static Action<string, string>? _postgreSql;
+    private static Action<string, string>? _mySql;
 
     /// <summary>把各 Provider 的静态事件接到宿主事件日志。可在 Alerter 创建后调用；重复调用安全。</summary>
     public static void Attach(RingEventLog log)
@@ -31,6 +33,8 @@ internal static class ProviderEventBridge
         SqlServerEventSink.OnEvent += _sqlServer;
         _postgreSql = (level, message) => Forward(log, "postgresql", level, message);
         PostgreSqlEventSink.OnEvent += _postgreSql;
+        _mySql = (level, message) => Forward(log, "mysql", level, message);
+        MySqlEventSink.OnEvent += _mySql;
     }
 
     /// <summary>解绑全部 Provider 事件（服务停止时调用；进程退出场景可省略）。</summary>
@@ -38,6 +42,7 @@ internal static class ProviderEventBridge
     {
         if (_sqlServer is not null) { SqlServerEventSink.OnEvent -= _sqlServer; _sqlServer = null; }
         if (_postgreSql is not null) { PostgreSqlEventSink.OnEvent -= _postgreSql; _postgreSql = null; }
+        if (_mySql is not null) { MySqlEventSink.OnEvent -= _mySql; _mySql = null; }
     }
 
     /// <summary>
@@ -51,6 +56,8 @@ internal static class ProviderEventBridge
         {
             if (level.Equals("WARN", StringComparison.OrdinalIgnoreCase))
                 log.Warn($"[{providerTag}] {message}");
+            else if (level.Equals("INFO", StringComparison.OrdinalIgnoreCase))
+                log.Info($"[{providerTag}] {message}");
             else
                 log.Error($"[{providerTag}] {message}");
         }

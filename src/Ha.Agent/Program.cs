@@ -37,6 +37,7 @@ builder.Services.AddWindowsService(o => o.ServiceName = "HotHA");
 // 组合根注册
 var eventLog = new RingEventLog(capacity: 5000);
 builder.Services.AddSingleton(eventLog);
+builder.Services.AddSingleton(new Ha.Core.Support.EventHookRunner(eventLog));
 builder.Services.AddSingleton<ISyncProviderFactory>(new CompositeProviderFactory());
 builder.Services.AddSingleton<ISyncProviderHost>(sp =>
     new SyncProviderHost(sp.GetRequiredService<ISyncProviderFactory>(),
@@ -53,20 +54,27 @@ builder.Services.AddSingleton<ClusterEngineHolder>(sp => new ClusterEngineHolder
         return new ClusterEngine(cfg,
             sp.GetRequiredService<RingEventLog>(),
             sp.GetRequiredService<ISyncProviderHost>(),
+            hooks: sp.GetRequiredService<Ha.Core.Support.EventHookRunner>(),
             peerTakeover: (peer, timeoutMs) =>
             {
-                var client = new TransferClient(peer, peerPort, token);
+                // P1 修复：协调命令此前单地址——主网卡故障时倒换/回切指令发不出去；
+                // 改与数据传输同源的地址列表（主地址在前 + TransferAddresses 备选，失败自动换路）
+                var client = Ha.Agent.HaAgentService.BuildTransferClientOrNull(cfg, token);
+                if (client is null) return Task.FromResult<string?>("对端地址未配置（待配对态无法发送协调指令）");
                 using var cts = new CancellationTokenSource(timeoutMs);
                 return client.PeerTakeoverAsync(cts.Token);
             },
             peerDemote: (peer, timeoutMs) =>
             {
                 // 自动回切的组合指令（本机升主后命令对端降级）；服务端处理=TransferServer POST /peer/demote
-                var client = new TransferClient(peer, peerPort, token);
+                var client = Ha.Agent.HaAgentService.BuildTransferClientOrNull(cfg, token);
+                if (client is null) return Task.FromResult<string?>("对端地址未配置（待配对态无法发送协调指令）");
                 using var cts = new CancellationTokenSource(timeoutMs);
                 return client.PeerDemoteAsync(cts.Token);
             });
-    }));
+    },
+    onReloaded: Ha.Agent.HaAgentService.ReconfigureSyncRuntime));
+builder.Services.AddSingleton<Ha.Core.Support.PairingService>();
 builder.Services.AddSingleton<ControlServer>();
 builder.Services.AddHostedService<Ha.Agent.HaAgentService>();
 
@@ -75,16 +83,22 @@ host.Run();
 
 namespace Ha.Agent
 {
+    /// <summary>结构化事件流的单条记录（events-YYYYMMDD.jsonl 的 JSON 行形态；字段名稳定供外部工具消费）。</summary>
+    internal sealed record EventRecord(string Ts, string Level, string Message);
+
     /// <summary>
     /// 主托管服务：启动控制管道 + 传输服务端 + 引擎；事件日志双写（内存环形 + %ProgramData%\HotHA\logs）。
     /// </summary>
     internal sealed class HaAgentService(
         RingEventLog log,
         ClusterEngineHolder holder,
-        ControlServer control) : IHostedService
+        ControlServer control,
+        Ha.Core.Support.PairingService pairing) : IHostedService
     {
         private TransferServer? _transfer;
         private static readonly object LogLock = new();
+        /// <summary>按天日志/events 的保留天数（LogJanitor 用）。常量防配置膨胀，需求出现再提升为配置项。</summary>
+        private const int RetainDays = 14;
 
         public Task StartAsync(CancellationToken cancellationToken)
         {
@@ -94,6 +108,10 @@ namespace Ha.Agent
             var logDir = Path.Combine(cfgDir, "logs");
             Directory.CreateDirectory(logDir);
 
+            // 日志保留期清理：按天双写此前无上限累积，慢性磁盘泄漏
+            var removed = Ha.Core.Support.LogJanitor.Cleanup(logDir, RetainDays);
+            if (removed > 0) log.Info($"已清理 {removed} 个超过 {RetainDays} 天的历史日志文件");
+
             log.OnAppended += (time, level, message) =>
             {
                 try
@@ -102,6 +120,11 @@ namespace Ha.Agent
                     {
                         File.AppendAllText(Path.Combine(logDir, $"hotha-{time:yyyyMMdd}.log"),
                             $"{time:HH:mm:ss.fff} [{level}] {message}\r\n");
+                        // 结构化事件流（healthchecks Flip 对标）：JSON 行机器可查（GUI 回放/审计留痕
+                        // 「为什么切/为什么没切」），与人读文本日志并行双轨
+                        File.AppendAllText(Path.Combine(logDir, $"events-{time:yyyyMMdd}.jsonl"),
+                            System.Text.Json.JsonSerializer.Serialize(new EventRecord(
+                                time.ToString("yyyy-MM-ddTHH:mm:ss.fff"), level, message)) + "\n");
                     }
                 }
                 catch { /* 磁盘满等场景不反噬引擎 */ }
@@ -124,18 +147,25 @@ namespace Ha.Agent
                 log.Info("已生成本机集群通信 Token（随机 32 字节，持久化于配置目录 token.txt，重启保持稳定）。"
                     + "两节点配对推荐用向导「导出对端配置」（文件自动携带 Token，对端导入即配对）；"
                     + "或复制 token.txt 到对端同路径 / 两节点设置相同的 HOTHA_TOKEN 环境变量");
-            _transfer = new TransferServer(cfg?.TransferPort ?? 5391, token,
+            // Token 经 provider 按请求解析（Func 重载）：备节点向导在线加入（/pair）采纳主节点 Token 后，
+            // config.save 热重载即令本服务端自然切换到新 Token，无需重启服务（引擎重启亦重读）
+            _transfer = new TransferServer(cfg?.TransferPort ?? 5391,
+                () => NodeStateStore.GetOrCreateToken().Token,
                 onPeerTakeover: () => EngineCmd(holder, e => e.AcceptPeerDirectedTakeoverAsync()),
-                onPeerDemote: () => EngineCmd(holder, e => e.AcceptPeerDirectedDemoteAsync()));
+                onPeerDemote: () => EngineCmd(holder, e => e.AcceptPeerDirectedDemoteAsync()),
+                onPair: (code, sourceIp) => GrantJoin(code, sourceIp));
             _transfer.Start();
 
             SyncRuntime.Configure(
-                cfg is null ? null : new TransferClient(cfg.Peer.PeerAddress, cfg.PeerTransferPort ?? cfg.TransferPort, token),
+                BuildTransferClientOrNull(cfg, token),
                 cfg?.Peer.PeerAddress,
                 cfg?.Self.Name);
+            // 上面初配与热重载共用同一刷新逻辑（对端地址/Token 变更后 Provider 必须跟着走，见 ReconfigureSyncRuntime）
 
-            // M4：防火墙规则幂等自愈（缺规则自动补，失败仅告警不阻断启动）
-            var fwErrors = FirewallHelper.EnsureAll(cfg?.Heartbeat.Port ?? 5390, cfg?.TransferPort ?? 5391);
+            // M4：防火墙规则幂等自愈（缺规则自动补，失败仅告警不阻断启动）；
+            // 附加心跳链路端口一并放行（链路 Port null=同主端口，传 0 由 EnsureAll 过滤）
+            var fwErrors = FirewallHelper.EnsureAll(cfg?.Heartbeat.Port ?? 5390, cfg?.TransferPort ?? 5391,
+                cfg?.Heartbeat.ExtraLinks?.Select(l => l.Port ?? 0));
             foreach (var fwErr in fwErrors) log.Warn($"防火墙: {fwErr}");
 
             // M4：告警器（事件日志 + 可选 SMTP；NotifyConfig 未配置时仅事件日志通道）
@@ -145,6 +175,7 @@ namespace Ha.Agent
             // 审计缺陷 C16 修复：Provider 静态事件出口（EventSink）接入服务态告警链——
             // 必须在 Alerter 创建后挂接，事件经 RingEventLog 流入 Alerter 的告警通道并随双写落盘
             ProviderEventBridge.Attach(log);
+            log.Info("Provider 事件桥已接线（sqlserver/postgresql 的同步滞后超阈值、持续错误、降级尾日志失败等告警已并入事件日志与告警链）");
 
             control.Start();
 
@@ -195,6 +226,91 @@ namespace Ha.Agent
             var engine = holder.Engine;
             if (engine is null || !engine.IsRunning) return "引擎未运行";
             return await run(engine);
+        }
+
+        /// <summary>
+        /// /hotha/pair 配对端点授权（onPair 回调）：校验一次性配对码 → 按加入来源地址自愈本机对端配置 →
+        /// 返回本机配置的对端镜像 + 本机 Token（加入方采纳后双机一致——与「导出对端配置文件」同一语义，
+        /// 仅运输通道从文件换成 HTTP）。null=拒绝（403）：码无效，或本机尚未完成向导（无配置无从镜像）。
+        /// 对端地址为空（待配对形态）不拒绝——本端点正是它的补全途径（见 AdoptJoinSourceAddress）。
+        /// </summary>
+        private Ha.Core.Models.ClusterConfig? GrantJoin(string? code, string? sourceIp)
+        {
+            if (!pairing.TryConsume(code)) return null;
+            var cfg = ConfigStore.TryLoad();
+            if (cfg is null) return null;
+            if (AdoptJoinSourceAddress(cfg, sourceIp))
+            {
+                try { ConfigStore.Save(cfg); } catch { /* 落盘失败不阻断下发：内存副本已自愈本次镜像 */ }
+                log.Info($"对端 {sourceIp} 已凭配对码加入集群：对端地址已按加入来源回写，引擎热重载即建立心跳"
+                    + "（心跳/VIP/任务/Token 全部对齐，无需本机再手工配置）");
+                // 码单次使用天然串行化，无并发热重载；fire-and-forget 不阻塞 HTTP 响应（B 还等着拿 grant）
+                _ = holder.ReloadAsync();
+            }
+            var grant = PeerConfigExporter.BuildPeer(cfg);
+            grant.PairingToken = NodeStateStore.GetOrCreateToken().Token;
+            return grant;
+        }
+
+        /// <summary>
+        /// 加入来源地址采纳（行业标准语义：对端真实地址以「加入时刻的事实」为准——k8s 节点自报地址、
+        /// 其他集群软件添加节点时即时连接的地址同理）：来源地址=对端到本机可达路径的对端侧地址，
+        /// 即本机回连对端（心跳/传输/对端命令）的正确地址。主节点向导预填了占位 IP 或留空（待配对）时，
+        /// 以此自动纠偏，消灭「占位地址无人纠正 → 心跳永远发错地方」的缝隙。
+        /// 返回 true=配置已变更（调用方需落盘 + 热重载）；false=无需变更（已一致或来源非法）。
+        /// </summary>
+        internal static bool AdoptJoinSourceAddress(Ha.Core.Models.ClusterConfig cfg, string? sourceIp)
+        {
+            if (string.IsNullOrWhiteSpace(sourceIp) ||
+                !System.Net.IPAddress.TryParse(sourceIp, out var ip) ||
+                ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+                return false;
+            if (cfg.Peer.PeerAddress == sourceIp) return false;
+            var wasShadowName = string.IsNullOrWhiteSpace(cfg.Peer.Name) || cfg.Peer.Name == cfg.Peer.PeerAddress;
+            cfg.Peer.PeerAddress = sourceIp;
+            cfg.Peer.LocalAddress = sourceIp;
+            // 向导把 Peer.Name 写成对端 IP（地址的影子）；A 无从知道 B 的机器名，沿用影子约定即可，
+            // B 侧配置里自持真实机器名（FinishJoinAsync 覆盖为 MachineName）
+            if (wasShadowName) cfg.Peer.Name = sourceIp;
+            // Self.PeerAddress 是同一对端地址在 Self 视角的冗余副本（向导回填/BuildPeer 读取），同步对齐
+            cfg.Self.PeerAddress = sourceIp;
+            return true;
+        }
+
+        /// <summary>
+        /// 引擎热重载后刷新 SyncRuntime 的 ambient 传输客户端（ClusterEngineHolder.ReloadAsync 尾部回调）：
+        /// 对端地址/Token 可能已变——向导在线加入（采纳新 Token）或 config.save 改对端 IP 之后，
+        /// 不刷新则各 Provider 仍打旧地址/旧 Token（旧缺陷：改配置后必须重启服务才生效，本回调一并修复）。
+        /// </summary>
+        internal static void ReconfigureSyncRuntime()
+        {
+            var cfg = ConfigStore.TryLoad();
+            SyncRuntime.Configure(
+                BuildTransferClientOrNull(cfg, NodeStateStore.GetOrCreateToken().Token),
+                cfg?.Peer.PeerAddress,
+                cfg?.Self.Name);
+        }
+
+        /// <summary>传输地址列表（主地址在前 + TransferAddresses 备选，去重）——
+        /// TransferClient 多地址换路的输入。数据传输与协调命令（peerTakeover/peerDemote）共用。</summary>
+        internal static IReadOnlyList<string> BuildTransferAddresses(Ha.Core.Models.ClusterConfig cfg) =>
+            new[] { cfg.Peer.PeerAddress }
+                .Concat(cfg.TransferAddresses)
+                .Where(a => !string.IsNullOrWhiteSpace(a))
+                .Select(a => a.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+        /// <summary>按配置构造传输客户端；对端地址为空（全新装机待配对态）返回 null 而非抛出——
+        /// 2026-10-20 实测产品级缺陷：TransferClient 构造对空地址列表抛 ArgumentException，
+        /// 未配对机器的服务陷入「启动即崩→SCM 拉起→再崩」循环（本机崩溃 805 次的根因）。
+        /// 待配对态本就该以 PendingPair 模式待命（引擎已支持），传输客户端热重载配对完成后自然就位。</summary>
+        internal static TransferClient? BuildTransferClientOrNull(Ha.Core.Models.ClusterConfig? cfg, string token)
+        {
+            if (cfg is null) return null;
+            var addrs = BuildTransferAddresses(cfg);
+            if (addrs.Count == 0) return null;
+            return new TransferClient(addrs, cfg.PeerTransferPort ?? cfg.TransferPort, token);
         }
     }
 }

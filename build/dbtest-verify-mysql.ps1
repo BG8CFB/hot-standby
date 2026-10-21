@@ -3,8 +3,8 @@
 # 用法：powershell -ExecutionPolicy Bypass -File build\dbtest-verify-mysql.ps1
 
 $ErrorActionPreference = 'Continue'
-$root = 'D:\hotstandby-dbtest'
-$mysqlRoot = Join-Path $root 'mysql-8.0.42-winx64'
+$root = 'E:\hotstandby-dbtest'
+$mysqlRoot = Join-Path $root 'mysql-8.0.46-winx64'
 $mysql = Join-Path $mysqlRoot 'bin\mysql.exe'
 $dump = Join-Path $mysqlRoot 'bin\mysqldump.exe'
 $pass = 'hotha-test-2026'
@@ -36,9 +36,14 @@ Check 'B 的 GTID 开启' ((Sql 3307 "SELECT @@gtid_mode") -match 'ON')
 
 # 2) 种子：A→B（mysqldump 全量）
 Write-Host "`n--- 步骤2：种子同步（A 的 hotha_demo 灌入 B）---"
+# A 侧 binlog/GTID 历史清零（2026-10-20 实测坑：数据目录残留数日旧 binlog 时，AUTO_POSITION
+# 从头重放全部历史事件——事件时间戳是旧的，Seconds_Behind_Source 显示数十万秒且追赶远超
+# 脚本的 4s 判定窗口；双侧同刻清零后事件时间戳从现在开始，追赶即时完成）
+SqlRaw 3306 "RESET BINARY LOGS AND GTIDS;" 2>$null
+if ($LASTEXITCODE -ne 0) { SqlRaw 3306 "RESET MASTER;" 2>$null }
 $insert1 = Sql 3306 "INSERT INTO hotha_demo.orders(item) VALUES('种子前-数据1'),('种子前-数据2');"
-$dumpOut = & $dump -h 127.0.0.1 -P 3306 -u root "-p$pass" --single-transaction --source-data=2 --set-gtid-purged=OFF --databases hotha_demo 2>$null
-if (-not $dumpOut) { $dumpOut = & $dump -h 127.0.0.1 -P 3306 -u root "-p$pass" --single-transaction --master-data=2 --set-gtid-purged=OFF --databases hotha_demo 2>$null }
+$dumpOut = & $dump -h 127.0.0.1 -P 3306 -u root "-p$pass" --single-transaction --source-data=2 --databases hotha_demo 2>$null
+if (-not $dumpOut) { $dumpOut = & $dump -h 127.0.0.1 -P 3306 -u root "-p$pass" --single-transaction --master-data=2 --databases hotha_demo 2>$null }
 Check 'mysqldump 导出成功' ($null -ne $dumpOut -and $dumpOut.Count -gt 10) "行数: $($dumpOut.Count)"
 # B 侧导入
 # B 侧清 GTID 历史（重灌语义，与 Provider 的 RESET BINARY LOGS 设计一致）
@@ -64,8 +69,8 @@ $replicaStatus = & $mysql -h 127.0.0.1 -P 3307 -u root "-p$pass" -e "SHOW REPLIC
 if (-not $replicaStatus) { $replicaStatus = & $mysql -h 127.0.0.1 -P 3307 -u root "-p$pass" -e "SHOW SLAVE STATUS\G" 2>$null }
 $statusFresh = & $mysql -h 127.0.0.1 -P 3307 -u root "-p$pass" -e "SHOW REPLICA STATUS\G" 2>$null
 if (-not $statusFresh) { $statusFresh = & $mysql -h 127.0.0.1 -P 3307 -u root "-p$pass" -e "SHOW SLAVE STATUS\G" 2>$null }
-$ioRunning  = ($statusFresh | Select-String '^(Replica|Slave)_IO_Running: Yes').Count -gt 0
-$sqlRunning = ($statusFresh | Select-String '^(Replica|Slave)_SQL_Running: Yes').Count -gt 0
+$ioRunning  = ($statusFresh | Select-String '\s*(Replica|Slave)_IO_Running: Yes').Count -gt 0
+$sqlRunning = ($statusFresh | Select-String '\s*(Replica|Slave)_SQL_Running: Yes').Count -gt 0
 Check '复制 IO 线程运行' $ioRunning
 Check '复制 SQL 线程运行' $sqlRunning
 
