@@ -6,20 +6,32 @@ namespace Ha.Sync.PostgreSql;
 
 /// <summary>
 /// pg 工具定位与进程调用。
-/// 定位顺序（严格）：BinDir 显式指定 → PATH → C:\Program Files\PostgreSQL\&lt;ver&gt;\bin 与 Program Files (x86)。
-/// 版本目录降序枚举，取最高版本（与实例版本不匹配时 pg_basebackup 会拒绝连接——这是期望的保护行为）。
+/// 定位顺序：BinDir 显式指定 → PATH → C:\Program Files\PostgreSQL\&lt;大版本&gt;\bin 与 Program Files (x86)。
+/// 自动探测时只认与实例大版本同名的那一个版本目录（majorVersion 传 null 才退回「最高版本」）——同机并存多个
+/// 大版本时取最高版本会让 PG10 的数据目录被 v17 的 pg_ctl/pg_rewind 操作，故障发生在切换当时而不是建任务时；
+/// pg_basebackup 对旧服务端能跑，不会替你拦住。
 /// 进程调用密码一律经 PGPASSWORD 环境变量，绝不进命令行参数/日志/stderr 回显。
 /// </summary>
 public static class PgTools
 {
-    /// <summary>找 exe 全路径；找不到返回 null（调用方给中文指引：填 Settings["binDir"]）。</summary>
-    public static string? Find(string exeName, string? binDir)
+    /// <summary>测试注入点：非 null 时 RunAsync 交给它（离线测试不真的起进程）。</summary>
+    internal static Func<string, IReadOnlyList<string>, string, CancellationToken, Task<(int ExitCode, string Error)>>? RunOverride;
+
+    /// <summary>测试注入点：自动探测工具时搜索的「Program Files」根目录（生产恒为 null=系统真实目录）。</summary>
+    internal static Func<string[]>? ProgramFilesRootsOverride;
+
+    /// <summary>测试注入点：为 true 时跳过 PATH 查找（宿主机上可能真装了 PostgreSQL，避免离线测试被它影响）。</summary>
+    internal static bool SkipPathLookup;
+
+    /// <summary>找 exe 全路径；找不到返回 null（调用方给中文指引：填 Settings["binDir"]）。
+    /// majorVersion：实例大版本（SELECT version() 的主号），用于匹配 PostgreSQL\&lt;major&gt;\bin。</summary>
+    public static string? Find(string exeName, string? binDir, int? majorVersion = null)
     {
         var name = OsCompat.IsWindows() && !exeName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
             ? exeName + ".exe"
             : exeName;
 
-        // 1) 显式 binDir 最高优先
+        // 1) 显式 binDir 最高优先（运维声明的就是它）
         if (!string.IsNullOrWhiteSpace(binDir))
         {
             var p = Path.Combine(binDir.Trim(), name);
@@ -27,10 +39,11 @@ public static class PgTools
         }
 
         // 2) PATH
-        if (TryFindOnPath(name, out var onPath)) return onPath;
+        if (!SkipPathLookup && TryFindOnPath(name, out var onPath)) return onPath;
 
-        // 3) EDB 安装器默认目录（版本降序 = 最新优先）
-        foreach (var pf in new[]
+        // 3) EDB 安装器默认目录：按实例大版本精确匹配；未探测到版本时取最高版本
+        foreach (var pf in ProgramFilesRootsOverride?.Invoke()
+                 ?? new[]
                  {
                      Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
                      Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
@@ -39,6 +52,12 @@ public static class PgTools
             if (string.IsNullOrEmpty(pf)) continue;
             var root = Path.Combine(pf, "PostgreSQL");
             if (!Directory.Exists(root)) continue;
+            if (majorVersion is { } major)
+            {
+                var bin = Path.Combine(root, major.ToString(), "bin", name);
+                if (File.Exists(bin)) return Path.GetFullPath(bin);
+                continue;
+            }
             foreach (var ver in Directory.GetDirectories(root)
                          .OrderByDescending(d => ExtractLeadingNumber(Path.GetFileName(d)) ?? -1))
             {
@@ -51,7 +70,7 @@ public static class PgTools
 
     private static int? ExtractLeadingNumber(string dirName)
     {
-        var m = System.Text.RegularExpressions.Regex.Match(dirName, @"^\D*(\d+)");
+        var m = System.Text.RegularExpressions.Regex.Match(dirName ?? "", @"^\D*(\d+)");
         return m.Success && int.TryParse(m.Groups[1].Value, out var n) ? n : null;
     }
 
@@ -62,6 +81,7 @@ public static class PgTools
         {
             try
             {
+                if (dir.Length == 0) continue;
                 var p = Path.Combine(dir, exe);
                 if (File.Exists(p)) { found = Path.GetFullPath(p); return true; }
             }
@@ -74,7 +94,7 @@ public static class PgTools
     /// <summary>
     /// 运行 pg 工具（pg_basebackup / pg_rewind / pg_ctl）。
     /// 密码经 PGPASSWORD 环境变量传入（不出现在命令行与日志）。
-    /// 返回 (exitCode, stderr 摘要)。超时或取消时杀进程树并返回错误；pg_basebackup 默认 4h、其余 10min。
+    /// 返回 (exitCode, stderr 摘要)。超时或取消时杀进程树并返回错误；默认 10min（pg_basebackup 的超时由调用方传入）。
     /// detachOutput：用于会孵化常驻子进程的命令（pg_ctl start 拉起 postgres）。重定向时 postgres
     /// 继承管道写端且不关闭，ReadToEndAsync 等 EOF 永不返回，只能靠超时兜底（实测死等 10min）；
     /// detach 模式不建管道、pg_ctl 自身退出即返回，错误看 -l 指定的 server.log。
@@ -83,6 +103,7 @@ public static class PgTools
         string exePath, IReadOnlyList<string> args, string password,
         CancellationToken ct, int timeoutSeconds = 600, bool detachOutput = false)
     {
+        if (RunOverride is not null) return await RunOverride(exePath, args, password, ct);
         var psi = new ProcessStartInfo
         {
             FileName = exePath,
@@ -131,10 +152,15 @@ public static class PgTools
     }
 
     /// <summary>pg_basebackup 参数（密码走 PGPASSWORD）。-Fp 平面格式（备侧直接当 data 目录用）、-Xs 流式 WAL、
-    /// -P 进度、-R 写 primary_conninfo+standby 标识、--slot 已存在的槽、--create-slot 不存在时先建。
+    /// -P 进度、-R 写 standby 标识与 primary_conninfo/primary_slot_name。
+    /// slot：--slot 指定一个已存在的槽；该槽正被备库消费时必须传 null（被占用的槽 pg_basebackup 用不了，
+    /// 此时它自建临时复制槽）。备库配置里的 primary_slot_name 由本模块自己写，不依赖 -R 的输出。
+    /// maxRate：--max-rate 限速（取自任务配置；空=不限速）——种子期间主库 IO 与网卡不应被备份跑满。
     /// 注意：--create-slot 与既有槽同用时 pg_basebackup 报错退出，因此由调用方先查 pg_replication_slots 幂等建槽。</summary>
-    public static IReadOnlyList<string> BaseBackupArgs(string host, int port, string user, string destDir, string slot)
-        => new[]
+    public static IReadOnlyList<string> BaseBackupArgs(string host, int port, string user, string destDir, string? slot,
+        string? maxRate = null)
+    {
+        var args = new List<string>
         {
             "-h", host,
             "-p", port.ToString(),
@@ -144,15 +170,19 @@ public static class PgTools
             "-Xs",
             "-P",
             "-R",
-            $"--slot={slot}",
         };
+        if (!string.IsNullOrWhiteSpace(slot)) args.Add("--slot=" + slot);
+        if (!string.IsNullOrWhiteSpace(maxRate)) args.Add("--max-rate=" + maxRate);
+        return args;
+    }
 
-    /// <summary>pg_rewind 参数（密码走 PGPASSWORD；--source-server 指向新主）。</summary>
-    public static IReadOnlyList<string> RewindArgs(string dataDir, string sourceHost, int sourcePort, string user)
-        => new[]
+    /// <summary>pg_rewind 参数（密码走 PGPASSWORD）。--source-server 的值是 libpq 连接串：账号名等含空格、
+    /// 引号、反斜杠时按 libpq 规则引用，否则工具解析连接串失败。</summary>
+    public static IReadOnlyList<string> RewindArgs(string dataDir, string sourceHost, int sourcePort, string user,
+        string? sslMode = null, string? sslRootCert = null) => new[]
         {
             "-D", dataDir,
-            $"--source-server=host={sourceHost} port={sourcePort} user={user} dbname=postgres",
+            "--source-server=" + PgConnString.ConnInfo(sourceHost, sourcePort, user, null, "", sslMode, sslRootCert),
         };
 
     /// <summary>pg_ctl 参数。</summary>

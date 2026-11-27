@@ -113,7 +113,7 @@ public sealed class TransferChannelTests : IAsyncLifetime
     /// <summary>MKDIR/LIST/STAT round-trip：递归建目录、单层列举（目录/文件标志与大小）、
     /// 目录与文件元信息查询、缺失文件 stat/hash 返回 null、缺失目录列举返回空（接口约定）。</summary>
     [Fact]
-    public async Task MKDIR与LIST与STAT_基本RoundTrip_缺失返回空()
+    public async Task MKDIR与LIST与STAT_基本RoundTrip_缺失文件stat为空_缺失目录列举报404()
     {
         var dir = Peer("lvl1\\lvl2");
         await _client.MkdirOnPeerAsync(dir, CancellationToken.None); // 递归建目录
@@ -134,9 +134,14 @@ public sealed class TransferChannelTests : IAsyncLifetime
         Assert.NotNull(statDir);
         Assert.True(statDir!.IsDirectory);
 
-        // 接口约定：缺失文件 stat 返回 null、缺失目录列举返回空
+        // 接口约定：缺失文件的 stat 返回 null；缺失目录的列举必须报错而不是「空清单」——
+        // 备拉比对把空清单当成完整结果，会据此把本地对应子树判为多余并删除
         Assert.Null(await _client.StatOnPeerAsync(Peer("no-such.bin"), CancellationToken.None));
-        Assert.Empty(await _client.ListOnPeerAsync(Peer("no-such-dir"), CancellationToken.None));
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => _client.ListOnPeerAsync(Peer("no-such-dir"), CancellationToken.None));
+        Assert.Contains("NotFound", ex.Message);
+        Assert.True(Directory.Exists(dir)); // 上面的失败不影响已存在的目录
+        Assert.Equal(2, (await _client.ListOnPeerAsync(Peer("lvl1"), CancellationToken.None)).Count);
     }
 
     /// <summary>GET /hash：返回对端文件 SHA256（hex 大写），与本地计算一致；
@@ -179,6 +184,10 @@ public sealed class TransferChannelTests : IAsyncLifetime
             (HttpMethod.Post, $"{baseUri}/mkdir?dir={forbiddenDir}"),
             (HttpMethod.Post, $"{baseUri}/peer/takeover"),
             (HttpMethod.Post, $"{baseUri}/peer/demote"),
+            (HttpMethod.Post, $"{baseUri}/peer/switchover"),
+            (HttpMethod.Post, $"{baseUri}/peer/promote"),
+            (HttpMethod.Post, $"{baseUri}/config-sync"),
+            (HttpMethod.Get, $"{baseUri}/partstat?path={path}"),
             (HttpMethod.Delete, $"{baseUri}/file?path={path}"),
             (HttpMethod.Put, $"{baseUri}/file?path={path}"),
         };

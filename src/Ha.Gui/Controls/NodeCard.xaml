@@ -1,0 +1,60 @@
+<UserControl x:Class="Ha.Gui.Controls.NodeCard"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:Ha.Gui.Controls">
+    <!--
+      节点卡（规格 1/2 §3.2）：只陈述这台机器自己的事实——标题（健康点 + 名称 + 角色徽标）、虚拟 IP 持有情况、
+      三根微型进度条、网卡、任务摘要；右上角「详情」展开只读属性表。
+      资源字典在本控件内合并：离开主窗口单独构造（测试 / 截图工具）时同样能解析样式与图标。
+    -->
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Styles.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Icons.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </UserControl.Resources>
+
+    <Border x:Name="Root" Background="{StaticResource BrushCard}" BorderBrush="{StaticResource BrushLine}"
+            BorderThickness="1" CornerRadius="8" Padding="16" MinWidth="360" SnapsToDevicePixels="True">
+        <StackPanel>
+            <!-- 标题行：健康点 + 节点名 + 角色徽标，右上角「详情」。节点名紧挨徽标；过长时按卡片宽度截断（宽度在 code-behind 里算） -->
+            <DockPanel LastChildFill="False">
+                <ToggleButton x:Name="DetailToggle" DockPanel.Dock="Right" Style="{StaticResource FoldHeader}" Content="详情"
+                              VerticalAlignment="Center" ToolTip="展开这台节点的只读属性" />
+                <ctl:StatusIcon x:Name="HealthDot" Glyph="None" Diameter="10" VerticalAlignment="Center" DockPanel.Dock="Left" />
+                <TextBlock x:Name="NameText" FontSize="16" FontWeight="Bold" Foreground="{StaticResource BrushText}"
+                           Margin="8,0,8,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" DockPanel.Dock="Left" />
+                <ctl:StatusBadge x:Name="RoleBadge" DockPanel.Dock="Left" VerticalAlignment="Center" />
+            </DockPanel>
+
+            <!-- 虚拟 IP：持有 / 未持有，只写这台机器自己的事实 -->
+            <TextBlock x:Name="VipText" FontSize="13" Foreground="{StaticResource BrushText}" Margin="0,6,0,0"
+                       TextTrimming="CharacterEllipsis" />
+            <!-- 健康不是「正常」时把原因写在卡面上（降级：1 个任务同步失败 / 维护中，剩余 57 分钟 / 失联…） -->
+            <TextBlock x:Name="ConditionText" FontSize="13" Margin="0,4,0,0" TextWrapping="Wrap" Visibility="Collapsed" />
+
+            <!-- 三根微型进度条（曲线色，不借用语义色） -->
+            <StackPanel x:Name="Meters" Margin="0,10,0,0" />
+
+            <!-- 网卡 -->
+            <StackPanel x:Name="NicPanel" Orientation="Horizontal" Margin="0,6,0,0">
+                <TextBlock x:Name="NicLabel" Style="{StaticResource TextCaption}" />
+                <TextBlock x:Name="NicName" Style="{StaticResource TextCaption}" Foreground="{StaticResource BrushText}" Margin="6,0,0,0" />
+                <TextBlock x:Name="NicState" Style="{StaticResource TextCaption}" Margin="6,0,0,0" />
+            </StackPanel>
+            <TextBlock x:Name="TaskText" Style="{StaticResource TextCaption}" Foreground="{StaticResource BrushText}"
+                       Margin="0,4,0,0" TextTrimming="CharacterEllipsis" />
+
+            <!-- 详情：两列只读属性表，值允许折行；内容多时只在这里出现纵向滚动条 -->
+            <Border x:Name="DetailsPanel" Visibility="Collapsed" BorderBrush="{StaticResource BrushLine}"
+                    BorderThickness="0,1,0,0" Padding="0,12,0,0" Margin="0,12,-16,-16">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                              MaxHeight="140" Padding="0,0,16,16">
+                    <StackPanel x:Name="DetailRows" />
+                </ScrollViewer>
+            </Border>
+        </StackPanel>
+    </Border>
+</UserControl>

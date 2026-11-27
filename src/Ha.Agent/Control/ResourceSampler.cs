@@ -58,6 +58,8 @@ public sealed class ResourceSampler : IDisposable
     private double _diskFreeGb;
     private double _diskTotalGb;
     private double _agentMemMb;
+    private bool _cpuValid;
+    private bool _memValid;
 
     public ResourceSampler()
     {
@@ -79,35 +81,59 @@ public sealed class ResourceSampler : IDisposable
             _lastIdle = idle;
             _lastKernel = kernel;
             _lastUser = user;
-            if (dTotal > 0)
-                _cpuPercent = Math.Max(0, Math.Min(100, (int)(100 - 100.0 * dIdle / dTotal)));
+            int? cpu = dTotal > 0
+                ? Math.Max(0, Math.Min(100, (int)(100 - 100.0 * dIdle / dTotal)))
+                : null;
 
-            var ms = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
-            if (GlobalMemoryStatusEx(ref ms))
-                _memPercent = (int)ms.dwMemoryLoad;
+            var memStat = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
+            int? mem = GlobalMemoryStatusEx(ref memStat) ? (int)memStat.dwMemoryLoad : null;
 
+            double? freeGb = null, totalGb = null;
             var root = Path.GetPathRoot(Environment.SystemDirectory) ?? "C:\\";
             try
             {
                 var drive = new DriveInfo(root);
                 if (drive.IsReady)
                 {
-                    _diskFreeGb = drive.TotalFreeSpace / Gb;
-                    _diskTotalGb = drive.TotalSize / Gb;
+                    freeGb = drive.TotalFreeSpace / Gb;
+                    totalGb = drive.TotalSize / Gb;
                 }
             }
             catch { /* 光驱等极端场景：保持旧值 */ }
 
-            _agentMemMb = Process.GetCurrentProcess().WorkingSet64 / (1024.0 * 1024);
-
-            var diskPct = _diskTotalGb > 0 ? (int)Math.Round(100.0 * _diskFreeGb / _diskTotalGb) : 0;
+            var agentMb = Process.GetCurrentProcess().WorkingSet64 / (1024.0 * 1024);
             lock (_lock)
             {
-                _points.Enqueue(new StatsPoint(DateTime.Now.ToString("HH:mm:ss"), _cpuPercent, _memPercent, diskPct));
+                if (cpu is int c) { _cpuPercent = c; _cpuValid = true; }
+                if (mem is int m) { _memPercent = m; _memValid = true; }
+                if (freeGb is double f && totalGb is double t) { _diskFreeGb = f; _diskTotalGb = t; }
+                _agentMemMb = agentMb;
+                // 历史点的 Disk 仍是「剩余」百分比（资源监控曲线的既有口径）
+                var diskFreePct = _diskTotalGb > 0 ? (int)Math.Round(100.0 * _diskFreeGb / _diskTotalGb) : 0;
+                _points.Enqueue(new StatsPoint(DateTime.Now.ToString("HH:mm:ss"), _cpuPercent, _memPercent, diskFreePct));
                 while (_points.Count > Capacity) _points.Dequeue();
             }
         }
         catch { /* 采样失败保持旧值，绝不反噬 Timer 线程 */ }
+    }
+
+    /// <summary>当前占用率，不含历史点。心跳发送线程与 status 应答用；null=该项尚无成功样本。</summary>
+    public readonly record struct OsReading(int? Cpu, int? Mem, int? DiskUsed, double? DiskFreeGb);
+
+    /// <summary>锁内只读三个百分比和剩余容量，不拷贝环形历史。</summary>
+    public OsReading Current()
+    {
+        lock (_lock)
+        {
+            int? disk = _diskTotalGb > 0
+                ? (int)Math.Round(100.0 * (_diskTotalGb - _diskFreeGb) / _diskTotalGb)
+                : null;
+            return new OsReading(
+                _cpuValid ? _cpuPercent : null,
+                _memValid ? _memPercent : null,
+                disk,
+                _diskTotalGb > 0 ? _diskFreeGb : null);
+        }
     }
 
     /// <summary>当前值 + 历史点深拷贝（管道序列化用）。</summary>
@@ -128,8 +154,11 @@ public sealed class ResourceSampler : IDisposable
         }
     }
 
+    private int _disposed;
+
     public void Dispose()
     {
+        if (System.Threading.Interlocked.Exchange(ref _disposed, 1) == 1) return;
         _timer.Dispose();
         lock (_lock) _points.Clear();
     }

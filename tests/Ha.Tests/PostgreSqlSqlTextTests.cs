@@ -215,10 +215,19 @@ public class PostgreSqlSqlTextTests
     public void PrimaryConnInfo_FullQuotedLine_PasswordDoubledQuotes()
     {
         var line = PgConnString.PrimaryConnInfo("127.0.0.1", 5432, "postgres", "p'w");
-        // 整体单引号包裹（裸写会让 PG 报 .0 语法错误拒绝启动）+ 内层单引号双写
+        // 整体单引号包裹（裸写会让 PG 报 .0 语法错误拒绝启动）
         Assert.StartsWith("primary_conninfo = '", line);
         Assert.EndsWith("'", line);
-        Assert.Contains("host=127.0.0.1 port=5432 user=postgres password=p''w", line);
+        // GUC 层去掉外层引号 = libpq 连接串原文；外层的 '' 只来自内层 '
+        var conn = FakePgWorld.Guc(line, "primary_conninfo");
+        Assert.NotNull(conn);
+        Assert.Contains("host='127.0.0.1'", conn);
+        Assert.Contains("password='p\\'w'", conn);
+        // libpq 层解析后得到原口令
+        var parsed = FakePgWorld.ParseConnInfo(conn!);
+        Assert.Equal("p'w", parsed["password"]);
+        Assert.Equal("postgres", parsed["user"]);
+        Assert.Equal("5432", parsed["port"]);
     }
 
     [Fact]
@@ -239,10 +248,14 @@ public class PostgreSqlSqlTextTests
     {
         var args = PgTools.RewindArgs(@"D:\pgdata", "10.0.0.2", 5433, "postgres");
         var src = args.Single(a => a.StartsWith("--source-server=", StringComparison.Ordinal));
-        Assert.Contains("host=10.0.0.2", src);
-        Assert.Contains("port=5433", src);
-        Assert.Contains("user=postgres", src);
         // 密码只走 PGPASSWORD，绝不出现在命令行
         Assert.DoesNotContain("password", string.Join(" ", args), StringComparison.OrdinalIgnoreCase);
+        // 值按 libpq 规则引用（单引号包裹），解析后得到原值
+        var parsed = FakePgWorld.ParseConnInfo(src["--source-server=".Length..]);
+        Assert.Equal("10.0.0.2", parsed["host"]);
+        Assert.Equal("5433", parsed["port"]);
+        Assert.Equal("postgres", parsed["user"]);
+        Assert.Equal("postgres", parsed["dbname"]);
     }
+
 }

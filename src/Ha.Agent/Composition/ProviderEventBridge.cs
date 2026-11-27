@@ -1,4 +1,5 @@
 using Ha.Core.Support;
+using FilesEventSink = Ha.Sync.Files.FileEventSink;
 using SqlServerEventSink = Ha.Sync.SqlServer.EventSink;
 using PostgreSqlEventSink = Ha.Sync.PostgreSql.EventSink;
 using MySqlEventSink = Ha.Sync.MySql.EventSink;
@@ -24,6 +25,7 @@ internal static class ProviderEventBridge
     private static Action<string, string>? _sqlServer;
     private static Action<string, string>? _postgreSql;
     private static Action<string, string>? _mySql;
+    private static Action<string, string>? _files;
 
     /// <summary>把各 Provider 的静态事件接到宿主事件日志。可在 Alerter 创建后调用；重复调用安全。</summary>
     public static void Attach(RingEventLog log)
@@ -35,6 +37,9 @@ internal static class ProviderEventBridge
         PostgreSqlEventSink.OnEvent += _postgreSql;
         _mySql = (level, message) => Forward(log, "mysql", level, message);
         MySqlEventSink.OnEvent += _mySql;
+        // 文件任务的滞后 / 冲突隔离 / 来历不明文件等事件：不接线时只进 Console，界面上看不到
+        _files = (level, message) => Forward(log, "files", level, message);
+        FilesEventSink.OnEvent += _files;
     }
 
     /// <summary>解绑全部 Provider 事件（服务停止时调用；进程退出场景可省略）。</summary>
@@ -43,6 +48,7 @@ internal static class ProviderEventBridge
         if (_sqlServer is not null) { SqlServerEventSink.OnEvent -= _sqlServer; _sqlServer = null; }
         if (_postgreSql is not null) { PostgreSqlEventSink.OnEvent -= _postgreSql; _postgreSql = null; }
         if (_mySql is not null) { MySqlEventSink.OnEvent -= _mySql; _mySql = null; }
+        if (_files is not null) { FilesEventSink.OnEvent -= _files; _files = null; }
     }
 
     /// <summary>

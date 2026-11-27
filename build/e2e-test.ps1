@@ -1,10 +1,13 @@
 ﻿# HotHA 端到端验收测试（单机双进程模拟双机）
 # 场景：A(主) + B(备) 双进程 → 杀 A → B 接管
-# 用法：powershell -ExecutionPolicy Bypass -File build\e2e-test.ps1
+# 用法：powershell -ExecutionPolicy Bypass -File build\e2e-test.ps1 [-Force]（-Force：本机装有真实 HotHA 产品/配置时仍然运行，默认拒跑）
 # 兼容 Windows PowerShell 5.1（Start-Process 无 -Environment，靠环境变量快照继承）
 
+param([switch]$Force)
 $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'host-guard.ps1')   # 宿主机保护：本机装有真实 HotHA 产品/配置时默认拒跑（-Force 才继续）
+Assert-HotHaE2EHost -Force:$Force
 $binDir = Join-Path $root 'dist/agent'
 $e2eDir = Join-Path $env:TEMP ("hotha-e2e-" + [guid]::NewGuid().ToString('N').Substring(0,8))
 $dirA = Join-Path $e2eDir 'A'

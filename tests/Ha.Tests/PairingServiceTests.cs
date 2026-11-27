@@ -16,13 +16,15 @@ namespace Ha.Tests;
 [Collection("EnvSensitive")]
 public sealed class PairingServiceTests : IDisposable
 {
+    private readonly string? _oldDir = Environment.GetEnvironmentVariable("HOTHA_CONFIG_DIR"); // Dispose 时原样恢复，不得置 null（见 TestEnv）
+
     public PairingServiceTests()
     {
         Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR",
             Path.Combine(Path.GetTempPath(), "hotha-pairing-test-" + Guid.NewGuid().ToString("N")[..8]));
     }
 
-    public void Dispose() => Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", null);
+    public void Dispose() => Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", _oldDir);
 
     [Fact]
     public void 正确码消费通过_且一次性()

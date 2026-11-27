@@ -29,6 +29,7 @@ public partial class OptionsDialog : Window
             <= 500 => 2,
             _ => 3,
         };
+        ChkAutoStart.IsChecked = AutostartTask.Exists();
     }
 
     private void BtnOk_Click(object sender, RoutedEventArgs e)
@@ -46,6 +47,18 @@ public partial class OptionsDialog : Window
             "1000" => 1000,
             _ => 0, // 不限制
         };
+
+        // 开机自启：计划任务本体为事实源，勾选态差异才动 schtasks（GUI 是提权进程，可直接建 HIGHEST 任务）
+        var wantAuto = ChkAutoStart.IsChecked == true;
+        if (wantAuto != AutostartTask.Exists())
+        {
+            var err = wantAuto ? AutostartTask.Create() : AutostartTask.Delete();
+            if (err is not null)
+            {
+                TbError.Text = "开机自启设置失败：" + err;
+                return;
+            }
+        }
 
         PollSeconds = sec;
         MessageLimit = limit;

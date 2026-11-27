@@ -1,0 +1,10 @@
+<UserControl x:Class="Ha.Gui.Wizard.PageHeader"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- 向导每一步的页头：24px 标题 + 最多两行的说明（13px 次要色）。说明为空时整行收起。 -->
+    <StackPanel>
+        <TextBlock x:Name="TitleText" Style="{StaticResource TextTitle}" TextWrapping="Wrap" />
+        <TextBlock x:Name="DescriptionText" FontSize="{StaticResource FsBody}" Foreground="{StaticResource BrushTextSecondary}"
+                   TextWrapping="Wrap" Margin="0,4,0,0" Visibility="Collapsed" />
+    </StackPanel>
+</UserControl>

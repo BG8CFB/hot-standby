@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    HotHA 管理控制台的离屏截图工具（开发用，不进 HotHA.slnx、不进安装包）。
+    net10.0-windows + WPF 控制台宿主，引用 Ha.Gui 工程，进程内 RenderTargetBitmap 渲染各窗口为 PNG。
+    依赖 Ha.Gui 的 InternalsVisibleTo("UxShots")：要用它的注入入口（假的管道通道）与测试开关。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>UxShots</RootNamespace>
+    <AssemblyName>UxShots</AssemblyName>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <!-- DPI 档由构建参数选：-p:UxDpi=100（进程不感知 DPI，根 DPI=1.0）/ -p:UxDpi=150（PerMonitorV2，取宿主显示器当前缩放） -->
+  <PropertyGroup Condition="'$(UxDpi)' == '100'">
+    <ApplicationManifest>app-100.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(UxDpi)' != '100'">
+    <ApplicationManifest>app-150.manifest</ApplicationManifest>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Ha.Gui\Ha.Gui.csproj" />
+  </ItemGroup>
+
+</Project>

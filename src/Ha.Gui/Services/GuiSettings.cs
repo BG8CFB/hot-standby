@@ -6,16 +6,21 @@ namespace Ha.Gui.Services;
 /// <summary>
 /// 控制台（GUI）本地偏好持久化：与集群配置（%ProgramData%\HotHA\cluster.json，服务侧事实）分离，
 /// 只存 GUI 自身行为参数。文件=%LocalAppData%\HotHA\gui.json，损坏/缺失一律回默认值（不弹窗阻塞启动）。
-/// 轮询间隔与消息保留条数两项可持久化（在「选项」里修改）；重连间隔不设——
-/// HotHA 轮询即重连（每次 Poll 都是独立管道连接，失败自然计入离线提示），单设参数无真实语义。
+/// 轮询间隔与事件页保留条数由「设置 ▸ 控制台」修改；窗口尺寸与位置每次关窗前记下，下次启动恢复。
 /// </summary>
 public sealed class GuiSettings
 {
-    /// <summary>状态轮询周期（秒），即连接状态信息的刷新间隔。范围 1~10，默认 2。</summary>
+    /// <summary>状态轮询周期（秒）。范围 1~10，默认 2。</summary>
     public int PollSeconds { get; set; } = 2;
 
-    /// <summary>在线消息区保留条数上限。范围 50~1000，默认 200。</summary>
+    /// <summary>事件页保留条数上限。范围 50~1000，默认 200；落盘 10000 表示「不限制」。</summary>
     public int MessageLimit { get; set; } = 200;
+
+    /// <summary>上次关闭时的窗口位置与尺寸（逻辑单位）；任一为 null 或从未记过则按首次启动规则取。</summary>
+    public double? WindowLeft { get; set; }
+    public double? WindowTop { get; set; }
+    public double? WindowWidth { get; set; }
+    public double? WindowHeight { get; set; }
 
     private static readonly object Gate = new();
     private static string SettingsPath =>
@@ -37,7 +42,7 @@ public sealed class GuiSettings
             }
             catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
             {
-                GuiLocalLog.Warn($"读取 GUI 设置失败，使用默认值：{ex.Message}");
+                GuiLocalLog.Warn($"读取控制台设置失败，使用默认值：{ex.Message}");
                 return new GuiSettings();
             }
         }
@@ -55,8 +60,16 @@ public sealed class GuiSettings
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                GuiLocalLog.Warn($"保存 GUI 设置失败：{ex.Message}");
+                GuiLocalLog.Warn($"保存控制台设置失败：{ex.Message}");
             }
         }
+    }
+
+    /// <summary>上次记下的窗口位置与尺寸；没有完整记录时为 null。</summary>
+    public WindowPlacement.WindowRect? SavedWindow()
+    {
+        if (WindowLeft is null || WindowTop is null || WindowWidth is null || WindowHeight is null) return null;
+        if (double.IsNaN(WindowLeft.Value) || double.IsNaN(WindowTop.Value) || double.IsNaN(WindowWidth.Value) || double.IsNaN(WindowHeight.Value)) return null;
+        return new WindowPlacement.WindowRect(WindowLeft.Value, WindowTop.Value, WindowWidth.Value, WindowHeight.Value);
     }
 }

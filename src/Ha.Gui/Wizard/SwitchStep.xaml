@@ -1,0 +1,99 @@
+<w:WizardPage x:Class="Ha.Gui.Wizard.SwitchStep"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:Ha.Gui.Controls"
+             xmlns:w="clr-namespace:Ha.Gui.Wizard">
+    <!-- 向导第 ⑥ 步（创建支）：切换设置。受控服务清单（顺序 | 服务，行高 28）+ 清单下方一行操作按钮；
+         回切策略两张单选卡（术语按规格第 9 节用「回切」，不用「切回」）；「网络隔离时停止本机的受控服务」默认勾选（GUI-DECISIONS §2.3）。
+         页面要连同底部的说明一起放进 880×600（编辑模式还多一条提示带），所以间距都收着放。 -->
+    <w:WizardPage.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Wizard/WizardStyles.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Icons.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </w:WizardPage.Resources>
+
+    <StackPanel>
+        <w:PageHeader Title="设置切换时要启动的服务"
+                      Description="节点故障、备节点接管时会按这个顺序启动下面的 Windows 服务。可以留空。" />
+
+        <!-- 受控服务：清单在上、操作按钮一行在下。按钮不放右侧竖排，清单卡就不会被按钮撑高 -->
+        <Border Style="{StaticResource WizardCard}" MinHeight="80" ClipToBounds="True" Margin="0,12,0,0">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="24" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <Grid Margin="12,0,12,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="48" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="顺序" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1" Text="服务" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                </Grid>
+                <ListBox x:Name="ServiceList" Grid.Row="1" Style="{StaticResource ListPlain}" ItemContainerStyle="{StaticResource RowCompact}"
+                         SelectionChanged="ServiceList_SelectionChanged">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="48" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="{Binding Order}" FontSize="{StaticResource FsCaption}" Foreground="{StaticResource BrushTextSecondary}" VerticalAlignment="Center" />
+                                <TextBlock Grid.Column="1" Text="{Binding Display}" FontSize="{StaticResource FsBody}" VerticalAlignment="Center"
+                                           TextTrimming="CharacterEllipsis" ToolTip="{Binding Display}" />
+                            </Grid>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+                <TextBlock x:Name="ServiceEmpty" Grid.Row="0" Grid.RowSpan="2" Text="还没有选择服务（可以留空）"
+                           FontSize="{StaticResource FsBody}" Foreground="{StaticResource BrushTextSecondary}"
+                           HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+            </Grid>
+        </Border>
+        <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+            <ctl:CommandButton x:Name="BtnPickService" Style="{StaticResource BtnInline}" Content="选择服务" Click="BtnPickService_Click" />
+            <ctl:CommandButton x:Name="BtnMoveUp" Style="{StaticResource BtnInline}" Content="上移" Margin="8,0,0,0" Click="BtnMoveUp_Click"
+                                IsEnabled="False" DisabledReason="先在列表里选中一个服务" />
+            <ctl:CommandButton x:Name="BtnMoveDown" Style="{StaticResource BtnInline}" Content="下移" Margin="8,0,0,0" Click="BtnMoveDown_Click"
+                                IsEnabled="False" DisabledReason="先在列表里选中一个服务" />
+            <ctl:CommandButton x:Name="BtnRemoveService" Style="{StaticResource BtnInline}" Content="移除" Margin="8,0,0,0" Click="BtnRemoveService_Click"
+                                IsEnabled="False" DisabledReason="先在列表里选中一个服务" />
+        </StackPanel>
+
+        <TextBlock Text="回切策略" Style="{StaticResource FieldLabel}" Margin="0,12,0,0" />
+        <StackPanel Margin="0,8,0,0">
+            <RadioButton x:Name="CardManual" Style="{StaticResource RoleCard}" Height="52" GroupName="Failback" Checked="Card_Checked">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="120" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="手动回切（推荐）" Style="{StaticResource CardTitle}" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1" Text="原主节点恢复后备节点继续提供服务，由你决定何时回切。" Style="{StaticResource CardHint}" VerticalAlignment="Center" Margin="0" />
+                </Grid>
+            </RadioButton>
+            <RadioButton x:Name="CardAuto" Style="{StaticResource RoleCard}" Height="52" Margin="0" GroupName="Failback" Checked="Card_Checked">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="120" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="自动回切" Style="{StaticResource CardTitle}" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1" Text="原主节点恢复且数据追平 5 分钟后自动回切，业务会再中断一次。" Style="{StaticResource CardHint}" VerticalAlignment="Center" Margin="0" />
+                </Grid>
+            </RadioButton>
+        </StackPanel>
+
+        <CheckBox x:Name="ChkIsolated" Style="{StaticResource CheckIn}" Margin="0,12,0,0"
+                  Checked="ChkIsolated_Changed" Unchecked="ChkIsolated_Changed" Content="网络隔离时停止本机的受控服务" />
+        <!-- 说明在最小窗口宽度（800）下也要一行放下 -->
+        <TextBlock Style="{StaticResource FieldHelp}" Margin="20,4,0,0"
+                   Text="与另一台服务器和见证都失联时，停止上面的服务并释放虚拟 IP，避免两台同时对外服务。" />
+        <w:InlineResult x:Name="PageError" />
+    </StackPanel>
+</w:WizardPage>

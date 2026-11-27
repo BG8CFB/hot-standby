@@ -1,0 +1,70 @@
+<UserControl x:Class="Ha.Gui.Controls.OverviewPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:Ha.Gui.Controls">
+    <!--
+      概览页（规格 1/2 §3.1）：先回答「现在保护着没有」——集群指标行、两张节点卡、中间的链路带、最近事件。
+      高度不够时先压缩最近事件（能放几行放几行，只放得下一行时折成一行），再压缩指标卡（单行）。
+    -->
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Styles.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Icons.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </UserControl.Resources>
+
+    <Grid x:Name="Root" Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- 集群指标：四等分 -->
+        <UniformGrid x:Name="MetricsHost" Rows="1" Columns="4" Margin="-8,-8,-8,-8" />
+
+        <!-- 两张节点卡 + 链路带 -->
+        <Grid Grid.Row="1" Margin="0,16,0,16">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+            <DockPanel Grid.Row="0" Margin="0,0,0,8">
+                <Button x:Name="SwapButton" DockPanel.Dock="Right" Width="28" Height="28" Padding="0" MinWidth="0"
+                        Style="{StaticResource BtnIcon}" Click="SwapButton_Click" ToolTip="交换两个节点的显示位置（只影响显示，不改集群）">
+                    <ctl:Icon Data="{StaticResource GeoSwapSides}" Width="16" Height="16" />
+                </Button>
+                <TextBlock Text="节点" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+            </DockPanel>
+            <Grid x:Name="CardsRow" Grid.Row="1">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" MinWidth="300" />
+                    <ColumnDefinition Width="16" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="16" />
+                    <ColumnDefinition Width="*" MinWidth="300" />
+                </Grid.ColumnDefinitions>
+            </Grid>
+        </Grid>
+
+        <!-- 最近事件：高度随剩余空间伸缩 -->
+        <Border x:Name="EventsCard" Grid.Row="2" Background="{StaticResource BrushCard}" BorderBrush="{StaticResource BrushLine}"
+                BorderThickness="1" CornerRadius="8" Padding="16,10,16,10" MinHeight="64" SnapsToDevicePixels="True"
+                SizeChanged="EventsCard_SizeChanged">
+            <DockPanel>
+                <DockPanel DockPanel.Dock="Top" Margin="0,0,0,4" LastChildFill="False">
+                    <TextBlock Text="最近事件" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource BrushText}" />
+                    <TextBlock x:Name="MoreLink" DockPanel.Dock="Right" Style="{StaticResource TextLink}" Text="查看全部事件 ›"
+                               MouseLeftButtonUp="MoreLink_Click" />
+                </DockPanel>
+                <StackPanel x:Name="CompactLine" Orientation="Horizontal" Visibility="Collapsed" Height="28" />
+                <ScrollViewer x:Name="RecentScroll" VerticalScrollBarVisibility="Disabled" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel x:Name="RecentList" />
+                </ScrollViewer>
+                <ctl:EmptyState x:Name="RecentEmpty" Visibility="Collapsed" />
+            </DockPanel>
+        </Border>
+    </Grid>
+</UserControl>

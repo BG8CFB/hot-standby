@@ -12,6 +12,12 @@ public static class EventTriggers
     public const string IsolationRecovery = "IsolationRecovery";
     public const string DualPrimaryLose = "DualPrimaryLose";
     public const string Failback = "Failback";
+
+    /// <summary>全部合法触发器名（配置校验用）。</summary>
+    public static readonly string[] All =
+    {
+        Takeover, Demote, IsolationStop, IsolationRecovery, DualPrimaryLose, Failback,
+    };
 }
 
 /// <summary>
@@ -28,6 +34,10 @@ public sealed class EventHookRunner
 {
     private readonly RingEventLog _log;
     private readonly ConcurrentDictionary<string, byte> _running = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>钩子超时秒数的上限。Task.Delay 只接受约 24.8 天以内的时长（net48 上限更低），超出即抛
+    /// ArgumentOutOfRangeException——钩子进程已经启动却既不被等待也不被杀，重入闸门随即释放等于失管。</summary>
+    internal const int MaxTimeoutSec = 86400;
 
     public EventHookRunner(RingEventLog log) => _log = log;
 
@@ -88,7 +98,9 @@ public sealed class EventHookRunner
             }
             var stdout = p.StandardOutput.ReadToEndAsync();
             var stderr = p.StandardError.ReadToEndAsync();
-            var timeout = TimeSpan.FromSeconds(hook.TimeoutSec > 0 ? hook.TimeoutSec : 30);
+            // 非正数按默认 30s，超过上限截断到 1 天：保证下面的超时等待始终有效
+            var timeoutSec = Math.Min(hook.TimeoutSec > 0 ? hook.TimeoutSec : 30, MaxTimeoutSec);
+            var timeout = TimeSpan.FromSeconds(timeoutSec);
             // 超时判定用 WhenAny 而非 WaitForExitAsync(ct)：net4x polyfill 的取消语义是
             // 「放弃等待」且已启动的阻塞委托不会转 Canceled——await 会一直等到进程自然退出，
             // 超时分支在 net48 永不触发（2026-10-20 实测暴露；同 TcpProbeAsync 的处理模式）

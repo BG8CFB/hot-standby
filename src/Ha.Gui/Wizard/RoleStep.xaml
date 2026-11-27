@@ -1,0 +1,41 @@
+<w:WizardPage x:Class="Ha.Gui.Wizard.RoleStep"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:w="clr-namespace:Ha.Gui.Wizard">
+    <!-- 向导第 ① 步（创建支与加入支共用）：三张纵向单选卡，默认选中第一张。
+         选中「加入现有集群」后步骤栏整体切换为加入支（规格 1/2 §4.1 ①）。 -->
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Wizard/WizardStyles.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Icons.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </UserControl.Resources>
+
+    <StackPanel>
+        <w:PageHeader Title="这台机器在集群里担任什么角色？"
+                      Description="两台服务器都装好 HotHA 后，先在正在对外提供服务的那台上运行本向导，做完会得到一个配对码。" />
+
+        <StackPanel Margin="0,24,0,0">
+            <RadioButton x:Name="CardPrimary" Style="{StaticResource RoleCard}" GroupName="Role" Checked="Card_Checked">
+                <StackPanel>
+                    <TextBlock Text="本机做主节点" Style="{StaticResource CardTitle}" />
+                    <TextBlock Text="现在由这台机器对外提供服务，另一台做备用。" Style="{StaticResource CardHint}" />
+                </StackPanel>
+            </RadioButton>
+            <RadioButton x:Name="CardStandby" Style="{StaticResource RoleCard}" GroupName="Role" Checked="Card_Checked">
+                <StackPanel>
+                    <TextBlock Text="本机做备节点" Style="{StaticResource CardTitle}" />
+                    <TextBlock Text="这台机器只做备用，稍后再和对端配对。" Style="{StaticResource CardHint}" />
+                </StackPanel>
+            </RadioButton>
+            <RadioButton x:Name="CardJoin" Style="{StaticResource RoleCard}" GroupName="Role" Checked="Card_Checked">
+                <StackPanel>
+                    <TextBlock Text="加入现有集群" Style="{StaticResource CardTitle}" />
+                    <TextBlock Text="主节点已经配置完成，这里输入它给出的配对码。" Style="{StaticResource CardHint}" />
+                </StackPanel>
+            </RadioButton>
+        </StackPanel>
+    </StackPanel>
+</w:WizardPage>

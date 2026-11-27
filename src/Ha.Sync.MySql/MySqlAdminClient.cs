@@ -19,9 +19,18 @@ internal sealed class MySqlAdminClient : IAsyncDisposable
 
     private MySqlAdminClient(string connectionString) => _connectionString = connectionString;
 
-    /// <summary>建立管理员连接并探测版本。adminUser/adminPassword 为管理员账号（缺省 root）。</summary>
-    public static async Task<MySqlAdminClient> OpenAsync(string host, int port, string adminUser, string adminPassword, CancellationToken ct)
+    /// <summary>缺省连接超时（秒）：运行期管理连接——实例正常时毫秒级返回，实例宕机时等满即报错。</summary>
+    public const int DefaultConnectTimeoutSeconds = 10;
+
+    /// <summary>建立管理员连接并探测版本。adminUser/adminPassword 为管理员账号（缺省 root）。
+    /// connectTimeoutSeconds 供有总预算的调用方（任务设置校验）收紧；缺省 10s。
+    /// 失败条件：连接/认证失败或版本号不可解析时抛 MySqlException / FormatException。</summary>
+    public static async Task<MySqlAdminClient> OpenAsync(
+        string host, int port, string adminUser, string adminPassword, CancellationToken ct,
+        int connectTimeoutSeconds = DefaultConnectTimeoutSeconds)
     {
+        var openHook = OpenOverride;
+        if (openHook is not null) return await openHook(host, port, adminUser, connectTimeoutSeconds, ct);
         var csb = new MySqlConnectionStringBuilder
         {
             Server = host,
@@ -31,7 +40,7 @@ internal sealed class MySqlAdminClient : IAsyncDisposable
             Database = "", // 不选库：CHANGE REPLICATION / SET GLOBAL / SHOW 均可执行
             AllowUserVariables = true,
             CharacterSet = "utf8mb4",
-            ConnectionTimeout = 10,
+            ConnectionTimeout = (uint)Math.Max(1, connectTimeoutSeconds),
             DefaultCommandTimeout = 300,
             SslMode = MySqlSslMode.Preferred,
             AllowPublicKeyRetrieval = true, // caching_sha2_password 本机/内网握手取公钥
@@ -50,7 +59,7 @@ internal sealed class MySqlAdminClient : IAsyncDisposable
 
     public async Task<object?> ExecuteScalarAsync(string sql, CancellationToken ct)
     {
-        var hook = ExecOverride;
+        var hook = InstanceExec ?? ExecOverride;
         if (hook is not null) return await hook(sql, ct);
         await using var cmd = await CreateCommandAsync(sql, ct);
         return await cmd.ExecuteScalarAsync(ct);
@@ -58,7 +67,7 @@ internal sealed class MySqlAdminClient : IAsyncDisposable
 
     public async Task<int> ExecuteAsync(string sql, CancellationToken ct)
     {
-        var hook = ExecOverride;
+        var hook = InstanceExec ?? ExecOverride;
         if (hook is not null)
             return await hook(sql, ct) is int boxed ? boxed : 0; // 测试桩常见应答 0/版本串：非 int 视作 0 行
         await using var cmd = await CreateCommandAsync(sql, ct);
@@ -73,6 +82,25 @@ internal sealed class MySqlAdminClient : IAsyncDisposable
     /// </summary>
     internal static Func<string, CancellationToken, Task<object?>>? ExecOverride;
 
+    /// <summary>同一注入点的「按连接实例」形态：OpenOverride 建出的每个客户端各带自己的钩子，测试据此把
+    /// 本机与对端、多台假实例区分开。生产恒为 null。</summary>
+    internal Func<string, CancellationToken, Task<object?>>? InstanceExec;
+    internal Func<string, CancellationToken, Task<List<MySqlRow>>>? InstanceRows;
+
+    /// <summary>连接建立的测试注入点（生产行恒为 null）。非 null 时不建真实连接：按 (host, port, user) 返回
+    /// 经 CreateForTests 构造的客户端，或抛异常模拟实例不可达；入参带调用方给的连接超时预算。</summary>
+    internal static Func<string, int, string, int, CancellationToken, Task<MySqlAdminClient>>? OpenOverride;
+
+    /// <summary>不经网络构造客户端：版本与执行钩子由测试指定。</summary>
+    internal static MySqlAdminClient CreateForTests(
+        string version,
+        Func<string, CancellationToken, Task<object?>>? exec,
+        Func<string, CancellationToken, Task<List<MySqlRow>>>? rows)
+    {
+        var client = new MySqlAdminClient("") { Version = MySqlVersion.Parse(version), InstanceExec = exec, InstanceRows = rows };
+        return client;
+    }
+
     /// <summary>执行并返回首行（列名→值文本），无行返回 null。用于 SHOW VARIABLES / SHOW REPLICA STATUS。</summary>
     public async Task<MySqlRow?> QuerySingleRowAsync(string sql, CancellationToken ct)
     {
@@ -83,7 +111,7 @@ internal sealed class MySqlAdminClient : IAsyncDisposable
     /// <summary>执行并返回全部行（列名→值文本）。用于 SHOW DATABASES 等多行结果。</summary>
     public async Task<List<MySqlRow>> QueryRowsAsync(string sql, CancellationToken ct)
     {
-        var hook = QueryRowsOverride;
+        var hook = InstanceRows ?? QueryRowsOverride;
         if (hook is not null) return await hook(sql, ct);
         var rows = new List<MySqlRow>();
         await using var cmd = await CreateCommandAsync(sql, ct);
@@ -132,8 +160,10 @@ internal sealed class MySqlAdminClient : IAsyncDisposable
         return SqlText.ParseReplicaStatus(row);
     }
 
-    /// <summary>读取本机 binlog 写入坐标（SHOW MASTER STATUS / SHOW BINARY LOG STATUS），无 binlog 返回 null。</summary>
-    public async Task<DumpCoordinates?> GetMasterCoordinatesAsync(CancellationToken ct)
+    /// <summary>读取本机 binlog 当前写入坐标（计划内切换排空的目标位点）。未开 binlog 返回 null。
+    /// 这里读的是「本机自己写到哪了」，只用来与对端的执行位点比较——绝不是拿去给副本当挂载起点
+    ///（位点复制不回补起点之前的事件，那种用法会让副本永久缺失此前的事务）。</summary>
+    public async Task<DumpCoordinates?> GetBinlogCoordinatesAsync(CancellationToken ct)
     {
         foreach (var sql in SqlText.MasterStatusCandidates(Version))
         {
@@ -180,6 +210,19 @@ internal sealed class MySqlAdminClient : IAsyncDisposable
         var v = await GetVariableAsync("server_id", ct);
         return uint.TryParse(v, out var id) ? id : 0;
     }
+
+    /// <summary>单值查询 → 字符串（NULL/非字符串按空串）。经 ExecuteScalarAsync，测试桩可接管。</summary>
+    public async Task<string> GetScalarStringAsync(string sql, CancellationToken ct) =>
+        await ExecuteScalarAsync(sql, ct) as string ?? "";
+
+    /// <summary>本机 GTID 执行全集（@@GLOBAL.gtid_executed）。分叉检测与基线快照的数据源。</summary>
+    public Task<string> GetGtidExecutedAsync(CancellationToken ct) => GetScalarStringAsync("SELECT @@GLOBAL.gtid_executed", ct);
+
+    /// <summary>实例 UUID（初始化时生成、落 auto.cnf）：副本状态里的 Source_UUID 与之比对即可判定
+    /// 「对端在复制本机」；也用作自动 server_id 的稳定来源。</summary>
+    public Task<string> GetServerUuidAsync(CancellationToken ct) => GetScalarStringAsync("SELECT @@server_uuid", ct);
+
+    public Task<string> GetSessionSqlModeAsync(CancellationToken ct) => GetScalarStringAsync("SELECT @@SESSION.sql_mode", ct);
 
     public async ValueTask DisposeAsync()
     {
@@ -231,12 +274,21 @@ internal static class MySqlTools
     /// 运行 MySQL 客户端工具（mysqldump / mysql）。
     /// 密码经 MYSQL_PWD 环境变量传入（不出现在命令行与日志）。
     /// stdinFilePath 提供时把文件内容灌入进程 stdin（导入用）。
-    /// 返回 (exitCode, stderr 摘要)。超时或取消时杀进程并返回错误。
+    /// 返回 (exitCode, stderr 摘要)。超时或取消时杀进程并返回 (-1, 原因)。
+    /// 失败条件：进程启动失败返回 (-1, "进程启动失败")；子进程提前退出（stdin 断管）不抛异常，
+    /// 仍返回它的退出码与 stderr——导入是否成功只认退出码。
     /// </summary>
+    /// <summary>客户端工具调用的测试注入点（同 ExecOverride 模式，生产行恒为 null）。非 null 时 RunAsync
+    /// 不启动真实进程，直接委托——种子流程（导出/导入编排）的离线测试用。</summary>
+    internal static Func<string, IReadOnlyList<string>, string, string?, CancellationToken, Task<(int ExitCode, string Error)>>? RunOverride;
+
     public static async Task<(int ExitCode, string Error)> RunAsync(
         string exePath, IReadOnlyList<string> args, string password,
         string? stdinFilePath, CancellationToken ct, int timeoutSeconds = 7200)
     {
+        var hook = RunOverride;
+        if (hook is not null) return await hook(exePath, args, password, stdinFilePath, ct);
+
         var psi = new ProcessStartInfo
         {
             FileName = exePath,
@@ -259,15 +311,21 @@ internal static class MySqlTools
 
         var errTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
         var outTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
-        var feedTask = Task.CompletedTask;
         try
         {
             if (stdinFilePath is not null)
             {
                 using var fs = File.OpenRead(stdinFilePath);
-                await fs.CopyToAsync(proc.StandardInput.BaseStream, 81920, timeoutCts.Token); // net48 无 CopyToAsync(Stream, ct) 重载，81920=两轨缺省缓冲
-                await proc.StandardInput.FlushAsync();
-                proc.StandardInput.Close();
+                // 子进程中途退出（导入遇到 SQL 错误、连接被拒）后 stdin 管道随之关闭，继续灌入会抛
+                // IOException——那是子进程的失败而不是调用方的异常：吞掉它，走到下面取真实退出码与 stderr
+                try
+                {
+                    await fs.CopyToAsync(proc.StandardInput.BaseStream, 81920, timeoutCts.Token); // net48 无 CopyToAsync(Stream, ct) 重载，81920=两轨缺省缓冲
+                    await proc.StandardInput.FlushAsync();
+                }
+                catch (IOException) { /* 管道已关：由进程退出码定性 */ }
+                catch (ObjectDisposedException) { /* 管道已关：由进程退出码定性 */ }
+                try { proc.StandardInput.Close(); } catch (IOException) { /* 已关闭 */ } catch (ObjectDisposedException) { /* 已关闭 */ }
             }
             await proc.WaitForExitAsync(timeoutCts.Token);
         }

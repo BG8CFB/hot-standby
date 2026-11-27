@@ -1,0 +1,127 @@
+<w:ApplyPageBase x:Class="Ha.Gui.Wizard.ConfirmStep"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:Ha.Gui.Controls"
+             xmlns:w="clr-namespace:Ha.Gui.Wizard"
+             SizeChanged="Page_SizeChanged">
+    <!-- 向导第 ⑦ 步（创建支）：确认并启动。摘要两列（集群名可编辑）；点「开始保护」后摘要换成执行进度列表，
+         结果 A / B / C 显示在进度列表下方；全部成功时嵌入配对码面板（规格 1/2 §4.1 ⑦）。 -->
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Wizard/WizardStyles.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Icons.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </UserControl.Resources>
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Margin="0,0,0,4">
+            <w:PageHeader x:Name="Header" Title="确认配置" Description="核对下面的配置，然后点「开始保护」。" />
+
+            <Border x:Name="SummaryPanel" Style="{StaticResource WizardCard}" Padding="16" Margin="0,16,0,0">
+                <StackPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="120" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="集群名" Style="{StaticResource SummaryLabel}" VerticalAlignment="Center" />
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <TextBox x:Name="TbClusterName" Style="{StaticResource InputBox}" Width="260" MaxLength="32"
+                                     TextChanged="TbClusterName_Changed" LostFocus="TbClusterName_LostFocus" />
+                        </StackPanel>
+                    </Grid>
+                    <w:FieldHint x:Name="NameError" Target="{Binding ElementName=TbClusterName}" Margin="120,4,0,0" />
+
+                    <Grid Margin="0,8,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="120" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="本机角色" Style="{StaticResource SummaryLabel}" />
+                        <TextBlock x:Name="RoleValue" Grid.Column="1" Style="{StaticResource SummaryValue}" />
+                    </Grid>
+                    <Grid Margin="0,6,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="120" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="心跳地址与端口" Style="{StaticResource SummaryLabel}" />
+                        <TextBlock x:Name="HeartbeatValue" Grid.Column="1" Style="{StaticResource SummaryValue}" />
+                    </Grid>
+                    <Grid Margin="0,6,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="120" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="见证地址" Style="{StaticResource SummaryLabel}" />
+                        <TextBlock x:Name="WitnessValue" Grid.Column="1" Style="{StaticResource SummaryValue}" />
+                    </Grid>
+                    <Grid Margin="0,6,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="120" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="虚拟 IP" Style="{StaticResource SummaryLabel}" />
+                        <TextBlock x:Name="VipValue" Grid.Column="1" Style="{StaticResource SummaryValue}" />
+                    </Grid>
+                    <Grid Margin="0,6,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="120" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="同步任务" Style="{StaticResource SummaryLabel}" />
+                        <StackPanel Grid.Column="1">
+                            <TextBlock x:Name="JobsValue" Style="{StaticResource SummaryValue}" />
+                            <Expander x:Name="JobsDetail" Style="{StaticResource Fold}" Header="查看明细" Margin="0,0,0,0" Visibility="Collapsed">
+                                <TextBlock x:Name="JobsDetailText" FontSize="{StaticResource FsBody}" Foreground="{StaticResource BrushText}"
+                                           TextWrapping="Wrap" Margin="0,4,12,0" />
+                            </Expander>
+                        </StackPanel>
+                    </Grid>
+                    <Grid Margin="0,6,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="120" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="受控服务" Style="{StaticResource SummaryLabel}" />
+                        <TextBlock x:Name="ServicesValue" Grid.Column="1" Style="{StaticResource SummaryValue}" />
+                    </Grid>
+                    <Grid Margin="0,6,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="120" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="回切策略" Style="{StaticResource SummaryLabel}" />
+                        <TextBlock x:Name="FailbackValue" Grid.Column="1" Style="{StaticResource SummaryValue}" />
+                    </Grid>
+                    <TextBlock x:Name="ChangedAreas" Style="{StaticResource FieldHelp}" Margin="0,10,0,0" Foreground="{StaticResource BrushPrimary}"
+                               TextWrapping="Wrap" Visibility="Collapsed" />
+                </StackPanel>
+            </Border>
+
+            <!-- 执行与结果：左栏是执行进度与结论；全部成功、等待对端加入时右栏放配对码面板（两栏并排才放得进一屏） -->
+            <Grid x:Name="ExecutionPanel" Visibility="Collapsed" Margin="0,16,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="16" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <StackPanel x:Name="ProgressColumn">
+                    <TextBlock Text="执行进度" Style="{StaticResource FieldLabel}" />
+                    <ctl:StepList x:Name="Progress" Margin="0,4,0,0" />
+                    <w:ResultBanner x:Name="Banner" Margin="0,12,0,0" />
+                    <StackPanel x:Name="ResultActions" Orientation="Horizontal" Margin="0,4,0,0" Visibility="Collapsed">
+                        <Button Style="{StaticResource BtnLink}" Content="导出对端配置文件…" Click="BtnExport_Click" />
+                    </StackPanel>
+                    <Expander x:Name="DetailFold" Style="{StaticResource Fold}" Header="详细信息" Margin="0,8,0,0" Visibility="Collapsed">
+                        <TextBlock x:Name="DetailText" FontSize="{StaticResource FsBody}" Foreground="{StaticResource BrushTextSecondary}"
+                                   TextWrapping="Wrap" Margin="0,4,12,0" />
+                    </Expander>
+                </StackPanel>
+                <w:PairCodePanel x:Name="PairPanel" Grid.Column="2" VerticalAlignment="Top" Visibility="Collapsed" />
+            </Grid>
+        </StackPanel>
+    </ScrollViewer>
+</w:ApplyPageBase>

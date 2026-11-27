@@ -25,7 +25,10 @@ public static class SettingsKeys
     /// <summary>本机实例名，默认 "."（默认实例）；命名实例写 ".\SQLEXPRESS"。</summary>
     public const string Instance = "Instance";
 
-    /// <summary>对端机器名或 IP；留空时取 SyncRuntime.PeerAddress 兜底。</summary>
+    /// <summary>
+    /// 对端机器名或 IP；留空时取 SyncRuntime.PeerAddress 兜底。对端实例名/端口与本机不同时，可写成完整数据源
+    /// （"主机\实例名" 或 "主机,端口"），此时原样作为对端数据源，不再按本机 Instance 换算。
+    /// </summary>
     public const string PeerHost = "PeerHost";
 
     /// <summary>备份文件保留小时数，默认 24。到期后主节点清本地已推送文件、备节点清已应用文件。</summary>
@@ -70,4 +73,48 @@ public static class SettingsKeys
     /// 范围与限制见 LoginSync 类注释（msdb 作业/链接服务器不覆盖）。
     /// </summary>
     public const string SyncLogins = "SyncLogins";
+
+    /// <summary>
+    /// SQL 认证的登录名，默认 "sa"。两节点必须使用同一个登录名与同一口令（任务 Settings 两节点共享），
+    /// 且该登录名在两端都具备 sysadmin 级权限（日志传送需要 BACKUP / RESTORE / 服务器级登录名 / ALTER DATABASE）。
+    /// 留空即 "sa"。
+    /// </summary>
+    public const string SqlUser = "SqlUser";
+
+    /// <summary>
+    /// 到 SQL Server 的连接加密：Optional（默认，保持既有部署不变——只加密登录包、不认证服务器）/
+    /// Mandatory（全部流量加密）/ Strict（TDS 8.0，仅 SQL Server 2022 起支持）。详见 ConnString 类注释。
+    /// </summary>
+    public const string Encrypt = "Encrypt";
+
+    /// <summary>
+    /// "false" = 校验服务器证书（证书链受信任、在有效期内、主机名匹配）。仅在 Encrypt=Mandatory 下有意义；
+    /// 默认 "true"（信任自签证书，不认证服务器）。设为 false 前两端实例必须装好证书，否则连不上。
+    /// </summary>
+    public const string TrustServerCertificate = "TrustServerCertificate";
+
+    /// <summary>
+    /// 接管时应用积压日志的时间预算（秒），默认 600；0 = 不限时（数据优先，接管耗时随积压增长）。
+    /// 预算耗尽仍有未应用的日志时直接恢复可写并告警：未应用的文件保留在备份目录供人工核对，
+    /// 接管后的库缺少这部分数据。
+    /// </summary>
+    public const string PromoteBudgetSec = "PromoteBudgetSec";
+
+    /// <summary>
+    /// 登录名变更同步的检查间隔（秒），默认 60：每轮只查主库一次登录名集合指纹，变化才向对端重放。
+    /// 即登录名的新建/改密/禁用最迟此时延内到达对端。
+    /// </summary>
+    public const string LoginSyncIntervalSec = "LoginSyncIntervalSec";
+
+    /// <summary>备份目录所在卷的可用空间告警阈值（百分比），默认 15：低于即发 WARN。</summary>
+    public const string SpaceWarnPercent = "SpaceWarnPercent";
+
+    /// <summary>备份目录所在卷的可用空间严重告警阈值（百分比），默认 5：低于即发 ERROR（再往下 BACKUP LOG 会失败、主库日志无法截断）。</summary>
+    public const string SpaceCriticalPercent = "SpaceCriticalPercent";
+
+    /// <summary>
+    /// 对端副本确认失效（日志链断裂/库不在还原态）后的最短重种子间隔（秒），默认 600。
+    /// 若每次重种子后很快再断（典型是本库同时存在其它日志备份），按此间隔节流重种子而不是每分钟全量重灌一次。
+    /// </summary>
+    public const string MinReseedIntervalSec = "MinReseedIntervalSec";
 }

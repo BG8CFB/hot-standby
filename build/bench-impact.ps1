@@ -3,9 +3,12 @@
 # mysqlslap（create-schema=hotha_demo，负载落在被复制库）、文件负载（2000×4KB 写+全量读）。
 # 结果以 RESULT|key|value 行输出（尾部汇总），供回填验证记录。
 # 前置：dist\agent 已发布；本机便携版 PG/MySQL（E:\hotstandby-dbtest）已解压。
-# 用法：powershell -ExecutionPolicy Bypass -File build\bench-impact.ps1
+# 用法：powershell -ExecutionPolicy Bypass -File build\bench-impact.ps1 [-Force]（-Force：本机装有真实 HotHA 产品/配置时仍然运行，默认拒跑）
+param([switch]$Force)
 $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'host-guard.ps1')   # 宿主机保护：本机装有真实 HotHA 产品/配置时默认拒跑（-Force 才继续）
+Assert-HotHaE2EHost -Force:$Force
 $binDirAgent = Join-Path $root 'dist\agent'
 $dbRoot = 'E:\hotstandby-dbtest'
 $pass = 'hotha-test-2026'; $passRepl = 'hotha-repl-2026'
@@ -40,13 +43,16 @@ function Clear-PortAgents($ports) {
 WStep 'Part1 PostgreSQL 吞吐：同步关（单实例）vs 同步开（standby 流复制）'
 $env:PGPASSWORD = $pass
 $pgA = Join-Path $dbRoot 'pg-a'; $pgB = Join-Path $dbRoot 'pg-b'
+$e2e = Join-Path $env:TEMP ("hotha-bench-pg-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$dirA = Join-Path $e2e 'A'; $dirB = Join-Path $e2e 'B'
+New-Item -ItemType Directory -Force -Path "$dirA\HotHA", "$dirB\HotHA" | Out-Null
 Clear-PortAgents 27600, 27601, 27610, 27611
 foreach ($d in $pgA, $pgB) { & (Join-Path $pgBin 'pg_ctl.exe') -D $d -m fast stop 2>$null | Out-Null }
 Remove-Item -Recurse -Force $pgA, $pgB -ErrorAction SilentlyContinue
 # 删除失败（postgres 仍占用）必须显式失败：静默跳过会让该侧带着旧 standby 状态跑本轮（e2e-db-pg 教训）
 if ((Test-Path $pgA) -or (Test-Path $pgB)) { Fail 'pg-a/pg-b 数据目录删除失败（postgres.exe 占用？），手工处理后重跑'; exit 1 }
 Get-ChildItem "$dbRoot\pg-*.hotha-bak-*" -Directory -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -Recurse -Force (Join-Path $env:ProgramData 'HotHA\pg-seed') -ErrorAction SilentlyContinue
+Remove-HotHaSeedDirs "$dirA\HotHA", "$dirB\HotHA"   # 只清本次运行配置目录下的种子；%ProgramData%\HotHA 的真实种子不碰
 Remove-Item -Recurse -Force (Join-Path $env:TEMP 'hotha-pg-seed') -ErrorAction SilentlyContinue
 & "$PSScriptRoot\dbtest-native.ps1" -Engine pg 2>$null | Out-Null
 $env:PGCLIENTENCODING = 'GBK'
@@ -66,9 +72,6 @@ Write-Host "同步关 TPS 各轮: $($off -join ', ') 均值: $offAvg"
 $results['pg_tps_off'] = $offAvg
 
 # 起双 Agent（PG 任务），等 B standby 且 wal receiver 进入 streaming
-$e2e = Join-Path $env:TEMP ("hotha-bench-pg-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
-$dirA = Join-Path $e2e 'A'; $dirB = Join-Path $e2e 'B'
-New-Item -ItemType Directory -Force -Path "$dirA\HotHA", "$dirB\HotHA" | Out-Null
 $mkPg = {
     param($name, $selfPort, $peerPort, $tp, $peerTp, $prefer, $port, $peerPortDb, $dataDir)
     @{
@@ -143,7 +146,7 @@ My 3306 'CREATE DATABASE IF NOT EXISTS hotha_demo; CREATE TABLE IF NOT EXISTS ho
 $e2e2 = Join-Path $env:TEMP ("hotha-bench-my-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $dirA2 = Join-Path $e2e2 'A'; $dirB2 = Join-Path $e2e2 'B'
 New-Item -ItemType Directory -Force -Path "$dirA2\HotHA", "$dirB2\HotHA" | Out-Null
-Remove-Item -Recurse -Force (Join-Path $env:ProgramData 'HotHA\mysql-seed') -ErrorAction SilentlyContinue
+Remove-HotHaSeedDirs "$dirA2\HotHA", "$dirB2\HotHA"   # 同上：只清本次运行配置目录下的种子
 $mkMy = {
     param($name, $selfPort, $peerPort, $tp, $peerTp, $prefer, $port, $peerPortDb, $sid, $peerSid)
     @{

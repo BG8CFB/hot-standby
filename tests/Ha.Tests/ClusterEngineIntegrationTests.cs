@@ -13,13 +13,14 @@ namespace Ha.Tests;
 /// 自动回切门控（数据未追平阻塞 → 追平后放行）。
 /// VIP 实际绑定需要管理员权限，引擎对 netsh 失败有容错（记日志不崩），断言只验证角色逻辑。
 /// </summary>
-[Collection("EnvSensitive")] // 依赖 NodeStateStore 进程内 Token（ephemeral 兜底），与改 HOTHA_* 环境变量的类必须串行
+[Collection("EnvSensitive")] // 改写 HOTHA_CONFIG_DIR / HOTHA_TOKEN（进程级环境变量）+ 固定端口，与同类用例必须串行
 public class ClusterEngineIntegrationTests : IAsyncLifetime
 {
     private const int PortA = 25390;
     private const int PortB = 25391;
 
     private readonly string _cfgDir = Path.Combine(Path.GetTempPath(), $"hotha-it-{Guid.NewGuid():N}");
+    private readonly string? _oldCfgDir = Environment.GetEnvironmentVariable("HOTHA_CONFIG_DIR"); // Dispose 时原样恢复，不得置 null（见 TestEnv）
 
     private static ClusterConfig MakeConfig(bool preferPrimary, int hbPort, int? peerPort) => new()
     {
@@ -39,10 +40,17 @@ public class ClusterEngineIntegrationTests : IAsyncLifetime
         Vip = new VipConfig { Ip = "203.0.113.77", PrefixLength = 24 } // TEST-NET-3 保留段，netsh 绑定会失败但引擎容错
     };
 
-    public Task InitializeAsync() { Directory.CreateDirectory(_cfgDir); return Task.CompletedTask; }
+    // 每个用例独占一份 node-state / token：引擎经 HOTHA_CONFIG_DIR 解析它们，LastEpoch 从 0 起、不与其它类共享
+    public Task InitializeAsync()
+    {
+        Directory.CreateDirectory(_cfgDir);
+        Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", _cfgDir);
+        return Task.CompletedTask;
+    }
 
     public async Task DisposeAsync()
     {
+        Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", _oldCfgDir);
         try { Directory.Delete(_cfgDir, true); } catch { /* 临时目录清理尽力而为 */ }
         await Task.CompletedTask;
     }
@@ -56,7 +64,7 @@ public class ClusterEngineIntegrationTests : IAsyncLifetime
         public IReadOnlyList<ReplicaLagState> GetReplicaLags() => Array.Empty<ReplicaLagState>();
         public Task PauseAllAsync() => Task.CompletedTask;
         public Task ResumeAllAsync(NodeRole role) => Task.CompletedTask;
-        public Task ReconcileAsync(ClusterConfig cfg, NodeRole role) => Task.CompletedTask;
+        public Task ReconcileAsync(ClusterConfig cfg, NodeRole role, bool peerOnline) => Task.CompletedTask;
         public bool IsBuilt => true;
         public Task<bool> WaitBuiltAsync(TimeSpan timeout) => Task.FromResult(true);
         public Task StopAllAsync() => Task.CompletedTask;
@@ -88,7 +96,7 @@ public class ClusterEngineIntegrationTests : IAsyncLifetime
         public IReadOnlyList<ReplicaLagState> GetReplicaLags() => Array.Empty<ReplicaLagState>();
         public Task PauseAllAsync() { Calls.Enqueue("PauseAll"); return Task.CompletedTask; }
         public Task ResumeAllAsync(NodeRole role) { Calls.Enqueue($"ResumeAll:{role}"); return Task.CompletedTask; }
-        public Task ReconcileAsync(ClusterConfig cfg, NodeRole role) { Calls.Enqueue($"Reconcile:{role}"); return Task.CompletedTask; }
+        public Task ReconcileAsync(ClusterConfig cfg, NodeRole role, bool peerOnline) { Calls.Enqueue($"Reconcile:{role}"); return Task.CompletedTask; }
         public bool IsBuilt => Built;
         public Task<bool> WaitBuiltAsync(TimeSpan timeout) => Task.FromResult(Built);
         public Task StopAllAsync() { Calls.Enqueue("StopAll"); return Task.CompletedTask; }
@@ -114,7 +122,7 @@ public class ClusterEngineIntegrationTests : IAsyncLifetime
         public IReadOnlyList<ReplicaLagState> GetReplicaLags() => Array.Empty<ReplicaLagState>();
         public Task PauseAllAsync() => Task.CompletedTask;
         public Task ResumeAllAsync(NodeRole role) => Task.CompletedTask;
-        public Task ReconcileAsync(ClusterConfig cfg, NodeRole role) => Task.CompletedTask;
+        public Task ReconcileAsync(ClusterConfig cfg, NodeRole role, bool peerOnline) => Task.CompletedTask;
         public bool IsBuilt => true;
         public Task<bool> WaitBuiltAsync(TimeSpan timeout) => Task.FromResult(true);
         public Task StopAllAsync() => Task.CompletedTask;
@@ -141,7 +149,7 @@ public class ClusterEngineIntegrationTests : IAsyncLifetime
         public IReadOnlyList<ReplicaLagState> GetReplicaLags() => Array.Empty<ReplicaLagState>();
         public Task PauseAllAsync() => Task.CompletedTask;
         public Task ResumeAllAsync(NodeRole role) => Task.CompletedTask;
-        public Task ReconcileAsync(ClusterConfig cfg, NodeRole role) => Task.CompletedTask;
+        public Task ReconcileAsync(ClusterConfig cfg, NodeRole role, bool peerOnline) => Task.CompletedTask;
         public bool IsBuilt => true;
         public Task<bool> WaitBuiltAsync(TimeSpan timeout) => Task.FromResult(true);
         public Task StopAllAsync() => Task.CompletedTask;
@@ -448,9 +456,8 @@ public class ClusterEngineIntegrationTests : IAsyncLifetime
 
                 // 模拟对端 B（长期接管、epoch 极高的在任主）持续发心跳——用真实 HeartbeatChannel
                 // 生成合法 HMAC 报文；epoch 高于 A → 双主仲裁让 A 归位为备（C10：epoch 高者胜）。
-                // peerEpoch 必须动态取 A 的实际 epoch 再加裕量：本类不隔离 HOTHA_CONFIG_DIR，
-                // LastEpoch 经 %ProgramData%\HotHA\node-state.json 跨测试运行单调累积，写死固定
-                // 大数终会被超越而让让位断言悬空（实测 LastEpoch=9000040 时固定 9_000_000 确定性失败）
+                // peerEpoch 必须动态取 A 的实际 epoch 再加裕量：A 的 epoch 起点取自 node-state 的 LastEpoch
+                // （重启恢复语义），写死的大数不保证高于它，会让让位断言悬空
                 var peerEpoch = LastLoggedEpoch(logA) + 1_000_000;
                 await using var fakeB = new Ha.Net.HeartbeatChannel("IT-NODE-B", "127.0.0.1", 25395, "it-c7-token");
                 await fakeB.SendAsync("127.0.0.1", (int)NodeRole.Primary, 0, true, epoch: peerEpoch, sendPort: PortA);
@@ -636,7 +643,8 @@ public class ClusterEngineIntegrationTests : IAsyncLifetime
                 await Task.Delay(300);
             Assert.Equal(NodeRole.Primary, engineB.Snapshot().MyRole); // 刚升主的新主留住
             Assert.Equal(NodeRole.Standby, engineA.Snapshot().MyRole); // 旧主让位——无双备死锁
-            Assert.Contains(logA.Snapshot(), e => e.Message.Contains("epoch 优势已验证")); // 降级前确认门生效
+            // 确认门：旧主先让出、再等对端升主的确认；确认到了才以备节点收尾（对端没升起来则收回主角色）
+            Assert.Contains(logA.Snapshot(), e => e.Message.Contains("对端已升主并确认"));
 
             // 终态稳定性：3s 内恰好一方 Primary，无仲裁反复横跳
             for (var i = 0; i < 6; i++)

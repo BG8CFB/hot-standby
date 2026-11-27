@@ -6,10 +6,12 @@
 #       → 不切换（心跳在就不切）；断链期间的写入在恢复后差异补同步
 #   N3 见证可达但对端 IP 可达（备机侧网络部分故障）：心跳单向丢 + 见证 127.0.0.2 可达 +
 #       对端 IP 127.0.0.1 可达（单机拓扑天然成立）→ 三条件缺一 → 不接管
-# 用法：powershell -ExecutionPolicy Bypass -File build\e2e-net-matrix.ps1 [-Keep]
-param([switch]$Keep)
+# 用法：powershell -ExecutionPolicy Bypass -File build\e2e-net-matrix.ps1 [-Keep] [-Force]（-Force：本机装有真实 HotHA 产品/配置时仍然运行，默认拒跑）
+param([switch]$Keep, [switch]$Force)
 $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'host-guard.ps1')   # 宿主机保护：本机装有真实 HotHA 产品/配置时默认拒跑（-Force 才继续）
+Assert-HotHaE2EHost -Force:$Force
 $binDir = Join-Path $root 'dist\agent'
 if (-not (Test-Path "$binDir\Ha.Agent.exe")) { Write-Host "[FAIL] 未找到 $binDir\Ha.Agent.exe（先 build\publish-all.cmd）" -f Red; exit 1 }
 $e2e = Join-Path $env:TEMP ("hotha-netmx-" + [guid]::NewGuid().ToString('N').Substring(0,8))

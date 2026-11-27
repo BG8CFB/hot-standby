@@ -8,25 +8,28 @@ namespace Ha.Sync.Files;
 
 /// <summary>
 /// 文件目录镜像 Provider（Id="files"）：主节点 SourceDir 实时镜像到备节点 DestDir。
-/// 机制：FileSystemWatcher（64KB 缓冲，Changed/Created/Deleted/Renamed）→ ChangeAccumulator 防抖
-/// （同路径折叠上限 500ms + 3s 静默批处理）→ 经 ISyncTransfer 推送到对端；
-/// 周期性（ScanIntervalSec，默认 300s）、Watcher 缓冲溢出与传输恢复触发的全量比对兜底。
+/// 机制：FileSystemWatcher（64KB 缓冲，Changed/Created/Deleted/Renamed）→ ChangeAccumulator 逐路径防抖
+/// （最后一次事件后静默 3 秒出队，热文件至多滞留 10 秒）→ 经 ISyncTransfer 推送到对端；
+/// 周期性（ScanIntervalSec，默认 300s）、目录重命名与传输恢复触发的全量比对兜底。
 /// 方向模型：StartAsync(role) 决定方向——Primary=主动推送（SourceDir→对端 DestDir），
-/// Standby=被动接收（HTTP 接收端由引擎的 TransferServer 承担）+ CatchUp 时从对端 SourceDir 拉取补齐。
+/// Standby=被动接收（HTTP 接收端由引擎的 TransferServer 承担）+ 周期轻量对账给出真实状态 + CatchUp 时从对端拉取补齐。
 /// 一个 Provider 实例管理多个 job（Dictionary），运行时状态与传输操作均串行化（每 job 一个信号量）。
-/// 传输特性：HTTP 通道（IEnhancedSyncTransfer）下分块流式限速（1MB/块过令牌桶，消除先长等后突发）、
-///  PUT 保留源 mtime、内容 SHA256 校验（端到端，verifyChecksum 开关再加全量比对复核）、受管根内目录递归删除；
-/// 推送指纹持久化到配置目录（服务重启后已同步文件不重推）。
-/// 业务影响控制：初始全量可配置低峰窗口（InitialSyncWindow，如 22:00-06:00）——窗口外推迟执行并在
-/// 状态中显示「等待业务低峰窗口」（审计缺陷 C13）。
-/// 防误删铁律：任一侧目录扫描不完整（权限/IO/列举失败）时禁用镜像删除并把告警写入状态——
-/// 「对端/本地没有」可能是枚举失败而非真删除（审计缺陷 C11/C12）。
-/// IO 优先级：监控循环（扫描/推送/哈希）固定在 Lowest 优先级专用线程（单线程泵，见 StartActiveLoops 注释）。
-/// 失败韧性：批次推送失败不丢事件（重新入队 + 指数退避 5s→60s 封顶），恢复后立即快速比对；
-/// Watcher Error 后指数退避重建监听。中文路径全程按路径字面量处理，不做任何编码/ASCII 假设。
+/// 传输特性：HTTP 通道（IEnhancedSyncTransfer）下分块流式限速（1MB/块过令牌桶）、PUT 保留源 mtime、
+/// 内容 SHA256 校验（端到端，verifyChecksum 开关再加全量比对复核）、大文件断点续传、受管根内目录递归删除。
+/// 推送前先把源文件落到本机快照（见 FileSnapshot）：业务正在读写的文件也能读到一份确定的内容，哈希与发送用同一份数据。
+/// 数据安全三条铁律：
+///  ① 任一侧目录扫描不完整（权限/IO/列举失败）时禁用镜像删除并把告警写入状态（审计缺陷 C11/C12）；
+///  ② 镜像删除只删本任务同步过的路径——目标端有、源端没有、台账里也没有的文件是「来历不明」的文件，只告警不删，
+///     用户明确发起的完全镜像才清除（FIL-07：备机上与任务无关的数据曾被递归删除）；
+///  ③ 覆盖/删除对端文件前先比台账：对端那一版在上次同步之后被改过（原主任期内没来得及同步出去的写入）就先隔离到
+///     目标目录下的 _HotHA_冲突文件\<时间>\<相对路径>，再写本机版本，绝不静默丢失（FIL-06）。
+/// 失败韧性：传输层失败（对端不可达）→ 任务级退避 5s→60s；单个文件推不动（被占用/读到一半被改写/对端拒收）→
+/// 只让该文件指数退避 5s→300s，同任务其他文件照常同步（FIL-05）。对端不可达时先做 3 秒轻量探测快速失败（FIL-03）。
+/// 业务影响控制：初始全量可配置低峰窗口（InitialSyncWindow）；窗口外不阻塞调用方，由运行时到窗口自动执行；
+/// 扫描/推送/哈希全部跑在后台模式（Very Low IO 优先级）的专用泵线程上（见 StartActiveLoops 注释）。
 /// 注意：本模块属应用层，async 方法一律不 ConfigureAwait(false)——低优先级泵依赖同步上下文流转。
 /// </summary>
-    public sealed class FileSyncProvider : ISyncProvider, ISwitchDivergenceProbe
+public sealed partial class FileSyncProvider : ISyncProvider, ISwitchDivergenceProbe, IPlannedSwitchoverHook
 {
     public string Id => "files";
     public string DisplayName => "文件目录镜像同步";
@@ -35,53 +38,57 @@ namespace Ha.Sync.Files;
     /// <summary>分块流式推送的块大小（1MB）：每块独立过令牌桶，限速均匀；文件小于块退化为一次。</summary>
     private const long PushChunkBytes = 1024 * 1024;
 
-    /// <summary>LagSeconds 告警阈值（秒）：距上次成功同步超过该值在状态中标注（事件日志告警需组合根注入日志通道）。</summary>
-    private const int LagAlertThresholdSec = 300;
-
-    /// <summary>断点续传启用的最小文件大小（8MB）：小于它的文件多一次 partstat RTT 不值得。</summary>
-    private const long ResumeMinBytes = 8 * 1024 * 1024;
-
-    /// <summary>续传匹配校验的头部哈希长度（1MB，与 TransferServer /partstat 口径一致）。</summary>
-    private const int ResumeHeadBytes = 1024 * 1024;
+    /// <summary>LagSeconds 告警阈值（秒）：距上次成功同步超过该值发告警事件并标注状态（任务书第五章第 5 条）。</summary>
+    internal const int LagAlertThresholdSec = 300;
 
     /// <summary>
-    /// 批量推送并发度（rclone transfers=4 对标）：网络等待并行、本地盘 IO 仍串行
-    /// （低优先级泵单线程 + PumpContext 串行化延续——await 对端响应期间泵线程可发起下一个文件）。
+    /// 批量推送并发度（rclone transfers=4 对标）：网络等待并行、本地盘 IO 仍受低优先级泵约束。
     /// 海量小文件首同步/追平时间约除以 N；限速令牌桶全局共享不受影响（并发的是等待不是带宽）。
     /// </summary>
     private const int PushConcurrency = 4;
 
     /// <summary>
-    /// 事件风暴上卷阈值（syncthing watchaggregator maxFiles=512 对标）：
-    /// 待处理变更积压超过该值即放弃逐条传播，丢弃积压并请求全量比对（对账幂等收敛，结果等价；
-    /// 代价=一轮比对而非 N 次单文件推）。防 64KB Watcher 缓冲爆掉前的事件风暴拖垮消费循环。
+    /// 事件风暴上卷阈值（syncthing watchaggregator maxFiles=512 对标）：待处理变更积压超过该值即放弃逐条传播，
+    /// 丢弃积压并请求全量比对（对账幂等收敛）。删除事件例外——MirrorDeletes 关闭时全量比对不会删它们，必须保留。
     /// </summary>
-    private const int PendingStormThreshold = 1000;
+    internal static int PendingStormThreshold = 1000; // static 而非 const：测试用小阈值复现风暴
+
+    /// <summary>一轮里连续这么多条传输层失败即熔断本轮（对端在比对中途掉线时不必把每个文件都等一遍连接超时）。</summary>
+    private const int TransportFailCircuitThreshold = 3;
+
+    /// <summary>对端连通性探测的硬超时：对端断电时 TCP 连接要约 21 秒才失败，探测不能等那么久。</summary>
+    internal static readonly TimeSpan PeerProbeTimeout = TimeSpan.FromSeconds(3);
+
+    /// <summary>目录重命名/Watcher Error 触发的即时全量比对的最小间隔：应用频繁重命名目录时不至于每秒两次全盘扫描。</summary>
+    private static readonly TimeSpan RescanMinInterval = TimeSpan.FromSeconds(5);
+
+    /// <summary>告警类事件的限频间隔（与各数据库 Provider 的滞后/持续错误告警同口径）。</summary>
+    private static readonly TimeSpan AlertInterval = TimeSpan.FromMinutes(5);
+
+    internal const string StateSyncing = "Syncing";
+    internal const string StateCaughtUp = "CaughtUp";
+    internal const string StateError = "Error";
+    internal const string StateIdle = "Idle";
 
     private readonly object _lock = new();
     private readonly Dictionary<string, JobRuntime> _jobs = new(StringComparer.Ordinal);
-    /// <summary>指纹持久化根目录（null=配置目录缺省解析；测试传入隔离目录）。</summary>
+    /// <summary>指纹目录（null=配置目录缺省解析；测试传入隔离目录，不得写宿主机真实 ProgramData）。</summary>
     private readonly string? _fingerprintBaseDir;
 
     public FileSyncProvider(string? fingerprintBaseDir = null) => _fingerprintBaseDir = fingerprintBaseDir;
 
     // ---------- 校验 ----------
 
+    /// <summary>
+    /// 配置校验：结构（路径形态、危险目录、源目标自嵌套、限速取值、窗口格式）+ 数值项 + 主节点上源目录必须存在。
+    /// 只看得到单个任务：与其他任务的目标目录重叠由 ValidateJobSet（配置校验入口）和运行时的 RuntimeProblem 兜底。
+    /// 返回人可读的错误（null=通过）。禁止在此写任何状态。
+    /// </summary>
     public string? ValidateSettings(SyncJobDefinition job, bool onPrimary)
     {
         var s = job.Settings;
-        var src = s.Get(FileSyncSettings.KeySourceDir).Length > 0
-            ? s.Get(FileSyncSettings.KeySourceDir)
-            : s.Get(FileSyncSettings.KeySourceDirAlias);
-        if (string.IsNullOrWhiteSpace(src))
-            return "缺少源目录：请填写主节点上要镜像的目录（如 D:\\AppFiles）";
-        if (!Path.IsPathRooted(src))
-            return "源目录必须是绝对路径（如 D:\\AppFiles）";
-        var dst = s.Get(FileSyncSettings.KeyDestDir).Length > 0
-            ? s.Get(FileSyncSettings.KeyDestDir)
-            : s.Get(FileSyncSettings.KeyTargetDirAlias);
-        if (!string.IsNullOrWhiteSpace(dst) && !Path.IsPathRooted(dst))
-            return "目标目录必须是绝对路径，或留空（留空=与源目录同路径）";
+        var structural = FileSyncSettings.Validate(s);
+        if (structural is not null) return structural;
         var sc = s.Get(FileSyncSettings.KeyScanIntervalSec);
         if (sc.Length > 0 && (!int.TryParse(sc, out var n) || n <= 0))
             return "ScanIntervalSec 必须是正整数（秒）";
@@ -94,14 +101,28 @@ namespace Ha.Sync.Files;
         var vc = s.Get(FileSyncSettings.KeyVerifyChecksum);
         if (vc.Length > 0 && !IsBoolish(vc))
             return "VerifyChecksum 只能是 true/false（或 1/0）";
-        var iw = s.Get(FileSyncSettings.KeyInitialSyncWindow);
-        if (iw.Length == 0) iw = s.Get(FileSyncSettings.KeyInitialSyncWindowAlias);
-        if (iw.Length > 0 && !FileSyncSettings.TryParseWindow(iw.Trim(), out _, out _))
-            return "InitialSyncWindow 格式不合法：应为 HH:mm-HH:mm（如 22:00-06:00，可跨午夜），且起止时间不能相同";
-        if (onPrimary && !Directory.Exists(src))
-            return $"SourceDir 目录不存在：{src}（请在主节点上先创建该目录）";
+        try
+        {
+            var cfg = FileSyncSettings.FromJob(job);
+            if (onPrimary && !Directory.Exists(cfg.SourceDir))
+                return $"SourceDir 目录不存在：{cfg.SourceDir}（请在主节点上先创建该目录）";
+        }
+        catch (InvalidOperationException ex)
+        {
+            return ex.Message;
+        }
         return null;
     }
+
+    /// <summary>
+    /// 多任务联合校验：同一集群内两个文件任务的目标目录相同或互相包含而源目录不同时拒绝——两任务的比对会互相删对方
+    /// 推送的文件。ValidateSettings 只看得到单个任务，配置保存/引擎应对本 Provider 的全部任务调用本方法。
+    /// 返回每条冲突的中文说明（空=无冲突）。
+    /// </summary>
+    public static IReadOnlyList<string> ValidateJobSet(IEnumerable<SyncJobDefinition> jobs) =>
+        PathSafety.CrossJobDestOverlap(jobs.Where(j => j.Kind == SyncKind.Files))
+            .Select(c => c.Reason)
+            .ToList();
 
     private static bool IsBoolish(string v) =>
         bool.TryParse(v, out _) || v.Trim() is "1" or "0";
@@ -109,33 +130,75 @@ namespace Ha.Sync.Files;
     // ---------- 生命周期 ----------
 
     /// <summary>
-    /// 全量初始同步 = 一次完整比对。Primary 视角执行（补推缺失/过旧文件、补建目录、按配置删除对端多余项）；
+    /// 全量初始同步 = 一次完整比对。Primary 视角执行（补建目录、补推缺失/过旧文件、按保护规则删除对端多余项）；
     /// Standby 调用时直接返回成功——方向由引擎控制，Standby 只被动接收（PUT 端点写 DestDir）。
-    /// 限速在运行时构造时即按 Cfg 生效（引擎流程 InitialSyncAsync 先于 StartAsync，此前存在
-    /// 「限速在 StartActiveLoops 才 Configure、初始全量阶段不限速」的缺陷）。
-    /// 低峰窗口（审计缺陷 C13）：配置 InitialSyncWindow 时窗口外不启动比对——轮询等待（≤30s 一拍），
-    /// 状态实时显示「等待业务低峰窗口」，窗口开启后自动执行；未配置窗口行为不变（立即执行）。
-    /// 返回中文错误或 null。
+    /// 不阻塞调用方（FIL-02）：配置了低峰窗口且当前不在窗口内时立即返回「已排期」说明，窗口开启后由运行时自动执行，
+    /// 状态实时显示「等待业务低峰窗口」；窗口内则把比对投递到低优先级泵并在它结束时返回其结果——
+    /// 全程可被调用方 CancellationToken 与 StopAsync 打断（每个目录、每批文件检查一次）。
+    /// 返回语义：null=这一轮初始比对已执行且无失败；非 null=未执行（已排期/正在进行）或执行了但有失败项的原因。
+    /// 「已执行且有失败项」时 InitialSyncDone 标记照样落盘：残留的个别文件由运行时按单文件退避重试，
+    /// 不落盘会让引擎的 reconcile 每分钟在线程上内联重跑一遍全量比对。
     /// </summary>
     public async Task<string?> InitialSyncAsync(SyncJobDefinition job, NodeRole role, CancellationToken ct)
     {
         if (role != NodeRole.Primary) return null;
 
-        var rt = GetOrCreate(job, pushMode: true);
-
-        while (rt.Cfg.HasInitialSyncWindow && !rt.Cfg.IsInInitialSyncWindow(DateTime.Now))
+        JobRuntime rt;
+        try { rt = GetOrCreate(job, pushMode: true); }
+        catch (InvalidOperationException ex) { return ex.Message; }
+        var problem = RuntimeProblem(rt);
+        if (problem is not null)
         {
-            var wait = rt.Cfg.DelayUntilWindowStart(DateTime.Now);
-            rt.Status.SetState("Syncing", $"等待业务低峰窗口 {rt.Cfg.InitialSyncWindow}（约 {FormatWait(wait)} 后开始初始全量同步）");
-            // Math.Clamp 为 netcore2+ API，net4x 轨手写夹取
-            await Task.Delay(TimeSpan.FromSeconds(Math.Max(1, Math.Min(30, wait.TotalSeconds))), ct);
+            rt.Status.SetError(problem);
+            return problem;
         }
 
-        var err = await RunFullCompareAsync(rt, ct);
-        // 落盘标记（Hyper-V 矩阵实测缺陷）：不持久化时引擎 reconcile（按 NodeStateStore 判断）
-        // 每分钟都重做一次全量比对+重启循环——日志刷屏且无谓 IO；比对本身幂等但结果必须可查
-        if (err is null) Ha.Core.Support.NodeStateStore.SetInitialSyncDone(job.Id, true);
-        return err;
+        if (rt.Cfg.HasInitialSyncWindow && !rt.Cfg.IsInInitialSyncWindow(DateTime.Now))
+        {
+            rt.InitialSyncPending = true;
+            StartActiveLoops(rt); // 后台到窗口自动执行；期间 Watcher 的增量变更照常同步
+            ShowWaitingForWindow(rt);
+            return $"初始全量同步尚未执行：当前不在业务低峰窗口 {rt.Cfg.InitialSyncWindow} 内，约 {FormatWait(rt.Cfg.DelayUntilWindowStart(DateTime.Now))} 后自动开始";
+        }
+
+        if (rt.Transfer is null)
+        {
+            rt.Status.SetError("传输通道未就绪");
+            return "传输通道未就绪";
+        }
+        return await RunInitialSyncAsync(rt, ct);
+    }
+
+    /// <summary>执行（或确认正在进行）初始全量比对：整轮执行完毕即落盘 InitialSyncDone 标记。</summary>
+    private static async Task<string?> RunInitialSyncAsync(JobRuntime rt, CancellationToken ct)
+    {
+        if (Interlocked.CompareExchange(ref rt.InitialSyncRunning, 1, 0) == 1)
+            return "初始全量同步正在进行中（由运行时后台执行，无需重复触发）";
+        try
+        {
+            StartActiveLoops(rt);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, rt.Cts.Token);
+            var outcome = await RunOnPumpAsync(rt, token => RunCompareAsync(rt, new CompareOptions(CompareReason.Initial, forceRetry: true), token), linked.Token);
+            if (outcome.Completed)
+            {
+                rt.InitialSyncPending = false;
+                // 标记落盘（Hyper-V 矩阵实测缺陷）：不持久化时引擎 reconcile（按 NodeStateStore 判断）
+                // 每分钟都重做一次全量比对——日志刷屏且无谓 IO；比对本身幂等但结果必须可查
+                NodeStateStore.SetInitialSyncDone(rt.Job.Id, true);
+            }
+            return outcome.Error;
+        }
+        finally
+        {
+            Interlocked.Exchange(ref rt.InitialSyncRunning, 0);
+        }
+    }
+
+    private static void ShowWaitingForWindow(JobRuntime rt)
+    {
+        var wait = rt.Cfg.DelayUntilWindowStart(DateTime.Now);
+        rt.Status.SetState(StateSyncing,
+            $"等待业务低峰窗口 {rt.Cfg.InitialSyncWindow}（约 {FormatWait(wait)} 后开始初始全量同步；期间只同步运行中的增量变更）");
     }
 
     /// <summary>等待时长的人话描述（向上取整到分钟；1 分钟内直接说 1 分钟内）。</summary>
@@ -148,13 +211,21 @@ namespace Ha.Sync.Files;
 
     /// <summary>
     /// Primary：启动 Watcher（UseWatcher=true 时）+ 监控循环（防抖批处理 + 周期全量比对，ct 取消时全部停止）。
-    /// Standby：只标记 CaughtUp——被动方不启动任何本地循环，文件由引擎的 TransferServer HTTP 端接收写入 DestDir。
+    /// Standby：建立接收运行时——DestDir 上的接收 Watcher 记录最近接收时间与计数，周期轻量对账给出
+    /// 「与主端一致 / 落后 N 项 / 同步中断」的真实状态（被动方不再一启动就写死「已追平」）。
     /// </summary>
     public Task StartAsync(SyncJobDefinition job, NodeRole role, CancellationToken ct)
     {
         if (role == NodeRole.Primary)
         {
             var rt = GetOrCreate(job, pushMode: true);
+            var problem = RuntimeProblem(rt);
+            if (problem is not null)
+            {
+                rt.Status.SetError(problem);
+                FileEventSink.Error($"任务 [{job.Name}] 未启动：{problem}");
+                return Task.CompletedTask;
+            }
             StartActiveLoops(rt);
         }
         else
@@ -163,12 +234,19 @@ namespace Ha.Sync.Files;
             StopAndRemove(job.Id);
             var rt = new JobRuntime(job, pushMode: false, _fingerprintBaseDir);
             lock (_lock) _jobs[job.Id] = rt;
-            rt.Status.Set("CaughtUp", "待同步 0 个文件", null, initialDone: true, lastSyncUtc: DateTime.UtcNow, depth: 0);
+            var problem = RuntimeProblem(rt);
+            if (problem is not null)
+            {
+                rt.Status.SetError(problem);
+                FileEventSink.Error($"任务 [{job.Name}] 未启动：{problem}");
+                return Task.CompletedTask;
+            }
+            StartStandbyLoops(rt);
         }
         return Task.CompletedTask;
     }
 
-    /// <summary>停止同步：停 Watcher 与监控循环，移除运行时（GetStatus 回落为 Idle 快照）。</summary>
+    /// <summary>停止同步：停 Watcher 与监控循环，移除运行时（GetStatus 回落为 Idle 快照）。正在执行的比对在下一个检查点以取消结束。</summary>
     public Task StopAsync(SyncJobDefinition job)
     {
         StopAndRemove(job.Id);
@@ -176,42 +254,14 @@ namespace Ha.Sync.Files;
     }
 
     /// <summary>
-    /// 接管前追平：触发一次全量比对并等待完成（budget 超时返回 false）。
-    /// Primary 运行时→推送比对；Standby 运行时→从对端 SourceDir 拉取补齐本地 DestDir（对端仍存活的手动倒换场景）。
-    /// 追平判定：比对完成后状态非 Error——对端清单不完整（列举失败）时拉取结果残缺，同样不得放行接管（审计缺陷 C11）。
-    /// </summary>
-    public async Task<bool> CatchUpAsync(SyncJobDefinition job, TimeSpan budget, CancellationToken ct)
-    {
-        JobRuntime? rt;
-        lock (_lock) _jobs.TryGetValue(job.Id, out rt);
-        if (rt is null) return true; // 未启动的任务无追平语义（引擎只对 WaitForCatchUp 任务调用）
-
-        using var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        budgetCts.CancelAfter(budget);
-        try
-        {
-            await RunFullCompareAsync(rt, budgetCts.Token);
-            return rt.Status.Snapshot().State != "Error";
-        }
-        catch (OperationCanceledException)
-        {
-            return false;
-        }
-    }
-
-    /// <summary>
     /// 升主：幂等无副作用。方向不在本方法内切换——引擎升主后会以新角色重新调用 StartAsync(role)，
-    /// 由 role 参数决定方向（Primary=以本机数据为准推送）。这里只保证不再残留主动循环由 Demote/Stop 负责。
+    /// 由 role 参数决定方向（Primary=以本机数据为准推送）。
     /// </summary>
-    public Task<string?> PromoteAsync(SyncJobDefinition job)
-    {
-        return Task.FromResult<string?>(null);
-    }
+    public Task<string?> PromoteAsync(SyncJobDefinition job) => Task.FromResult<string?>(null);
 
     /// <summary>
-    /// 降级（主→备）：停止 Watcher 与循环、清 InitialSyncDone；返回 null。
-    /// 之后引擎会调用 StartAsync(role=Standby) 以新角色重启（方向由该调用的 role 参数决定，
-    /// 本节点变为被动接收方，等待新主的推送）。
+    /// 降级（主→备）：停止 Watcher 与循环、解除冻结、清 InitialSyncDone；返回 null。
+    /// 之后引擎会调用 StartAsync(role=Standby) 以新角色重启（本节点变为被动接收方，等待新主的推送）。
     /// </summary>
     public Task<string?> DemoteAsync(SyncJobDefinition job, string newPrimaryAddress)
     {
@@ -219,8 +269,9 @@ namespace Ha.Sync.Files;
         lock (_lock) _jobs.TryGetValue(job.Id, out rt);
         if (rt is not null)
         {
+            rt.Frozen = false;
             StopActiveLoops(rt);
-            rt.Status.Set("Idle", "", null, initialDone: false);
+            rt.Status.Set(StateIdle, "", null, initialDone: false);
         }
         return Task.FromResult<string?>(null);
     }
@@ -231,7 +282,7 @@ namespace Ha.Sync.Files;
         {
             if (_jobs.TryGetValue(jobId, out var rt)) return rt.Status.Snapshot();
         }
-        return new SyncJobStatus { JobId = jobId, State = "Idle" };
+        return new SyncJobStatus { JobId = jobId, State = StateIdle };
     }
 
     /// <summary>接管前置校验：文件任务以「备侧接收运行时已建立」为就绪信号——文件同步无种子屏障概念
@@ -244,6 +295,34 @@ namespace Ha.Sync.Files;
         return ReadinessReason(rt is not null && !rt.PushMode);
     }
 
+    // ---------- 测试观测点（InternalsVisibleTo Ha.Tests；生产代码不调用） ----------
+
+    /// <summary>任务退避与积压的内部计数：任务级退避秒数、单文件退避条目数、被扣住的变更数、累积器待处理数。</summary>
+    internal (int RetryBackoffSec, int BackoffItems, int Deferred, int Pending) InternalsForTests(string jobId)
+    {
+        JobRuntime? rt;
+        lock (_lock) _jobs.TryGetValue(jobId, out rt);
+        return rt is null
+            ? (0, 0, 0, 0)
+            : (rt.RetryBackoffSec, rt.ItemBackoff.Count, rt.DeferredCount, rt.Accumulator.PendingCount);
+    }
+
+    /// <summary>泵线程的结束任务（停机韧性用例据此确认线程自行退出）。泵未启动过时返回已完成的任务。</summary>
+    internal Task PumpCompletionForTests(string jobId)
+    {
+        JobRuntime? rt;
+        lock (_lock) _jobs.TryGetValue(jobId, out rt);
+        return rt?.Pump?.Completion ?? Task.CompletedTask;
+    }
+
+    /// <summary>泵线程进入后台模式后的 IO 优先级（0=Very Low，2=Normal）；尚未启动为 null。</summary>
+    internal int? PumpIoPriorityForTests(string jobId)
+    {
+        JobRuntime? rt;
+        lock (_lock) _jobs.TryGetValue(jobId, out rt);
+        return rt?.Pump?.IoPriority;
+    }
+
     // internal：直测真实实现（InternalsVisibleTo Ha.Tests）；纯判定逻辑
     internal static string? ReadinessReason(bool standbyRuntimeUp) =>
         standbyRuntimeUp ? null : "文件同步任务尚未以备角色运行（初始启动未完成）";
@@ -253,29 +332,32 @@ namespace Ha.Sync.Files;
     /// 按当前运行时视角扫描两侧清单，报告被动侧相对权威侧的「多余+更新」文件。
     /// 主视角（PushMode）：权威=本地 SourceDir，被动=对端 DestDir（手动倒换前由主侧调用）。
     /// 备视角（被动接收）：权威=对端 SourceDir，被动=本地 DestDir（自动回切门控在备侧调用）。
-    /// 返回 null=检测不可用（传输通道未就绪/运行时未建/扫描异常）——调用方按「未知=阻断」处理，
-    /// 与「宁可暂不回切也不赌数据」的守卫语义一致。
+    /// 返回 null=检测不可用（传输通道未就绪/运行时未建/扫描异常/任一侧清单不完整）——调用方按「未知=阻断」处理，
+    /// 与「宁可暂不回切也不赌数据」的守卫语义一致。清单不完整时被动侧可能整层消失，不能当成零偏差放行。
     /// </summary>
     public async Task<List<string>?> GetSwitchDivergentFilesAsync(SyncJobDefinition job, CancellationToken ct)
     {
-        var t = SyncRuntime.Transfer;
-        if (t is null) return null;
         JobRuntime? rt;
         lock (_lock) _jobs.TryGetValue(job.Id, out rt);
         if (rt is null) return null;
+        var t = rt.Transfer; // 申报受管根：对端读取前的重解析点防线
+        if (t is null) return null;
         try
         {
             if (rt.PushMode)
             {
-                var (active, _) = MirrorScanner.ScanLocal(rt.LocalRoot, rt.Cfg.Exclusions, rt.Cfg.Includes, rt.Cfg.Recursive);
-                var (passive, _) = await MirrorScanner.ScanPeerAsync(t, rt.RemoteRoot, rt.Cfg.Exclusions, ct, rt.Cfg.Includes, rt.Cfg.Recursive);
-                return MirrorScanner.SwitchDivergentFiles(active, passive, rt.RemoteRoot);
+                var (active, localComplete) = await MirrorScanner.ScanLocalAsync(rt.LocalRoot, rt.Cfg.Exclusions, rt.Cfg.Includes, rt.Cfg.Recursive, ct);
+                var peer = await MirrorScanner.ScanPeerDetailedAsync(t, rt.RemoteRoot, rt.Cfg.Exclusions, ct, rt.Cfg.Includes, rt.Cfg.Recursive);
+                if (!localComplete || !peer.Complete) return null;
+                return MirrorScanner.SwitchDivergentFiles(active, peer.Items, rt.RemoteRoot);
             }
-            var (activeRemote, _) = await MirrorScanner.ScanPeerAsync(t, rt.RemoteRoot, rt.Cfg.Exclusions, ct, rt.Cfg.Includes, rt.Cfg.Recursive);
-            var (passiveLocal, _) = MirrorScanner.ScanLocal(rt.LocalRoot, rt.Cfg.Exclusions, rt.Cfg.Includes, rt.Cfg.Recursive);
-            return MirrorScanner.SwitchDivergentFiles(activeRemote, passiveLocal, rt.RemoteRoot);
+            var activeRemote = await MirrorScanner.ScanPeerDetailedAsync(t, rt.RemoteRoot, rt.Cfg.Exclusions, ct, rt.Cfg.Includes, rt.Cfg.Recursive);
+            var (passiveLocal, passiveComplete) = await MirrorScanner.ScanLocalAsync(rt.LocalRoot, rt.Cfg.Exclusions, rt.Cfg.Includes, rt.Cfg.Recursive, ct);
+            if (!passiveComplete || !activeRemote.Complete) return null;
+            return MirrorScanner.SwitchDivergentFiles(activeRemote.Items, passiveLocal, rt.RemoteRoot);
         }
-        catch
+        catch (OperationCanceledException) { throw; }
+        catch (Exception)
         {
             return null; // 扫描/传输异常=未知（与审计缺陷 C12 同款保守取向：宁可不切也不赌清单完整）
         }
@@ -312,28 +394,66 @@ namespace Ha.Sync.Files;
             rt.Limiter.Configure(rt.Cfg.RateLimitMbps);
     }
 
-    private void StartActiveLoops(JobRuntime rt)
+    /// <summary>
+    /// 本任务与其他已登记任务的目标目录是否相同或互相包含而源目录不同——两任务的比对会互相删对方推送的文件。
+    /// ValidateSettings 看不到别的任务，运行时登记时再拦一次：命中则本任务不启动、状态置 Error。
+    /// </summary>
+    private string? RuntimeProblem(JobRuntime rt)
+    {
+        List<JobRuntime> others;
+        lock (_lock) others = _jobs.Values.Where(o => !ReferenceEquals(o, rt)).ToList();
+        foreach (var o in others)
+        {
+            if (PathSafety.TrimEndingSeparator(o.Cfg.SourceDir).Equals(PathSafety.TrimEndingSeparator(rt.Cfg.SourceDir), StringComparison.OrdinalIgnoreCase))
+                continue; // 同源同目标=重复任务，无互删风险
+            if (PathSafety.IsSameOrUnder(rt.Cfg.DestDir, o.Cfg.DestDir) || PathSafety.IsSameOrUnder(o.Cfg.DestDir, rt.Cfg.DestDir))
+                return $"任务 [{rt.Job.Name}] 的目标目录（{rt.Cfg.DestDir}）与任务 [{o.Job.Name}] 的目标目录（{o.Cfg.DestDir}）相同或互相包含而源目录不同：两任务的比对会互相删除对方推送的文件，本任务未启动";
+        }
+        return null;
+    }
+
+    private static void StartActiveLoops(JobRuntime rt)
     {
         if (rt.Monitor is not null) { EnsureLimiter(rt); return; } // 已在运行（幂等）：热更新限速仍即时生效
         rt.Cts = new CancellationTokenSource();
         EnsureLimiter(rt); // 兜底热更新场景（新运行时的构造已按 Cfg 生效）
         InstallWatcher(rt);
+        WarnSuspiciousRules(rt);
 
-        // IO 优先级（业务影响控制）：扫描/推送/哈希全链路跑在专用 Lowest 优先级线程。
+        // IO 优先级（业务影响控制）：扫描/推送/哈希全链路跑在专用 Lowest 优先级线程，并让该线程进入后台模式
+        // （Very Low IO 优先级 + 低内存优先级）。线程 IO 优先级只在后台模式下才降——Lowest 的磁盘 IO 仍是 Normal，
+        // 百万文件的元数据扫描、大文件哈希照旧和业务抢磁盘。
         // 为什么自带单线程泵而不是 Task.Run+改优先级：async 循环的 await 延续默认回线程池，
         // 池线程被复用、改了优先级会泄漏到无关工作（心跳/引擎循环同池）；泵把全部延续固定回本线程，
-        // Lowest 才对整条扫描-传输-哈希链路全程生效。
+        // 低优先级才对整条扫描-传输-哈希链路全程生效。
         // 为什么不用进程级 PROCESS_MODE_BACKGROUND（SetProcessInformation）：它会把整个 Agent 进程
         // （含心跳收发、仲裁、控制通道）一起降为后台 IO 优先级——集群大脑被降级会拖慢故障检测，得不偿失。
-        // 取舍备注：初始全量（InitialSyncAsync）运行在引擎的构建线程上，线程归属引擎，本模块不改其优先级。
+        var pump = StartPump(rt);
+        rt.Monitor = pump.Completion;
+    }
+
+    /// <summary>
+    /// 规则写法提示：模式里带逗号/竖线的（用户把它当成了分隔符）永远不会命中，且没有任何报错。
+    /// 任务运行时建立时经事件出口提示一次；不改变匹配行为。
+    /// </summary>
+    private static void WarnSuspiciousRules(JobRuntime rt)
+    {
+        if (rt.RulesWarned) return;
+        rt.RulesWarned = true;
+        foreach (var note in GlobMatcher.DescribeSuspicious(rt.Cfg.Exclusions).Concat(GlobMatcher.DescribeSuspicious(rt.Cfg.Includes)))
+            FileEventSink.Warn($"任务 [{rt.Job.Name}] {note}");
+    }
+
+    private static LowPriorityPump StartPump(JobRuntime rt)
+    {
         var pump = new LowPriorityPump($"hotha-files-sync-{rt.Job.Id}");
         rt.Pump = pump;
         pump.Start(() =>
         {
-            var loop = MonitorLoopAsync(rt);
-            _ = loop.ContinueWith(_ => pump.Shutdown()); // 循环退出（ct 取消）→ 关泵结束线程
+            var loop = rt.PushMode ? MonitorLoopAsync(rt) : StandbyLoopAsync(rt);
+            _ = loop.ContinueWith(_ => pump.RequestStop(), TaskScheduler.Default); // 循环退出（ct 取消）→ 关泵结束线程
         });
-        rt.Monitor = pump.Completion;
+        return pump;
     }
 
     private static void InstallWatcher(JobRuntime rt)
@@ -359,10 +479,12 @@ namespace Ha.Sync.Files;
         w.Deleted += (_, e) => SafeRecord(rt, e.FullPath, ChangeKind.Delete);
         w.Renamed += (_, e) =>
         {
+            // 重命名 = 删旧名 + 传新名。旧名的删除事件入队后不会丢：断线期间它留在累积器里，
+            // 恢复后先删后传；对端同路径若已是目录/文件互换的旧条目，由「先行删除」清掉。
             if (Directory.Exists(e.FullPath))
             {
                 // 目录重命名展开：Watcher 对目录内子项不会逐个报事件，只能记「删旧树 + 建新目录」，
-                // 新树内容靠紧随的全量比对收敛——mtime/指纹保证未变文件不会被重推，代价只是
+                // 新树内容靠紧随的全量比对收敛——mtime/台账保证未变文件不会被重推，代价只是
                 // 一次比对带宽。未选「对端逐子项移动」方案：需要跨两端的两阶段移动状态机，
                 // 复杂度与收益不匹配（内网带宽下整树重推更简单可靠）
                 SafeRecord(rt, e.OldFullPath, ChangeKind.Delete);
@@ -427,13 +549,20 @@ namespace Ha.Sync.Files;
     private static ChangeKind ClassifyCreated(string fullPath) =>
         Directory.Exists(fullPath) ? ChangeKind.Mkdir : ChangeKind.Upsert;
 
+    /// <summary>
+    /// Watcher 事件入口。过滤：根之外/等于根、协议临时文件、镜像根下的保留管理目录、排除规则、重解析点。
+    /// 重解析点用带 TTL 的目录级缓存判定：热目录每秒上千个事件，不能每个事件都逐级读属性。
+    /// </summary>
     private static void SafeRecord(JobRuntime rt, string fullPath, ChangeKind kind)
     {
         try
         {
+            if (PathSafety.EscapesManagedRootCached(rt.LocalRoot, fullPath, rt.PathCheckCache)) return;
             var rel = Relativize(rt.LocalRoot, fullPath);
             if (string.IsNullOrEmpty(rel)) return;
-            if (GlobMatcher.IsExcluded(rel, rt.Cfg.Exclusions)) return; // 排除项不进同步管道
+            if (MirrorScanner.IsProtocolTempFile(rel)) return; // 角色翻转后源目录里留有做备时收下的半成品：不是业务数据
+            if (rel.IndexOf('\\') < 0 && FileSyncSettings.IsReservedEntry(rel)) return;
+            if (GlobMatcher.IsExcluded(rel, rt.Cfg.Exclusions)) return; // 排除项不进同步管道（目录命中即整棵子树）
             if (!GlobMatcher.IsIncluded(rel, rt.Cfg.Includes)) return;  // include 白名单外的也不进（空名单=全含）
             rt.Accumulator.Record(rel, kind);
             rt.Status.SetLag($"待同步 {rt.Accumulator.PendingCount} 个文件", rt.Accumulator.PendingCount);
@@ -447,67 +576,88 @@ namespace Ha.Sync.Files;
     /// <summary>fullPath 相对 root 的路径（'\' 分隔）。前缀剥离失败时回退 PathCompat.GetRelativePath。</summary>
     private static string Relativize(string root, string fullPath)
     {
-        var r = root.TrimEnd('\\');
+        var r = PathSafety.TrimEndingSeparator(root);
         if (fullPath.Length > r.Length + 1 &&
             fullPath.StartsWith(r + "\\", StringComparison.OrdinalIgnoreCase))
-            return fullPath[(r.Length + 1)..];
+            return fullPath.Substring(r.Length + 1);
         return PathCompat.GetRelativePath(root, fullPath).Replace('/', '\\');
     }
+
+    // ---------- 监控循环（主视角） ----------
 
     private static async Task MonitorLoopAsync(JobRuntime rt)
     {
         var ct = rt.Cts.Token;
-        var lastFullUtc = DateTime.MinValue;
-        var first = true;
-
+        var lastFullUtc = rt.LastCompareUtc; // 初始全量刚做完：不必紧接着再来一轮全盘扫描
+        var lastRescanUtc = DateTime.MinValue;
+        var waitingShownUtc = DateTime.MinValue;
         while (!ct.IsCancellationRequested)
         {
             try
             {
                 await Task.Delay(500, ct);
+                var now = DateTime.UtcNow;
+                // 初始全量在后台与本循环并行启动：循环首拍拿到的可能还是「从未比对」。初始全量（或排空、备侧对账）
+                // 之后运行时里已有更新的比对时间，不跟上的话 500ms 后会原样再扫一遍整棵目录，IO 翻倍
+                if (rt.LastCompareUtc > lastFullUtc) lastFullUtc = rt.LastCompareUtc;
+                if (rt.Frozen)
+                {
+                    ShowFrozen(rt);
+                    continue; // 计划内切换冻结期：只记录不发送（排空由 DrainToPeerAsync 显式执行）
+                }
+                if (now < rt.NextRetryAfterUtc)
+                {
+                    AlertIfLagging(rt, now);
+                    continue; // 传输失败退避中：未到下次尝试时间不消费积压（避免 500ms 空转重击对端）
+                }
 
-                // 传输失败退避中：未到下次尝试时间不消费积压（避免 500ms 空转重击对端）
-                if (DateTime.UtcNow < rt.NextRetryAfterUtc) continue;
+                if (rt.InitialSyncPending)
+                {
+                    if (!rt.Cfg.IsInInitialSyncWindow(DateTime.Now))
+                    {
+                        if (now - waitingShownUtc > TimeSpan.FromSeconds(10))
+                        {
+                            ShowWaitingForWindow(rt);
+                            waitingShownUtc = now;
+                        }
+                        continue;
+                    }
+                    await RunInitialSyncAsync(rt, ct); // 窗口开启：后台自动执行
+                    lastFullUtc = rt.LastCompareUtc;
+                    lastRescanUtc = now;
+                    continue;
+                }
 
-                if (rt.RescanRequested)
+                if (rt.RescanRequested && now - lastRescanUtc >= RescanMinInterval)
                 {
                     rt.RescanRequested = false;
-                    await RunFullCompareAsync(rt, ct);
-                    lastFullUtc = DateTime.UtcNow;
+                    lastRescanUtc = now;
+                    await RunCompareAsync(rt, new CompareOptions(CompareReason.Rescan), ct);
+                    lastFullUtc = rt.LastCompareUtc;
                     continue;
                 }
 
                 var batch = rt.Accumulator.FlushIfQuiet();
-                // 事件风暴上卷（syncthing maxFiles=512 对标）：积压超过阈值即放弃逐条传播
-                // ——丢弃积压并请求全量比对（对账幂等收敛，结果等价；代价=一轮比对而非上千次单文件推）。
-                // 防 64KB Watcher 缓冲爆掉前的长时间事件风暴拖垮消费循环
                 if (rt.Accumulator.PendingCount >= PendingStormThreshold)
                 {
-                    _ = rt.Accumulator.ForceFlush(); // 清空积压（返回值弃置=这批事件不逐条传播）
+                    // 事件风暴上卷：放弃逐条传播，丢弃积压并请求全量比对（对账幂等收敛）。
+                    // 删除事件直接随本批处理而不是丢给比对：MirrorDeletes 关闭时全量比对不做删除，丢了就是对端文件复活
+                    foreach (var ch in rt.Accumulator.ForceFlush())
+                    {
+                        if (ch.Kind == ChangeKind.Delete || ch.PriorDelete) batch.Add(ch);
+                    }
                     rt.RescanRequested = true;
-                    // 留痕走状态文案（Files 模块无 EventSink，状态由 GUI/引擎周期消费；事件级告警
-                    // 由 LagSeconds 滞后告警链兜底）
-                    rt.Status.SetState("Syncing", $"变更积压达 {PendingStormThreshold}，转为全量比对对账（逐条传播在高事件量下低效且可能撑爆 Watcher 缓冲）");
-                    continue;
+                    rt.Status.SetState(StateSyncing,
+                        $"变更积压达 {PendingStormThreshold}，转为全量比对对账（逐条传播在高事件量下低效且可能撑爆 Watcher 缓冲）");
                 }
+                AddDueDeferred(rt, batch, now);
                 if (batch.Count > 0)
                 {
-                    var failed = await ProcessBatchAsync(rt, batch, ct);
-                    if (failed.Count > 0)
+                    await ProcessBatchAsync(rt, batch, ct);
+                    if (rt.RescanWhenRecovered && rt.RetryBackoffSec == 0)
                     {
-                        // 批次推送失败：事件不丢弃，全部重新入队 + 指数退避（5s/10s/20s…60s 封顶）
-                        foreach (var ch in failed)
-                            rt.Accumulator.Record(ch.RelativePath, ch.Kind);
-                        rt.RetryBackoffSec = rt.RetryBackoffSec <= 0 ? 5 : Math.Min(rt.RetryBackoffSec * 2, 60);
-                        rt.NextRetryAfterUtc = DateTime.UtcNow.AddSeconds(rt.RetryBackoffSec);
-                        rt.RescanWhenRecovered = true; // 传输恢复后补一次快速比对，收敛失败期间的缺口
-                    }
-                    else if (rt.RetryBackoffSec > 0)
-                    {
-                        // 一次成功批次 = 传输恢复：清退避，并立即做一次快速全量比对（不等周期）
-                        rt.RetryBackoffSec = 0;
-                        rt.NextRetryAfterUtc = DateTime.MinValue;
-                        if (rt.RescanWhenRecovered)
+                        // 传输恢复后补一次快速全量比对，收敛失败期间的缺口（受最小间隔约束）
+                        if (now - lastRescanUtc >= RescanMinInterval)
                         {
                             rt.RescanWhenRecovered = false;
                             rt.RescanRequested = true;
@@ -515,12 +665,12 @@ namespace Ha.Sync.Files;
                     }
                 }
 
-                if (first || DateTime.UtcNow - lastFullUtc >= TimeSpan.FromSeconds(rt.Cfg.ScanIntervalSec))
+                if (lastFullUtc == DateTime.MinValue || now - lastFullUtc >= TimeSpan.FromSeconds(rt.Cfg.ScanIntervalSec))
                 {
-                    first = false;
-                    await RunFullCompareAsync(rt, ct);
-                    lastFullUtc = DateTime.UtcNow;
+                    await RunCompareAsync(rt, new CompareOptions(CompareReason.Periodic), ct);
+                    lastFullUtc = rt.LastCompareUtc;
                 }
+                AlertIfLagging(rt, now);
             }
             catch (OperationCanceledException) { break; }
             catch (Exception ex)
@@ -532,534 +682,170 @@ namespace Ha.Sync.Files;
         }
     }
 
-    // ---------- 全量比对 ----------
+    private static void ShowFrozen(JobRuntime rt)
+    {
+        var pending = rt.Accumulator.PendingCount + rt.DeferredCount;
+        rt.Status.SetState(StateSyncing,
+            pending > 0
+                ? $"已冻结（计划内切换）：只记录不发送，{pending} 个文件的变更待排空"
+                : "已冻结（计划内切换）：无待同步变更");
+    }
 
     /// <summary>
-    /// 一次全量比对（经 Gate 与批处理/其他比对串行化）。返回中文错误或 null。
+    /// 把被扣住的变更放回批处理：单文件退避到期的；以及因传输层失败整批扣住的（它们没有单文件退避记录），
+    /// 任务级退避一过就全部重试——断线期间记下的「删旧名 + 传新名」靠这里在恢复后成对重放。
+    /// </summary>
+    private static void AddDueDeferred(JobRuntime rt, List<PendingChange> batch, DateTime nowUtc)
+    {
+        var due = new HashSet<string>(rt.ItemBackoff.TakeDue(nowUtc), StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in rt.Deferred)
+        {
+            if (due.Contains(kv.Key) || !rt.ItemBackoff.Contains(kv.Key))
+            {
+                if (rt.Deferred.TryRemove(kv.Key, out var item)) batch.Add(item.Change);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 滞后与持续异常告警（任务书第五章第 5 条）：距上次成功同步超过阈值、或状态长期 Error，经事件出口限频上报
+    /// （进入即报一次，之后每 AlertInterval 一次），恢复后清除限频记忆。状态文案里的括号提示只够 GUI 看，事件才进告警链。
+    /// </summary>
+    private static void AlertIfLagging(JobRuntime rt, DateTime nowUtc)
+    {
+        var st = rt.Status.Snapshot();
+        if (st.State == StateError && !string.IsNullOrEmpty(st.LastError))
+        {
+            FileEventSink.ErrorThrottled("err:" + rt.Job.Id, $"任务 [{rt.Job.Name}] 同步持续异常：{st.LastError}", AlertInterval);
+            FileEventSink.Reset("lag:" + rt.Job.Id);
+            return;
+        }
+        FileEventSink.Reset("err:" + rt.Job.Id);
+        if (st.LagSeconds is int lag && lag > LagAlertThresholdSec)
+            FileEventSink.WarnThrottled("lag:" + rt.Job.Id,
+                $"任务 [{rt.Job.Name}] 同步滞后 {lag}s，超过告警阈值 {LagAlertThresholdSec}s（待同步 {rt.Accumulator.PendingCount + rt.DeferredCount} 个文件）",
+                AlertInterval);
+        else
+            FileEventSink.Reset("lag:" + rt.Job.Id);
+    }
+
+    // ---------- 比对入口 ----------
+
+    /// <summary>
+    /// 一次比对的入口（经 Gate 与批处理/其他比对串行化）。先做 3 秒轻量探测：对端不可达立即以明确错误结束本轮并
+    /// 进入任务级退避，不把整棵树列为待推再逐项等连接超时（FIL-03/FIL-26）。
     /// Transfer 为 null（无引擎环境）→ 状态置 Error，错误「传输通道未就绪」。
     /// </summary>
-    private static async Task<string?> RunFullCompareAsync(JobRuntime rt, CancellationToken ct)
+    private static async Task<CompareOutcome> RunCompareAsync(JobRuntime rt, CompareOptions opt, CancellationToken ct)
     {
-        var transfer = SyncRuntime.Transfer;
+        var transfer = rt.Transfer; // 申报受管根：对端落盘前的重解析点防线
         if (transfer is null)
         {
             rt.Status.SetError("传输通道未就绪");
-            return "传输通道未就绪";
+            return CompareOutcome.Aborted("传输通道未就绪");
         }
-
-        await rt.Gate.WaitAsync(ct);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, rt.Cts.Token);
+        var token = linked.Token;
+        await rt.Gate.WaitAsync(token);
         try
         {
-            return rt.PushMode
-                ? await FullComparePushAsync(rt, transfer, ct)
-                : await FullComparePullAsync(rt, transfer, ct);
+            token.ThrowIfCancellationRequested();
+            var probeError = await ProbePeerAsync(transfer, rt, token);
+            if (probeError is not null)
+            {
+                var msg = DescribePeerFailure(rt, probeError);
+                NoteTransportFailure(rt, msg);
+                return CompareOutcome.Aborted(msg);
+            }
+            var outcome = rt.PushMode
+                ? await FullComparePushAsync(rt, transfer, opt, token)
+                : await FullComparePullAsync(rt, transfer, opt, token);
+            if (outcome.Completed && outcome.Failed == 0) ClearTransportFailure(rt);
+            return outcome;
         }
         catch (OperationCanceledException) { throw; }
+        catch (PeerUnreachableException ex)
+        {
+            // 外层消息写明了是哪个目录为什么列不出来（内层只是传输层的一句异常）
+            var msg = DescribePeerFailure(rt, ex);
+            NoteTransportFailure(rt, msg);
+            return CompareOutcome.Aborted(msg);
+        }
         catch (Exception ex)
         {
             var msg = $"全量比对失败：{ex.Message}";
             rt.Status.SetError(msg);
-            return msg;
+            return CompareOutcome.Aborted(msg);
         }
         finally
         {
-            rt.Gate.Release();
+            rt.LastCompareUtc = DateTime.UtcNow;
+            ReleaseGate(rt);
         }
     }
 
-    /// <summary>主视角全量比对：补建目录 → 补推缺失/过旧文件 → 删除对端多余项（MirrorDeletes）。</summary>
-    private static async Task<string?> FullComparePushAsync(JobRuntime rt, ISyncTransfer t, CancellationToken ct)
+    /// <summary>对端连通性探测：一次极小的 stat 请求，硬超时 PeerProbeTimeout。返回 null=可达。</summary>
+    private static async Task<Exception?> ProbePeerAsync(ISyncTransfer transfer, JobRuntime rt, CancellationToken ct)
     {
-        rt.Status.SetState("Syncing", "全量比对中…");
-        var swVerify = System.Diagnostics.Stopwatch.StartNew(); // 校验日志计时（verify-*.log）
-
-        // 磁盘双阈值（推送侧=源盘）：断开阈值直接跳过本轮（宁停不写坏）；警告只标注不阻断
-        var diskLevel = DiskSpaceGuard.Check(rt.Cfg.SourceDir, rt.Cfg.DiskWarnPercent, rt.Cfg.DiskStopPercent, out var diskDesc);
-        if (diskLevel == DiskSpaceGuard.Level.Stop)
-        {
-            rt.Status.SetError($"源磁盘空间不足，跳过本轮同步（{diskDesc}）");
-            VerifyLog.Append(rt.BaseDir, rt.Job.Id, $"[Verify] 模式=主推 结果=跳过 磁盘断开阈值（{diskDesc}）");
-            return $"源磁盘空间不足（{diskDesc}）";
-        }
-
-        List<LocalFileInfo> local;
-        bool localComplete;
-        try { (local, localComplete) = MirrorScanner.ScanLocal(rt.Cfg.SourceDir, rt.Cfg.Exclusions, rt.Cfg.Includes, rt.Cfg.Recursive); }
-        catch (Exception ex)
-        {
-            rt.Status.SetError($"扫描本地目录失败：{ex.Message}");
-            VerifyLog.Append(rt.BaseDir, rt.Job.Id, $"[Verify] 模式=主推 结果=失败 耗时={swVerify.Elapsed.TotalSeconds:0.0}s 本地扫描失败：{ex.Message}");
-            return $"扫描本地目录失败：{ex.Message}";
-        }
-
-        var (remote, remoteComplete) = await MirrorScanner.ScanPeerAsync(t, rt.Cfg.DestDir, rt.Cfg.Exclusions, ct, rt.Cfg.Includes, rt.Cfg.Recursive);
-
-        // 保守铁律：任一侧扫描不完整时禁用镜像删除——「本地/对端没有」可能是枚举失败而非真删除，
-        // 基于残缺清单删除会把对端整棵子树误删（审计缺陷 C12）。推送方向不受影响（缺失重推幂等无害）。
-        // 告警写进最终状态文案（持久可见），不能只在比对中间态闪现一次
-        var mirrorDeletes = rt.Cfg.MirrorDeletes && localComplete && remoteComplete;
-        var deletePausedNote = rt.Cfg.MirrorDeletes && !mirrorDeletes
-            ? $"（告警：{(localComplete ? "对端" : "本地")}扫描不完整，已暂停删除传播）"
-            : null;
-
-        var diff = MirrorScanner.ComputeDiff(local, remote, rt.Cfg.DestDir, mirrorDeletes, rt.Fingerprints.View);
-
-        var failures = 0;
-        string? firstErr = null;
-        var shaMismatched = 0; // SHA 复验不一致数（校验日志统计：位腐烂/绕通道改动检出）
-        // 内容校验（VerifyChecksum=true）：Size+mtime 一致的文件再比 SHA256（防位腐烂/绕过通道的改动）。
-        // 两侧都分块流式（本地 ComputeFileSha256 / 对端 /hash 端点），大文件不进内存。
-        // 逐文件远端调用有代价，因此做成开关（默认关），只在追求强一致的任务上开启
-        if (rt.Cfg.VerifyChecksum && t is IEnhancedSyncTransfer enhanced)
-        {
-            // ToHashSet 为 net472+ API（net462 轨缺失），HashSet 构造等价替换
-            var pushRels = new HashSet<string>(diff.PushFiles.Select(f => f.RelativePath), StringComparer.OrdinalIgnoreCase);
-            var remoteFiles = new Dictionary<string, RemoteFileInfo>(StringComparer.OrdinalIgnoreCase);
-            foreach (var r in remote)
-            {
-                if (r.IsDirectory) continue;
-                var rel = MirrorScanner.ToRelative(rt.Cfg.DestDir, r.FullPath);
-                if (rel.Length > 0) remoteFiles[rel] = r;
-            }
-            var shaCacheHits = 0; // 校验缓存命中数（校验日志统计）
-            foreach (var l in local)
-            {
-                if (l.IsDirectory || pushRels.Contains(l.RelativePath)) continue; // 已判定要推的不必复核
-                if (!remoteFiles.TryGetValue(l.RelativePath, out var rf)) continue; // 远端缺失 → 本来就要推
-                // 校验缓存（syncthing 扫描缓存对标）：本地 (Size,mtime) 与上轮校验通过时
-                // 一致 → 上轮双侧 SHA256 相等的结论对本版本仍有效，跳过双侧全量哈希。
-                // 语义取舍：缓存模式下「元数据不变的内容位腐烂」不可检出（需要强校验时删除
-                // 配置目录 filesync/{job}.fp.json 里的 Sha256 字段或触发完全镜像即走全量）
-                if (rt.Fingerprints.VerifiedCacheHit(l.RelativePath, l.Size, l.LastWriteTimeUtc))
-                {
-                    shaCacheHits++;
-                    continue;
-                }
-                try
-                {
-                    var peerSha = await enhanced.GetPeerSha256Async(rf.FullPath, ct);
-                    if (peerSha is null) { diff.PushFiles.Add(l); continue; } // 校验中文件消失 → 重推由推送路径处理
-                    var localSha = MirrorScanner.ComputeFileSha256(Path.Combine(rt.Cfg.SourceDir, l.RelativePath));
-                    if (!string.Equals(localSha, peerSha, StringComparison.OrdinalIgnoreCase))
-                    {
-                        diff.PushFiles.Add(l); // 元数据一致但内容不同 → 重推（推送自身还带落盘校验双保险）
-                        shaMismatched++;
-                    }
-                    else
-                    {
-                        rt.Fingerprints.SetVerified(l.RelativePath, l.Size, l.LastWriteTimeUtc, localSha); // 记入缓存
-                    }
-                }
-                catch (Exception ex) { failures++; firstErr ??= $"校验 {l.RelativePath}: {ex.Message}"; }
-            }
-            VerifyLog.Append(rt.BaseDir, rt.Job.Id, $"[Verify] 校验缓存命中={shaCacheHits}（命中项跳过双侧 SHA256）");
-        }
-
-        foreach (var relDir in diff.Mkdirs)
-        {
-            try { await t.MkdirOnPeerAsync(rt.Cfg.ToRemotePath(relDir), ct); }
-            catch (Exception ex) { failures++; firstErr ??= $"建目录 {relDir}: {ex.Message}"; }
-        }
-
-        var pushed = 0;
-        // 并发推送：信号量限流 PushConcurrency 路。实现要点：发起侧不 Task.Run——
-        // 直接在泵上下文逐个发起（首个 await 挂起后控制权回循环发下一个），网络等待真并行；
-        // 延续经 PumpContext 回泵线程串行执行，本地读盘/哈希的最低优先级约束全程保持。
-        // 失败聚合语义与串行版一致（计数+首错，首错取任意一条）
-        var firstErrLock = new object();
-        using (var throttle = new SemaphoreSlim(PushConcurrency, PushConcurrency))
-        {
-            async Task PushTracked(string relPath)
-            {
-                try
-                {
-                    await PushOneAsync(rt, t, relPath, ct);
-                    Interlocked.Increment(ref pushed);
-                }
-                catch (Exception ex)
-                {
-                    Interlocked.Increment(ref failures);
-                    var msg = $"推送 {relPath}: {ex.Message}";
-                    lock (firstErrLock) firstErr ??= msg;
-                }
-                finally { throttle.Release(); }
-            }
-            var tasks = new List<Task>(diff.PushFiles.Count);
-            foreach (var f in diff.PushFiles)
-            {
-                await throttle.WaitAsync(ct);
-                tasks.Add(PushTracked(f.RelativePath));
-            }
-            await Task.WhenAll(tasks.ToArray());
-        }
-
-        // 删除按深度降序：子项先于父目录；目录条目在其下已无本地存活项时走受管根内递归删除，
-        // 否则只摘条目（防误删本地仍存在、恰在被删目录下的存活文件——删目录又立刻重建的竞态窗口）
-        var remoteDirSet = new HashSet<string>(
-            remote.Where(r => r.IsDirectory).Select(r => MirrorScanner.ToRelative(rt.Cfg.DestDir, r.FullPath)),
-            StringComparer.OrdinalIgnoreCase);
-        var localRels = new HashSet<string>(local.Select(l => l.RelativePath), StringComparer.OrdinalIgnoreCase);
-
-        var deleted = 0;
-        foreach (var rel in diff.DeleteRelPaths.OrderByDescending(x => x.Length))
-        {
-            try
-            {
-                var remotePath = rt.Cfg.ToRemotePath(rel);
-                if (remoteDirSet.Contains(rel))
-                {
-                    var hasLocalUnder = localRels.Any(p => p.StartsWith(rel + "\\", StringComparison.OrdinalIgnoreCase));
-                    if (!hasLocalUnder && t is IEnhancedSyncTransfer enhancedDel)
-                        await enhancedDel.DeleteDirOnPeerAsync(remotePath, rt.Cfg.DestDir, ct); // 整树递归删（服务端有防误删闸门）
-                    else
-                        await t.DeleteOnPeerAsync(remotePath, ct); // 退化：仅文件级删除，空目录残留由后续比对收敛
-                }
-                else
-                {
-                    await t.DeleteOnPeerAsync(remotePath, ct);
-                }
-                deleted++;
-            }
-            catch (Exception ex) { failures++; firstErr ??= $"删除对端 {rel}: {ex.Message}"; }
-        }
-
-        swVerify.Stop();
-        var localFileCount = local.Count(l => !l.IsDirectory);
-        var localDirCount = local.Count - localFileCount;
-        var remoteFileCount = remote.Count(r => !r.IsDirectory);
-        // 校验日志：起止耗时+两侧规模+差异处置，逐轮落 verify-{job}.log
-        var verifyLine = $"[Verify] 模式=主推 结果={(failures > 0 ? "失败" : "成功")} 耗时={swVerify.Elapsed.TotalSeconds:0.0}s"
-            + $" 本地={localFileCount}文件/{localDirCount}目录 对端={remoteFileCount}文件"
-            + $" 建目录={diff.Mkdirs.Count} 推送={pushed}/{diff.PushFiles.Count} SHA复验不一致={shaMismatched}"
-            + $" 删除对端={deleted} 失败={failures}{(deletePausedNote is null ? "" : " " + deletePausedNote.Trim())}";
-        VerifyLog.Append(rt.BaseDir, rt.Job.Id, failures > 0 ? $"{verifyLine} 首错={firstErr}" : verifyLine);
-
-        if (failures > 0)
-        {
-            var msg = $"{failures} 项同步失败（{firstErr}）";
-            rt.Status.SetError(msg);
-            return msg;
-        }
-
-        rt.Status.Set("CaughtUp", $"待同步 {rt.Accumulator.PendingCount} 个文件{deletePausedNote}", null,
-            initialDone: true, lastSyncUtc: DateTime.UtcNow, depth: rt.Accumulator.PendingCount);
-        return null;
-    }
-
-    /// <summary>
-    /// 推送单个文件（含竞态处理），分块流式限速：1MB 一块，每块先过令牌桶再写入请求流——
-    /// 消除「先等足整文件配额再全速突发」的限速语义缺陷（大文件长等后挤占业务带宽）；
-    /// 文件小于块大小自然退化为一次等待一次发送。成功后记录推送指纹（Size+截秒 mtime，持久化）。
-    /// </summary>
-    private static async Task PushOneAsync(JobRuntime rt, ISyncTransfer t, string relPath, CancellationToken ct)
-    {
-        var localPath = Path.Combine(rt.Cfg.SourceDir, relPath);
-        var remotePath = rt.Cfg.ToRemotePath(relPath);
-
-        if (!File.Exists(localPath))
-        {
-            // 快照后文件又被删：直接把删除传播过去，保持镜像一致
-            await PropagateDeleteAsync(rt, t, remotePath, relPath, ct);
-            return;
-        }
-
-        // 对端父目录保障（PUT 端也会建父目录，这里显式建一次符合"目录创建→Mkdir"约定）
-        var parent = Path.GetDirectoryName(relPath);
-        if (!string.IsNullOrEmpty(parent))
-            await t.MkdirOnPeerAsync(rt.Cfg.ToRemotePath(parent), ct);
-
-        var fi = new FileInfo(localPath);
-        if (t is IEnhancedSyncTransfer http)
-        {
-            // 断点续传决策（syncthing .tmp 块复用对标）：大文件（>ResumeMinBytes）
-            // 推送前探测对端半成品——存在且头部 1MB 哈希与本地吻合 → 从断点续传（GB 级文件断线场景
-            // 从重传整文件降为补传剩余）。探测失败/不吻合/对端旧版本（404）一律回退整传。
-            var resumeFrom = 0L;
-            if (fi.Length > ResumeMinBytes)
-            {
-                try
-                {
-                    var part = await http.GetPeerPartStatAsync(remotePath, ct);
-                    if (part is { Size: > 0 } && part.Size < fi.Length)
-                    {
-                        var headSha = ComputeHeadSha256(localPath, ResumeHeadBytes);
-                        if (string.Equals(headSha, part.HeadSha256, StringComparison.OrdinalIgnoreCase))
-                        {
-                            resumeFrom = part.Size;
-                        }
-                    }
-                }
-                catch { /* 续传探测失败 → 整传（可用性优先，不因优化路径阻断正确性路径） */ }
-            }
-            // HTTP 通道：分块流式（逐块限速）+ 保留源 mtime + 内容 SHA256（服务端校验失败返 400，
-            // 半成品保留供下次续传；失败重试由批次/比对机制承担）
-            await http.PushStreamToPeerAsync(localPath, remotePath, PushChunkBytes,
-                (bytes, token) => rt.Limiter.WaitAsync(bytes, token),
-                fi.LastWriteTimeUtc, sendChecksum: true, ct, resumeFrom);
-        }
-        else
-        {
-            // 非 HTTP 通道（测试假件等）：退回整文件路径，限速只能发送前整文件等待（语义弱化但行为正确）
-            await rt.Limiter.WaitAsync(fi.Length, ct);
-            await t.PushToPeerAsync(localPath, remotePath, ct);
-        }
-        rt.Fingerprints.Set(relPath, fi.Length, fi.LastWriteTimeUtc); // 推送成功 → 记指纹（限频持久化）
-    }
-
-    /// <summary>本地文件头部 1MB 的 SHA256（续传匹配校验；与 TransferServer /partstat 的 HeadSha256 同口径）。</summary>
-    private static string ComputeHeadSha256(string localPath, int headBytes)
-    {
-        using var sha = System.Security.Cryptography.SHA256.Create();
-        using var fs = File.OpenRead(localPath);
-        var buf = new byte[1024 * 1024];
-        long remaining = Math.Min(fs.Length, headBytes);
-        while (remaining > 0)
-        {
-            var n = fs.Read(buf, 0, (int)Math.Min(buf.Length, remaining));
-            if (n <= 0) break;
-            sha.TransformBlock(buf, 0, n, null, 0);
-            remaining -= n;
-        }
-        sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
-        return HexCompat.ToHexString(sha.Hash!);
-    }
-
-    /// <summary>
-    /// 传播删除：对端是目录时递归删（受管根校验在服务端），文件则普通删除；本地指纹同步移除。
-    /// 目录删除事件意味着本地整棵子树已消失，直接递归删对端同目录；若期间有本地重建竞态，
-    /// 后续全量比对会把存活项补回（事件流与比对兜底共同收敛）。
-    /// </summary>
-    private static async Task PropagateDeleteAsync(JobRuntime rt, ISyncTransfer t, string remotePath, string relPath, CancellationToken ct)
-    {
-        RemoteFileInfo? rf = null;
-        try { rf = await t.StatOnPeerAsync(remotePath, ct); }
-        catch { /* stat 失败仍尝试删除（对端可能恰好已不存在） */ }
-
-        if (rf?.IsDirectory == true && t is IEnhancedSyncTransfer http)
-            await http.DeleteDirOnPeerAsync(remotePath, rt.Cfg.DestDir, ct);
-        else
-            await t.DeleteOnPeerAsync(remotePath, ct);
-
-        rt.Fingerprints.Remove(relPath);
-    }
-
-    /// <summary>
-    /// 备视角全量比对（CatchUp 拉取）：对端 SourceDir 为准，补齐本地 DestDir。
-    /// 关键点：写入本地后把 LastWriteTimeUtc 设回对端值——否则本地 mtime=写入时刻，
-    /// 与对端永不相等，每次比对都会重复拉取。
-    /// </summary>
-    private static async Task<string?> FullComparePullAsync(JobRuntime rt, ISyncTransfer t, CancellationToken ct)
-    {
-        rt.Status.SetState("Syncing", "全量比对中…");
-        var swVerify = System.Diagnostics.Stopwatch.StartNew(); // 校验日志计时（verify-*.log）
-        try { Directory.CreateDirectory(rt.LocalRoot); }
-        catch (Exception ex)
-        {
-            rt.Status.SetError($"创建本地目录失败：{ex.Message}");
-            VerifyLog.Append(rt.BaseDir, rt.Job.Id, $"[Verify] 模式=备拉 结果=失败 耗时={swVerify.Elapsed.TotalSeconds:0.0}s 创建本地目录失败：{ex.Message}");
-            return $"创建本地目录失败：{ex.Message}";
-        }
-
-        // 磁盘双阈值（拉取侧=本地目标盘）：断开阈值跳过本轮——目标盘写满会撕裂镜像一致性
-        var diskLevel = DiskSpaceGuard.Check(rt.LocalRoot, rt.Cfg.DiskWarnPercent, rt.Cfg.DiskStopPercent, out var diskDesc);
-        if (diskLevel == DiskSpaceGuard.Level.Stop)
-        {
-            rt.Status.SetError($"本地目标盘空间不足，跳过本轮同步（{diskDesc}）");
-            VerifyLog.Append(rt.BaseDir, rt.Job.Id, $"[Verify] 模式=备拉 结果=跳过 磁盘断开阈值（{diskDesc}）");
-            return $"本地目标盘空间不足（{diskDesc}）";
-        }
-        if (diskLevel == DiskSpaceGuard.Level.Warn)
-            rt.Status.SetState("Syncing", $"全量比对中…（警告：{diskDesc}）");
-
-        var (remote, remoteComplete) = await MirrorScanner.ScanPeerAsync(t, rt.RemoteRoot, rt.Cfg.Exclusions, ct, rt.Cfg.Includes, rt.Cfg.Recursive);
-        var (local, localComplete) = MirrorScanner.ScanLocal(rt.LocalRoot, rt.Cfg.Exclusions, rt.Cfg.Includes, rt.Cfg.Recursive);
-        var localFiles = local.Where(l => !l.IsDirectory)
-            .ToDictionary(l => l.RelativePath, l => l, StringComparer.OrdinalIgnoreCase);
-        var localDirs = new HashSet<string>(local.Where(l => l.IsDirectory)
-            .Select(l => l.RelativePath), StringComparer.OrdinalIgnoreCase);
-        var remoteRelFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        var failures = 0;
-        string? firstErr = null;
-        var pulled = 0; // 拉取成功数（校验日志统计）
-
-        foreach (var r in remote)
-        {
-            var rel = MirrorScanner.ToRelative(rt.RemoteRoot, r.FullPath);
-            if (string.IsNullOrEmpty(rel)) continue;
-            if (r.IsDirectory)
-            {
-                if (!localDirs.Contains(rel))
-                {
-                    try { Directory.CreateDirectory(Path.Combine(rt.LocalRoot, rel)); }
-                    catch (Exception ex) { failures++; firstErr ??= $"建目录 {rel}: {ex.Message}"; }
-                }
-                continue;
-            }
-            remoteRelFiles.Add(rel);
-            var target = Path.Combine(rt.LocalRoot, rel);
-            var needPull = true;
-            if (localFiles.TryGetValue(rel, out var lf))
-            {
-                // 增量判定：Size+LastWriteTimeUtc（截断到秒）一致则跳过
-                needPull = lf.Size != r.Size ||
-                           MirrorScanner.TruncateToSecond(lf.LastWriteTimeUtc) != MirrorScanner.TruncateToSecond(r.LastWriteTimeUtc);
-            }
-            if (!needPull) continue;
-
-            try
-            {
-                var dir = Path.GetDirectoryName(target);
-                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                var tmp = target + ".hotha.pull.tmp";
-                // net4x 的 Stream/FileStream 无 IAsyncDisposable，同步 Dispose 语义等价；
-                // 双参 CopyToAsync(stream, ct) 为 netcore 专属，net4x 轨用默认缓冲 81920 的三参重载
-                using (var src = await t.OpenReadFromPeerAsync(r.FullPath, ct))
-                using (var dst = File.Create(tmp))
-                {
-                    await src.CopyToAsync(dst, 81920, ct);
-                }
-                FileCompat.MoveWithOverwrite(tmp, target);
-                File.SetLastWriteTimeUtc(target, r.LastWriteTimeUtc); // 保留源时间戳，保证下次比对幂等
-                pulled++;
-            }
-            catch (Exception ex) { failures++; firstErr ??= $"拉取 {rel}: {ex.Message}"; }
-        }
-
-        // 本地多余项（对端已删）：MirrorDeletes 时镜像删除。
-        // 保守铁律（审计缺陷 C11）：对端清单不完整 → 拉取结果本身残缺，无论 MirrorDeletes 是否开启都
-        // 计为失败——否则 CatchUp 会在数据不完整时误报成功、放行接管（可丢数据）；
-        // 本地扫描不完整且 MirrorDeletes 开启 → 跳过删除并同样计失败（残缺清单会把本地整层数据删光）
-        var deleted = 0;
-        var scanSafe = remoteComplete && localComplete;
-        if (!remoteComplete)
-        {
-            failures++;
-            const string incompleteMsg = "对端目录列举不完整，本周期拉取结果不完整（防误报追平）";
-            rt.Status.SetState("Syncing", incompleteMsg);
-            firstErr ??= incompleteMsg;
-        }
-        else if (rt.Cfg.MirrorDeletes && !localComplete)
-        {
-            failures++;
-            const string incompleteMsg = "本地目录扫描不完整，本周期跳过本地镜像删除（防误删）";
-            rt.Status.SetState("Syncing", incompleteMsg);
-            firstErr ??= incompleteMsg;
-        }
-        if (rt.Cfg.MirrorDeletes && scanSafe)
-        {
-            foreach (var lf in localFiles.Values)
-            {
-                if (remoteRelFiles.Contains(lf.RelativePath)) continue;
-                try { File.Delete(Path.Combine(rt.LocalRoot, lf.RelativePath)); deleted++; }
-                catch (Exception ex) { failures++; firstErr ??= $"删除本地 {lf.RelativePath}: {ex.Message}"; }
-            }
-            foreach (var d in localDirs.OrderByDescending(x => x.Length)) // 深度优先：子目录先清才可能删掉父目录
-            {
-                if (remote.Any(r => r.IsDirectory && MirrorScanner.ToRelative(rt.RemoteRoot, r.FullPath)
-                        .Equals(d, StringComparison.OrdinalIgnoreCase))) continue;
-                try { Directory.Delete(Path.Combine(rt.LocalRoot, d), false); deleted++; }
-                catch { /* 非空目录跳过（其中有未删净的文件时属正常竞态） */ }
-            }
-        }
-
-        swVerify.Stop();
-        // 校验日志：备拉视角逐轮记录起止/两侧规模/差异处置
-        var verifyLine = $"[Verify] 模式=备拉 结果={(failures > 0 ? "失败" : "成功")} 耗时={swVerify.Elapsed.TotalSeconds:0.0}s"
-            + $" 对端源={remote.Count(r => !r.IsDirectory)}文件 本地={localFiles.Count}文件"
-            + $" 拉取={pulled} 删除本地多余={deleted} 失败={failures}";
-        VerifyLog.Append(rt.BaseDir, rt.Job.Id, failures > 0 ? $"{verifyLine} 首错={firstErr}" : verifyLine);
-
-        if (failures > 0)
-        {
-            var msg = $"{failures} 项拉取失败（{firstErr}）";
-            rt.Status.SetError(msg);
-            return msg;
-        }
-
-        rt.Status.Set("CaughtUp", $"待同步 0 个文件", null,
-            initialDone: true, lastSyncUtc: DateTime.UtcNow, depth: 0);
-        return null;
-    }
-
-    // ---------- 增量批处理 ----------
-
-    /// <summary>
-    /// 处理防抖后的一批变更：Mkdir → Delete → Upsert（StatOnPeer 相等跳过，否则推送）。
-    /// 返回失败项（不抛）：上层把它们重新入队并按指数退避重试——事件不因传输故障而丢失。
-    /// </summary>
-    private static async Task<List<PendingChange>> ProcessBatchAsync(JobRuntime rt, List<PendingChange> batch, CancellationToken ct)
-    {
-        var t = SyncRuntime.Transfer;
-        if (t is null)
-        {
-            rt.Status.SetError("传输通道未就绪");
-            return batch; // 全批失败：退回重试队列
-        }
-
-        await rt.Gate.WaitAsync(ct);
         try
         {
-            rt.Status.SetState("Syncing", $"待同步 {rt.Accumulator.PendingCount + batch.Count} 个文件",
-                depth: rt.Accumulator.PendingCount + batch.Count);
-            var failed = new List<PendingChange>();
-            string? firstErr = null;
-
-            foreach (var ch in batch)
+            using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            probeCts.CancelAfter(PeerProbeTimeout);
+            var probe = transfer.StatOnPeerAsync(rt.RemoteRoot, probeCts.Token);
+            // 外层硬超时：预算用尽即判定，不等不尊重取消令牌的传输（探测任务被放弃，自行结束后丢弃结果）
+            if (await Task.WhenAny(probe, Task.Delay(PeerProbeTimeout, ct)) != probe)
             {
-                var remotePath = rt.Cfg.ToRemotePath(ch.RelativePath);
-                try
-                {
-                    switch (ch.Kind)
-                    {
-                        case ChangeKind.Mkdir:
-                            await t.MkdirOnPeerAsync(remotePath, ct);
-                            break;
-
-                        case ChangeKind.Delete:
-                            // 目录/文件统一走传播删除（对端目录形态时递归删，见 PropagateDeleteAsync 注释）
-                            await PropagateDeleteAsync(rt, t, remotePath, ch.RelativePath, ct);
-                            break;
-
-                        case ChangeKind.Upsert:
-                        {
-                            var localPath = Path.Combine(rt.Cfg.SourceDir, ch.RelativePath);
-                            if (!File.Exists(localPath))
-                            {
-                                // 事件排队期间文件又被删：按删除传播
-                                await PropagateDeleteAsync(rt, t, remotePath, ch.RelativePath, ct);
-                                break;
-                            }
-                            var localFi = new FileInfo(localPath);
-                            var remoteFi = await t.StatOnPeerAsync(remotePath, ct);
-
-                            if (remoteFi is not null && !MirrorScanner.NeedsPush(
-                                    new LocalFileInfo(ch.RelativePath, false, localFi.Length, localFi.LastWriteTimeUtc),
-                                    remoteFi, rt.Fingerprints.View))
-                            {
-                                break; // 增量判定：Size+LastWriteTimeUtc(截秒) 一致（或命中推送指纹）→ 跳过
-                            }
-                            await PushOneAsync(rt, t, ch.RelativePath, ct);
-                            break;
-                        }
-                    }
-                }
-                catch (OperationCanceledException) { throw; }
-                catch (Exception ex) { failed.Add(ch); firstErr ??= $"{ch.RelativePath}: {ex.Message}"; }
+                _ = probe.ContinueWith(p => _ = p.Exception, TaskContinuationOptions.OnlyOnFaulted); // 被放弃的探测：观察它的异常
+                return new TimeoutException($"对端 {SyncRuntime.PeerAddress ?? "节点"} 在 {PeerProbeTimeout.TotalSeconds:0#} 秒内未应答");
             }
-
-            if (failed.Count > 0)
-                rt.Status.SetError($"{failed.Count} 个文件同步失败（{firstErr}），已重新排队按退避重试");
-            else
-                rt.Status.Set("CaughtUp", $"待同步 {rt.Accumulator.PendingCount} 个文件", null,
-                    lastSyncUtc: DateTime.UtcNow, depth: rt.Accumulator.PendingCount);
-            return failed;
+            await probe; // 传输层异常原样抛给调用方归类
+            return null;
         }
-        finally
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            rt.Gate.Release();
+            return new TimeoutException($"对端 {SyncRuntime.PeerAddress ?? "节点"} 在 {PeerProbeTimeout.TotalSeconds:0#} 秒内未应答");
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            return ex;
         }
     }
+
+    private static string DescribePeerFailure(JobRuntime rt, Exception ex) =>
+        $"对端不可达，本轮同步中止：{ex.Message}（目标 {rt.RemoteRoot}；检查对端 HotHA 服务、网络与 5391/TCP 放行）";
+
+    private static void NoteTransportFailure(JobRuntime rt, string msg)
+    {
+        rt.RetryBackoffSec = rt.RetryBackoffSec <= 0 ? 5 : Math.Min(rt.RetryBackoffSec * 2, 60);
+        rt.NextRetryAfterUtc = DateTime.UtcNow.AddSeconds(rt.RetryBackoffSec);
+        rt.RescanWhenRecovered = true; // 传输恢复后补一次快速比对，收敛失败期间的缺口
+        rt.Status.SetError($"{msg}；{rt.RetryBackoffSec} 秒后自动重试");
+    }
+
+    private static void ClearTransportFailure(JobRuntime rt)
+    {
+        rt.RetryBackoffSec = 0;
+        rt.NextRetryAfterUtc = DateTime.MinValue;
+    }
+
+    private static void ReleaseGate(JobRuntime rt)
+    {
+        try { rt.Gate.Release(); }
+        catch (ObjectDisposedException) { /* 运行时已停止：闸门随之作废 */ }
+        catch (SemaphoreFullException) { /* 防御：不重复释放 */ }
+    }
+
+    /// <summary>把工作投递到低优先级泵执行并等待结果；泵未运行（已停/从未启动）时就地执行。</summary>
+    private static async Task<T> RunOnPumpAsync<T>(JobRuntime rt, Func<CancellationToken, Task<T>> work, CancellationToken ct)
+    {
+        var pump = rt.Pump;
+        if (pump is null || pump.IsCompleted) return await work(ct);
+        return await pump.RunAsync(() => work(ct));
+    }
+
+    private static Task RunOnPumpAsync(JobRuntime rt, Func<CancellationToken, Task> work, CancellationToken ct) =>
+        RunOnPumpAsync<object?>(rt, async token => { await work(token); return null; }, ct);
 
     // ---------- 停止 ----------
 
@@ -1067,10 +853,11 @@ namespace Ha.Sync.Files;
     {
         rt.Cts.Cancel();
         StopWatcher(rt);
-        rt.Pump?.Dispose(); // 关泵：等低优先级线程退出（≤5s；监控 500ms tick 会及时观察到取消）
+        rt.Pump?.Dispose(); // 通知关泵并最多等 2 秒；未退出的比对在下一个检查点以取消结束（队列由泵线程自己释放）
         rt.Pump = null;
         rt.Monitor = null; // 允许后续 StartActiveLoops 重启
-        rt.Fingerprints.Flush(); // 停止时兜底落盘指纹（限频落盘可能落后于内存）
+        rt.Frozen = false;
+        rt.Fingerprints.Flush(); // 停止时兜底落盘台账（限频落盘可能落后于内存）
     }
 
     private void StopAndRemove(string jobId)
@@ -1078,7 +865,6 @@ namespace Ha.Sync.Files;
         JobRuntime? rt;
         lock (_lock)
         {
-            // Remove(key, out) 为 netcore/net472+ API，net4x 轨拆两步等价
             if (!_jobs.TryGetValue(jobId, out rt)) return;
             _jobs.Remove(jobId);
         }
@@ -1088,8 +874,13 @@ namespace Ha.Sync.Files;
 
     // ---------- 运行时 ----------
 
-    /// <summary>单 job 运行时：方向、Watcher、监控循环、状态盒。PushMode 决定 LocalRoot/RemoteRoot。</summary>
-    private sealed class JobRuntime : IDisposable
+    /// <summary>
+    /// 单 job 运行时：方向、Watcher、监控循环、状态盒。
+    /// 闸门与取消源在运行时销毁后不再释放：StopAsync 之后仍在执行的比对要到下一个检查点才观察到取消，
+    /// 那时它还会碰闸门/令牌——提前 Dispose 会把一次正常的取消变成 ObjectDisposedException 抛到引擎线程。
+    /// 两者都是纯托管对象，留给 GC 回收。
+    /// </summary>
+    private sealed partial class JobRuntime : IDisposable
     {
         public SyncJobDefinition Job;
         public readonly bool PushMode;
@@ -1101,26 +892,70 @@ namespace Ha.Sync.Files;
         public readonly SemaphoreSlim Gate = new(1, 1);
         public volatile bool RescanRequested;
         public readonly StatusBox Status;
-        /// <summary>推送指纹（持久化仓库）：相对路径 → 推送成功时的 Size+mtime。重启后仍有效，防周期比对整库重推。</summary>
+        /// <summary>同步台账（持久化）：相对路径 → 本任务同步过的那一版 (Size+mtime) 与对端版本基线；目录集。</summary>
         public readonly FingerprintStore Fingerprints;
-        /// <summary>批次失败重试退避（秒，0=无退避）：5/10/20…60 封顶，一次成功批次即清零。</summary>
+        /// <summary>任务级退避（秒，0=无退避）：只用于传输层失败（对端不可达），5/10/20…60 封顶，一次成功即清零。</summary>
         public int RetryBackoffSec;
-        /// <summary>退避生效期：当前时间早于该时刻不消费积压批。</summary>
+        /// <summary>任务级退避生效期：当前时间早于该时刻不发起任何对端请求。</summary>
         public DateTime NextRetryAfterUtc = DateTime.MinValue;
-        /// <summary>传输恢复（一次成功批次）后补一次快速全量比对（不等周期）。</summary>
+        /// <summary>传输恢复后补一次快速全量比对（不等周期）。</summary>
         public bool RescanWhenRecovered;
         /// <summary>Watcher Error 重建退避（秒）与重建中标志（防重入）。</summary>
         public int WatcherRebuildBackoffSec;
         public int WatcherRebuilding;
         /// <summary>低优先级监控线程泵（扫描/传输/哈希的承载线程）。</summary>
         public LowPriorityPump? Pump;
-        /// <summary>校验日志/指纹等持久化基目录（null=缺省解析 %ProgramData%\HotHA）。</summary>
+        /// <summary>校验日志/台账等持久化基目录（null=缺省解析 %ProgramData%\HotHA）。</summary>
         public readonly string? BaseDir;
+        /// <summary>计划内切换冻结：只记录不发送（Watcher 继续记录变更）。</summary>
+        public volatile bool Frozen;
+        /// <summary>初始全量尚未执行（低峰窗口外被排期），窗口开启后由监控循环自动执行。</summary>
+        public volatile bool InitialSyncPending;
+        /// <summary>初始全量正在执行的互斥标志（Interlocked）。</summary>
+        public int InitialSyncRunning;
+        /// <summary>最近一次比对结束的时刻：监控循环据此避免初始全量刚结束就再来一轮全盘扫描。</summary>
+        public DateTime LastCompareUtc = DateTime.MinValue;
+        /// <summary>单文件退避表（FIL-05）：推不动的文件各自重试，不拖累整任务。</summary>
+        public readonly PerItemBackoff ItemBackoff = new();
+        /// <summary>被单文件退避扣住的变更（相对路径 → 变更与失败时的文件版本）。</summary>
+        public readonly ConcurrentDictionary<string, DeferredItem> Deferred = new(StringComparer.OrdinalIgnoreCase);
+        public int DeferredCount => Deferred.Count;
+        /// <summary>重解析点检查的目录级缓存（路径 → 上次确认安全的时刻）。</summary>
+        public readonly ConcurrentDictionary<string, DateTime> PathCheckCache = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>上一次发出来历不明告警时的条目数（数量没变不重复发事件）。</summary>
+        public int UnknownReported;
+        /// <summary>规则写法提示已发过（每个运行时一次）。</summary>
+        public bool RulesWarned;
+        /// <summary>增量路径上因来历不明而未执行的删除（批量上报后清空；访问加锁）。</summary>
+        public readonly List<string> UnknownPending = new();
+        // ---- 备节点（被动接收）运行时状态，见 FileSyncProvider.Standby.cs ----
+        /// <summary>本次运行以来目标目录上的写入/接收计数。</summary>
+        public long ReceivedCount;
+        public DateTime LastReceiveUtc = DateTime.MinValue;
+        /// <summary>最近一次「与主端一致」对账的时刻；从未一致过为 MinValue。</summary>
+        public DateTime LastGoodReconcileUtc = DateTime.MinValue;
+        /// <summary>收到变更后请求做一次对账（停歇 ReceiveQuietDelay 后执行）。</summary>
+        public volatile bool ReconcileRequested;
 
         public string LocalRoot => PushMode ? Cfg.SourceDir : Cfg.DestDir;
         /// <summary>限速桶：构造即按 Cfg 生效——引擎流程 InitialSyncAsync 先于 StartAsync，初始全量同样受限速约束。</summary>
         public RateLimiter Limiter { get; }
         public string RemoteRoot => PushMode ? Cfg.DestDir : Cfg.SourceDir;
+
+        private ISyncTransfer? _rootedTransfer;
+
+        /// <summary>本任务访问对端用的通道：每个请求都申报受管根（对端目录），让对端落盘 / 读取前的重解析点防线
+        /// 真正生效——备机同步目录里被低权账户放置的目录联接，不能让主推写穿到同步根之外（见 ManagedRootTransfer）。
+        /// 通道未就绪（无引擎环境）时返回 null。</summary>
+        public ISyncTransfer? Transfer
+        {
+            get
+            {
+                var raw = SyncRuntime.Transfer;
+                if (raw is null) return null;
+                lock (this) return _rootedTransfer ??= new Ha.Net.Transfer.ManagedRootTransfer(raw, RemoteRoot);
+            }
+        }
 
         public JobRuntime(SyncJobDefinition job, bool pushMode, string? fingerprintBaseDir)
         {
@@ -1131,27 +966,36 @@ namespace Ha.Sync.Files;
             Limiter = new RateLimiter(Cfg.RateLimitMbps);
             Fingerprints = new FingerprintStore(job.Id, Cfg.SourceDir, fingerprintBaseDir);
             Status = new StatusBox(job.Id);
+            // 滞后只对「有待处理变更」有意义：空闲任务距上次比对的时长是比对周期的长度，不是延迟
+            Status.PendingWork = () => Accumulator.PendingCount + DeferredCount + ItemBackoff.Count;
         }
 
         public void Dispose()
         {
             Cts.Cancel();
-            Cts.Dispose();
-            Gate.Dispose();
             Fingerprints.Flush(); // 销毁兜底（StopActiveLoops 已 Flush 过，此处幂等跳过）
         }
     }
 
+    internal sealed record DeferredItem(PendingChange Change, long Size, DateTime MtimeUtc);
+
     /// <summary>
-    /// 单线程泵：一个 Lowest 优先级专用线程 + 同步上下文，把 async 监控循环的全部延续固定在该线程执行。
-    /// Start 投递首个工作项并启动线程；async 延续经 PumpContext.Post 回队；Shutdown 停止收单，线程排空后退出。
+    /// 单线程泵：一个低优先级专用线程 + 同步上下文，把 async 监控循环与投递来的比对工作的全部延续固定在该线程执行。
+    /// 线程进入后台模式（Very Low IO 优先级）。Start 投递首个工作项并启动线程；async 延续经 PumpContext.Post 回队；
+    /// RequestStop 停止收单，线程排空队列后在 finally 里自己释放队列——Dispose 不碰队列，杜绝「队列已释放、
+    /// 仍在执行的同步段回来 Post 时抛 ObjectDisposedException」把 Agent 进程带崩。
+    /// 泵已停止收单后到达的延续改投线程池：停机时运行中的工作必须能把取消传给等待它的调用方，丢了会让
+    /// InitialSync/CatchUp 的调用方永久挂起。
     /// </summary>
-    private sealed class LowPriorityPump : IDisposable
+    internal sealed class LowPriorityPump : IDisposable
     {
         private readonly BlockingCollection<Action> _queue = new();
         private readonly Thread _thread;
         // 非泛型 TaskCompletionSource 为 net5+ 类型，net4x 轨用 bool 占位（Result 无人消费）
         private readonly TaskCompletionSource<bool> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>泵线程进入后台模式后的 IO 优先级（0=Very Low）；设置/查询失败为 null。诊断与测试用。</summary>
+        public int? IoPriority { get; private set; }
 
         public LowPriorityPump(string threadName)
         {
@@ -1164,6 +1008,7 @@ namespace Ha.Sync.Files;
         }
 
         public Task Completion => _completion.Task;
+        public bool IsCompleted => _completion.Task.IsCompleted;
 
         public void Start(Action first)
         {
@@ -1171,27 +1016,85 @@ namespace Ha.Sync.Files;
             _thread.Start();
         }
 
-        public void Shutdown() => _queue.CompleteAdding();
+        /// <summary>把工作排入泵并返回其结果；工作抛 OperationCanceledException 时结果任务以取消结束。</summary>
+        public Task<T> RunAsync<T>(Func<Task<T>> work)
+        {
+            var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Post(() => _ = CompleteAsync(tcs, work));
+            return tcs.Task;
+        }
+
+        private static async Task CompleteAsync<T>(TaskCompletionSource<T> tcs, Func<Task<T>> work)
+        {
+            try { tcs.TrySetResult(await work()); }
+            catch (OperationCanceledException oce) { tcs.TrySetCanceled(oce.CancellationToken); }
+            catch (Exception ex) { tcs.TrySetException(ex); }
+        }
+
+        public void RequestStop()
+        {
+            try { _queue.CompleteAdding(); }
+            catch (ObjectDisposedException) { /* 线程已排空退出 */ }
+            catch (InvalidOperationException) { /* 已请求过 */ }
+        }
+
+        /// <summary>等待泵线程退出（最多 timeout）。</summary>
+        public bool WaitExited(TimeSpan timeout)
+        {
+            try { return _completion.Task.Wait(timeout); }
+            catch (AggregateException) { return true; }
+        }
 
         private void Run()
         {
+            IoPriority = FileIo.TryEnterBackgroundMode();
             try
             {
                 SynchronizationContext.SetSynchronizationContext(new PumpContext(this));
                 foreach (var action in _queue.GetConsumingEnumerable())
-                    action();
+                {
+                    try { action(); }
+                    catch (Exception ex)
+                    {
+                        // 单个工作项抛出不能终止泵：它后面排着的延续都指望这个线程继续转
+                        FileEventSink.Error($"文件同步后台任务异常：{ex.Message}");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                FileEventSink.Error($"文件同步后台线程异常退出：{ex.Message}");
             }
             finally
             {
+                SynchronizationContext.SetSynchronizationContext(null);
+                try { _queue.Dispose(); } catch (Exception) { /* 防御 */ }
                 _completion.TrySetResult(true);
             }
         }
 
         public void Dispose()
         {
-            _queue.CompleteAdding();
-            try { _completion.Task.Wait(TimeSpan.FromSeconds(5)); } catch { /* 未按期退出不强杀（后台线程随进程终止） */ }
-            _queue.Dispose();
+            RequestStop();
+            WaitExited(TimeSpan.FromSeconds(2)); // 不按期退出不强杀：后台线程在下一个取消检查点自行结束
+        }
+
+        private void Post(Action action)
+        {
+            try
+            {
+                _queue.Add(action);
+                return;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException || ex is ObjectDisposedException)
+            {
+                // 泵已停止收单：改投线程池
+            }
+            ThreadPool.UnsafeQueueUserWorkItem(_ =>
+            {
+                try { action(); }
+                catch (Exception) { /* 停机竞态窗口的孤立延续：无处上报，不能让它击穿进程 */ }
+            }, null);
         }
 
         private sealed class PumpContext : SynchronizationContext
@@ -1200,11 +1103,7 @@ namespace Ha.Sync.Files;
 
             public PumpContext(LowPriorityPump pump) => _pump = pump;
 
-            public override void Post(SendOrPostCallback d, object? state)
-            {
-                try { _pump._queue.Add(() => d(state)); }
-                catch (InvalidOperationException) { /* 泵已停：丢弃延续（仅停机竞态窗口出现） */ }
-            }
+            public override void Post(SendOrPostCallback d, object? state) => _pump.Post(() => d(state));
         }
     }
 
@@ -1214,6 +1113,10 @@ namespace Ha.Sync.Files;
         private readonly object _lock = new();
         private readonly SyncJobStatus _st;
         private int? _queueDepth;
+        /// <summary>被动方（备节点）的滞后无法按「距上次成功同步」量化：由对账循环显式给出（一致=null，落后/中断=距上次一致对账的秒数）。</summary>
+        private int? _lagSecondsOverride;
+        /// <summary>当前待处理变更数（主视角）：为 0 时延迟按 0 计。</summary>
+        public Func<int>? PendingWork;
 
         public StatusBox(string jobId) => _st = new SyncJobStatus { JobId = jobId };
 
@@ -1243,21 +1146,26 @@ namespace Ha.Sync.Files;
 
         public void SetError(string error)
         {
-            lock (_lock) { _st.State = "Error"; _st.LastError = error; }
+            lock (_lock) { _st.State = StateError; _st.LastError = error; }
+        }
+
+        public void SetLagSecondsOverride(int? seconds)
+        {
+            lock (_lock) _lagSecondsOverride = seconds;
         }
 
         public SyncJobStatus Snapshot()
         {
             lock (_lock)
             {
-                // 结构化延迟语义：LagSeconds=当前时间-最后成功同步时间（供 Dashboard 徽章与回切门控消费）；
-                // 超过告警阈值时在展示文案中标注——事件日志/邮件告警链路需组合根注入日志通道（Provider 无 RingEventLog），
-                // 引擎侧消费 LagSeconds 写 RingEventLog.Warn 即可命中 Alerter 关键字告警
-                int? lagSeconds = null;
+                // 结构化延迟语义：主视角 LagSeconds=当前时间-最后成功同步时间（供 Dashboard 徽章与回切门控消费）；
+                // 超过告警阈值时在展示文案中标注（事件告警见 AlertIfLagging）
+                int? lagSeconds = _lagSecondsOverride;
                 var lagText = _st.Lag;
-                if (_st.LastSyncUtc.HasValue)
+                if (lagSeconds is null && _st.LastSyncUtc.HasValue)
                 {
-                    lagSeconds = Math.Max(0, (int)(DateTime.UtcNow - _st.LastSyncUtc.Value).TotalSeconds);
+                    var pending = PendingWork?.Invoke() ?? 0;
+                    lagSeconds = pending > 0 ? Math.Max(0, (int)(DateTime.UtcNow - _st.LastSyncUtc.Value).TotalSeconds) : 0;
                     if (lagSeconds > LagAlertThresholdSec)
                         lagText = $"距上次成功同步 {lagSeconds}s（超过 {LagAlertThresholdSec} 秒告警阈值）";
                 }

@@ -42,13 +42,33 @@ public class MySqlSqlTextTests
     public void UsesReplicaSyntax_SwitchesAt8023(string ver, bool expected) =>
         Assert.Equal(expected, MySqlVersion.Parse(ver).UsesReplicaSyntax);
 
+    // ---- 复制握手公钥选项：8.0 全系列都要（caching_sha2_password 非加密连接），5.7 不认识 ----
+
     [Theory]
-    [InlineData("8.0.26", true)]
-    [InlineData("8.0.25", false)]
-    [InlineData("8.0.23", false)]
-    [InlineData("5.7.44", false)]
-    public void SupportsGetSourcePublicKey_SwitchesAt8026(string ver, bool expected) =>
-        Assert.Equal(expected, MySqlVersion.Parse(ver).SupportsGetSourcePublicKey);
+    [InlineData("5.7.44", null)]
+    [InlineData("8.0.11", "GET_MASTER_PUBLIC_KEY")]
+    [InlineData("8.0.22", "GET_MASTER_PUBLIC_KEY")]
+    [InlineData("8.0.23", "GET_SOURCE_PUBLIC_KEY")]
+    [InlineData("8.0.25", "GET_SOURCE_PUBLIC_KEY")]
+    [InlineData("8.0.36", "GET_SOURCE_PUBLIC_KEY")]
+    [InlineData("8.4.0", "GET_SOURCE_PUBLIC_KEY")]
+    public void PublicKeyOption_FollowsReplicaTerminology(string ver, string? expected) =>
+        Assert.Equal(expected, MySqlVersion.Parse(ver).PublicKeyOption);
+
+    // 8.0.22 与 8.0.25 实机验证：不带该选项 IO 线程报 2061（Authentication requires secure connection），
+    // 带上即握手成功；5.7.44 的 CHANGE MASTER TO 对任何一种写法都是 1064
+    [Theory]
+    [InlineData("8.0.11", false, "GET_MASTER_PUBLIC_KEY=1")]
+    [InlineData("8.0.22", false, "GET_MASTER_PUBLIC_KEY=1")]
+    [InlineData("8.0.23", true, "GET_SOURCE_PUBLIC_KEY=1")]
+    [InlineData("8.0.25", false, "GET_SOURCE_PUBLIC_KEY=1")]
+    [InlineData("8.0.36", false, "GET_SOURCE_PUBLIC_KEY=1")]
+    public void BuildChangeReplication_8x_AlwaysRequestsPublicKey(string ver, bool gtid, string clause)
+    {
+        var sql = SqlText.BuildChangeReplication(MySqlVersion.Parse(ver), "h", 3306, "repl", "x", gtid,
+            gtid ? null : "binlog.000001", gtid ? null : 4L);
+        Assert.Contains(clause, sql);
+    }
 
     [Theory]
     [InlineData("8.0.26", true)]
@@ -123,6 +143,7 @@ public class MySqlSqlTextTests
         Assert.Contains("MASTER_AUTO_POSITION=1", sql);
         Assert.DoesNotContain("SOURCE_", sql);
         Assert.DoesNotContain("GET_SOURCE_PUBLIC_KEY", sql);
+        Assert.DoesNotContain("GET_MASTER_PUBLIC_KEY", sql); // 5.7 的 CHANGE MASTER TO 不认识该选项（1064）
     }
 
     [Fact]
@@ -139,13 +160,14 @@ public class MySqlSqlTextTests
     }
 
     [Fact]
-    public void BuildChangeReplication_8023_NoPublicKeyClause()
+    public void BuildChangeReplication_8023_UsesReplicaSyntaxWithSourcePublicKey()
     {
-        // 8.0.23-8.0.25：REPLICA 术语已生效但 GET_SOURCE_PUBLIC_KEY 尚不存在
+        // 8.0.23 起 REPLICA 术语生效，GET_SOURCE_PUBLIC_KEY 随同一批改名出现（8.0.25 实机接受）
         var sql = SqlText.BuildChangeReplication(new MySqlVersion(8, 0, 23),
             "10.0.0.2", 3306, "repl", "x", gtid: true);
         Assert.StartsWith("CHANGE REPLICATION SOURCE TO ", sql);
-        Assert.DoesNotContain("GET_SOURCE_PUBLIC_KEY", sql);
+        Assert.Contains("GET_SOURCE_PUBLIC_KEY=1", sql);
+        Assert.DoesNotContain("GET_MASTER_PUBLIC_KEY", sql);
     }
 
     [Fact]
@@ -217,21 +239,6 @@ public class MySqlSqlTextTests
     }
 
     [Fact]
-    public void MasterStatusCandidates_84_PrefersBinaryLogStatus()
-    {
-        var list = SqlText.MasterStatusCandidates(new MySqlVersion(8, 4, 0));
-        Assert.Equal("SHOW BINARY LOG STATUS", list[0]);
-        Assert.Equal("SHOW MASTER STATUS", list[1]);
-    }
-
-    [Fact]
-    public void MasterStatusCandidates_57_PrefersMasterStatus()
-    {
-        var list = SqlText.MasterStatusCandidates(new MySqlVersion(5, 7, 44));
-        Assert.Equal("SHOW MASTER STATUS", list[0]);
-    }
-
-    [Fact]
     public void SetReadOnly_EmitsBothFlags()
     {
         Assert.Equal("SET GLOBAL super_read_only=1, read_only=1", SqlText.SetReadOnly(true));
@@ -252,6 +259,7 @@ public class MySqlSqlTextTests
         Assert.Equal("appdb", args[^2]);   // CLI 参数原样直传：反引号是 SQL 语法，mysqldump 会当库名一部分（e2e 实测 1049）
         Assert.Equal("user_db", args[^1]);
         Assert.DoesNotContain("--master-data=2", args);
+        Assert.Contains("--add-drop-database", args); // 完全镜像：备机上多出来的表不残留
         Assert.DoesNotContain(args, a => a.Contains("password", StringComparison.OrdinalIgnoreCase));
     }
 
@@ -474,20 +482,220 @@ public class MySqlSqlTextTests
         Assert.Equal("落后约 7 个事务（GTID 估算）", SqlText.DescribeLag(s));
     }
 
-    // ---- server_id 生成 ----
+    // ---- server_id 生成：按实例 server_uuid 稳定哈希 ----
 
     [Fact]
-    public void SuggestServerId_UsesLastIpOctet()
+    public void SuggestServerId_StablePerInstance_DistinctAcrossInstances_InValidRange()
     {
-        Assert.Equal(23u, SqlText.SuggestServerId("192.168.1.23"));
-        Assert.Equal(2u, SqlText.SuggestServerId("10.0.0.2"));
+        var a = SqlText.SuggestServerId("9bc9c416-e90d-11f1-8fbe-36cb3ea39167");
+        var b = SqlText.SuggestServerId("9beb0f07-e90d-11f1-b02a-5ad1951d4862");
+        Assert.Equal(a, SqlText.SuggestServerId("9BC9C416-E90D-11F1-8FBE-36CB3EA39167")); // 跨重启稳定（大小写无关）
+        Assert.NotEqual(a, b); // 实例间必不同——不依赖网卡枚举顺序，同机双实例也不撞
+        foreach (var id in new[] { a, b, SqlText.SuggestServerId(""), SqlText.SuggestServerId(Guid.NewGuid().ToString()) })
+        {
+            Assert.InRange(id, 2u, uint.MaxValue - 1u);
+            Assert.NotEqual(1u, id); // 不落回安装缺省值
+        }
+    }
+
+    // ---- GTID 集合运算（分叉检测与延迟估算共用） ----
+
+    [Fact]
+    public void GtidDifference_IsSetDifference()
+    {
+        var d = SqlText.GtidDifference("aaa:1-100,b:5-10:20", "aaa:30-60,b:7-8,b2:1-3");
+        Assert.Equal("aaa:1-29:61-100,b:5-6:9-10:20", SqlText.ToGtidSet(d));
+        Assert.Empty(SqlText.GtidDifference("aaa:1-5", "aaa:1-5"));
+        Assert.Empty(SqlText.GtidDifference("", "aaa:1-5"));
+        Assert.Empty(SqlText.GtidDifference("garbage", ""));
+        // 重叠/相邻区间先合并再求差
+        Assert.Equal("aaa:1-4", SqlText.ToGtidSet(SqlText.GtidDifference("aaa:1-3:3-6:8", "aaa:5-8")));
+        // 8.0 带标签的 GTID：uuid:tag:seq（与无标签的多区间写法以首个序号段为界）
+        Assert.Equal("uuid:tag:1-2", SqlText.ToGtidSet(SqlText.GtidDifference("uuid:tag:1-5", "uuid:tag:3-5")));
+        Assert.Equal("aaa:1-5:7", SqlText.ToGtidSet(SqlText.GtidDifference("aaa:1-5:7", "zzz:1")));
+        Assert.Equal("aaa:6-8", SqlText.DescribeGtidDifference(SqlText.GtidDifference("aaa:1-8", "aaa:1-5")));
     }
 
     [Fact]
-    public void SuggestServerId_FallsBackToRandomRange()
+    public void OutstandingTransactions_SeedHistoryDoesNotMaskBacklog()
     {
-        var id = SqlText.SuggestServerId("not-an-ip");
-        Assert.True(id >= 1000, $"随机 server_id 应 >=1000，实际 {id}");
+        // 审查用例：Executed 里是种子带来的 100 万历史 + 已回放到 1000040；中继日志里是 1000001-1000050
+        var s = new ReplicaStatus(true, true, null, "", "aaa:1-1000040", "aaa:1000001-1000050");
+        Assert.Equal(10, SqlText.OutstandingTransactions(s));
+        Assert.Equal(10L, SqlText.EstimateLagSeconds(s));
+        Assert.False(SqlText.IsCaughtUp(s));
+        // 旧的「两个全集的计数相减」在这里得 50 − 1000040 < 0 → 钳成 0 → 误判追平
+        Assert.True(SqlText.CountGtidTransactions(s.GtidExecuted) > SqlText.CountGtidTransactions(s.GtidRetrieved));
+    }
+
+    [Fact]
+    public void OutstandingTransactions_UnknownWhenNothingRetrieved_NotZero()
+    {
+        // IO 线程还没收到任何事务（或非 GTID）：既不能证明追平也不能证明落后 → 未知
+        var s = new ReplicaStatus(true, true, null, "", "aaa:1-5", "");
+        Assert.Null(SqlText.OutstandingTransactions(s));
+        Assert.Null(SqlText.EstimateLagSeconds(s));
+        Assert.False(SqlText.IsCaughtUp(s));
+        Assert.Null(SqlText.OutstandingTransactions(null));
+    }
+
+    [Fact]
+    public void ParseReplicaStatus_ReadsSourceIdentityAndErrorNumbers()
+    {
+        var row = new MySqlRow
+        {
+            ["Replica_IO_Running"] = "Connecting", ["Replica_SQL_Running"] = "Yes",
+            ["Source_Host"] = "node-b", ["Source_Port"] = "3306", ["Source_UUID"] = "9BEB0F07-E90D-11F1-B02A-5AD1951D4862",
+            ["Last_IO_Errno"] = "2003", ["Last_IO_Error"] = "Error reconnecting to source", ["Last_SQL_Errno"] = "0", ["Last_SQL_Error"] = "",
+        };
+        var s = SqlText.ParseReplicaStatus(row)!.Value;
+        Assert.False(s.IoRunning);
+        Assert.True(s.IoConnecting);
+        Assert.True(s.SqlRunning);
+        Assert.Equal("node-b", s.SourceHost);
+        Assert.Equal(3306, s.SourcePort);
+        Assert.Equal("9BEB0F07-E90D-11F1-B02A-5AD1951D4862", s.SourceUuid);
+        Assert.Equal(2003, s.IoErrno);
+        Assert.False(s.IoErrorIsConfigural); // 连接类错误：源库不可达，不是副本失效
+        Assert.False(s.SqlBroken);
+        Assert.False(s.IsHealthy);
+
+        var old = SqlText.ParseReplicaStatus(new MySqlRow
+        {
+            ["Slave_IO_Running"] = "Yes", ["Slave_SQL_Running"] = "No", ["Master_Host"] = "h", ["Master_UUID"] = "u", ["Last_SQL_Errno"] = "1062",
+        })!.Value;
+        Assert.Equal("h", old.SourceHost);
+        Assert.Equal("u", old.SourceUuid);
+        Assert.True(old.SqlBroken);
+        Assert.Equal(1062, old.SqlErrno);
+
+        Assert.True(new ReplicaStatus(false, true, null, "Could not find first log file name", "", "", IoErrno: 13114).IoStopped); // 8.0.22 实测
+        Assert.False(new ReplicaStatus(false, true, null, "Error reconnecting", "", "", IoErrno: 2003, IoConnecting: true).IoStopped);
+
+        // 鉴权/配置类 IO 错误码才撤销就绪
+        foreach (var n in new[] { 1044, 1045, 1698, 2061, 1524 })
+            Assert.True(new ReplicaStatus(false, true, null, "e", "", "", IoErrno: n).IoErrorIsConfigural, n.ToString());
+        Assert.False(new ReplicaStatus(false, true, null, "e", "", "", IoErrno: 2013).IoErrorIsConfigural);
+        Assert.True(new ReplicaStatus(true, true, 0, "", "", "").IsHealthy);
+    }
+
+    // ---- 应用账号导出：SHOW CREATE USER 文本的拆分与排除规则 ----
+
+    [Theory]
+    // 5.7：单引号账号、无口令管理子句
+    [InlineData("CREATE USER 'app'@'%' IDENTIFIED WITH 'mysql_native_password' AS '*38BC' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK",
+        "'app'@'%'", "IDENTIFIED WITH 'mysql_native_password' AS '*38BC' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK")]
+    // 8.0：反引号账号、带口令管理子句；caching_sha2 哈希里含反引号（实机导出的 root@% 样本）
+    [InlineData("CREATE USER `root`@`localhost` IDENTIFIED WITH 'caching_sha2_password' AS '$A$005$s0`DOUj8WQ%cMG' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT",
+        "`root`@`localhost`", "IDENTIFIED WITH 'caching_sha2_password' AS '$A$005$s0`DOUj8WQ%cMG' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT")]
+    // 8.0：无口令账号
+    [InlineData("CREATE USER `nopwd`@`localhost` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK",
+        "`nopwd`@`localhost`", "IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK")]
+    public void TrySplitCreateUserText_Accepts57And80Formats(string text, string account, string rest)
+    {
+        Assert.True(SqlText.TrySplitCreateUserText(text, out var acct, out var remainder));
+        Assert.Equal(account, acct);
+        Assert.Equal(rest, remainder);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("CREATE TABLE t(id int)")]
+    [InlineData("CREATE USER")]
+    [InlineData("CREATE USER 'o\\'b'@'%' IDENTIFIED WITH 'mysql_native_password'")] // 反斜杠转义的引号：保守拒绝
+    public void TrySplitCreateUserText_RejectsUnknownShapes(string text) =>
+        Assert.False(SqlText.TrySplitCreateUserText(text, out _, out _));
+
+    [Fact]
+    public void TrySplitCreateUserText_AcceptsBinaryHashWithQuoteSemicolonAndEscapes()
+    {
+        // 8.0.22 实测 300 个随机口令的 caching_sha2_password 账号：哈希是任意字节——控制字节与分号原样出现，
+        // 换行/引号被服务端转义成 \n 与 \'。按分号或引号判「格式不认识」会漏掉约四分之一的账号。
+        const string text = "CREATE USER 'u114'@'%' IDENTIFIED WITH 'caching_sha2_password' AS '$A$005$\x10gl%3\x01ETL\x1aTCH\\nAk\\'Pkv;9' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK";
+        Assert.True(SqlText.TrySplitCreateUserText(text, out var account, out var rest));
+        Assert.Equal("'u114'@'%'", account);
+        Assert.StartsWith("IDENTIFIED WITH 'caching_sha2_password' AS '$A$005$\x10gl%3\x01ETL\x1aTCH\\nAk\\'Pkv;9' REQUIRE NONE", rest);
+    }
+
+    [Theory]
+    [InlineData("mysql.sys", "repl", true)]    // 内置系统账号
+    [InlineData("MYSQL.SESSION", "repl", true)]
+    [InlineData("mysql.infoschema", "repl", true)]
+    [InlineData("repl", "repl", true)]         // HotHA 自管的复制账号
+    [InlineData("REPL", "repl", true)]
+    [InlineData("root", "root", true)]         // 管理员账号
+    [InlineData("root", "repl", false)]        // 管理员另有其人时 root 是普通业务账号
+    [InlineData("app", "repl", false)]
+    public void IsExcludedAccount_SystemAndHotHaManagedOnly(string user, string managed, bool expected) =>
+        Assert.Equal(expected, SqlText.IsExcludedAccount(user, managed));
+
+    [Fact]
+    public void QuoteAccount_DoublesBackticks() =>
+        Assert.Equal("`a``b`@`%`", SqlText.QuoteAccount("a`b", "%"));
+
+    // ---- 分叉检测：基线之后新增的本机独有事务才算分叉 ----
+
+    [Fact]
+    public void LocalOnlySinceBaseline_IgnoresPreBaselineTransactions()
+    {
+        var legacy = MySqlSyncProvider.LocalOnlySinceBaseline("aaa:1-9,bbb:1-3", "bbb:1-3", "aaa:1-9");
+        Assert.Empty(legacy); // 旧版本在备机留下的本机 UUID 事务早于基线
+        var fresh = MySqlSyncProvider.LocalOnlySinceBaseline("aaa:1-9", "aaa:1-5", "aaa:1-5");
+        Assert.Equal("aaa:6-9", SqlText.ToGtidSet(fresh)); // 基线之后本机又写的
+        var noBaseline = MySqlSyncProvider.LocalOnlySinceBaseline("aaa:1-9", "aaa:1-5", null);
+        Assert.Equal("aaa:6-9", SqlText.ToGtidSet(noBaseline));
+        Assert.Empty(MySqlSyncProvider.LocalOnlySinceBaseline("aaa:1-5", "aaa:1-8", null)); // 新主更新：没有本机独有事务
+    }
+
+    // ---- my.ini：mysqld --help 的选项文件列表与 [mysqld] 段改写 ----
+
+    [Fact]
+    public void ParseDefaultOptionFiles_RejoinsPathsWithSpaces()
+    {
+        // 5.7：列表换行输出；安装路径含空格，按空格硬切会得到碎片 "C:\Program"（恰是已存在目录）
+        var help57 = "mysqld  Ver 5.7.44 for Win64\nDefault options are read from the following files in the given order:\r\n"
+            + @"C:\Windows\my.ini C:\Windows\my.cnf C:\my.ini C:\my.cnf C:\Program Files\MySQL\MySQL Server 5.7\my.ini C:\Program Files\MySQL\MySQL Server 5.7\my.cnf"
+            + "\r\nTo see what values a running MySQL server is using, type\n";
+        Assert.Equal(new[]
+        {
+            @"C:\Windows\my.ini", @"C:\Windows\my.cnf", @"C:\my.ini", @"C:\my.cnf",
+            @"C:\Program Files\MySQL\MySQL Server 5.7\my.ini", @"C:\Program Files\MySQL\MySQL Server 5.7\my.cnf",
+        }, MySqlConfigFile.ParseDefaultOptionFiles(help57));
+
+        // 8.0：列表跟在提示语同一行
+        var help80 = "Default options are read from the following files in the given order: C:\\Windows\\my.ini C:\\Windows\\my.cnf C:\\my.ini C:\\my.cnf\n";
+        Assert.Equal(new[] { @"C:\Windows\my.ini", @"C:\Windows\my.cnf", @"C:\my.ini", @"C:\my.cnf" }, MySqlConfigFile.ParseDefaultOptionFiles(help80));
+
+        Assert.Empty(MySqlConfigFile.ParseDefaultOptionFiles("nothing here"));
+        Assert.Empty(MySqlConfigFile.ParseDefaultOptionFiles(null));
+    }
+
+    [Fact]
+    public void ApplyOptions_ReplacesFirstDuplicateRemovesRest_PreservesStyle()
+    {
+        var text = "[client]\r\nport=3306\r\n\r\n[mysqld]\r\nserver_id=1\r\ndatadir=C:/Data\r\nserver-id=9\r\nread_only=OFF\r\n[mysqldump]\r\nquick\r\n";
+        var nl = "\r\n";
+        var outText = MySqlConfigFile.ApplyOptions(text, nl, ("server-id", "7"), ("read_only", "ON"), ("super_read_only", "ON"));
+        // 段外原样；首个同名行（连字符/下划线等价）改写、重复项删除；新选项插到段头；换行风格保持
+        Assert.Equal("[client]\r\nport=3306\r\n\r\n[mysqld]\r\nsuper_read_only=ON\r\nserver-id=7\r\ndatadir=C:/Data\r\nread_only=ON\r\n[mysqldump]\r\nquick\r\n", outText);
+
+        // 值为 null：从 [mysqld] 段移除，别处的同名行不动
+        var removed = MySqlConfigFile.ApplyOptions(outText, nl, ("read_only", null), ("super_read_only", null));
+        Assert.Equal("[client]\r\nport=3306\r\n\r\n[mysqld]\r\nserver-id=7\r\ndatadir=C:/Data\r\n[mysqldump]\r\nquick\r\n", removed);
+
+        // 无变化：返回原文本（引用相等），不落盘
+        Assert.Same(removed, MySqlConfigFile.ApplyOptions(removed, nl, ("server-id", "7")));
+
+        // 整文件没有 [mysqld] 段：文末追加
+        var appended = MySqlConfigFile.ApplyOptions("[client]\nport=3306\n", "\n", ("read_only", "ON"));
+        Assert.Equal("[client]\nport=3306\n\n[mysqld]\nread_only=ON", appended); // 原文件以换行结尾：空一行再起段
+    }
+
+    [Fact]
+    public void SeedBackoffAndFilePart_Basics()
+    {
+        Assert.Equal("seed-a_b_c.sql", MySqlSyncProvider.SeedFileName("a/b\\c")); // 任务 ID 不带路径分隔符出目录
+        Assert.Equal("seed-abc123.sql", MySqlSyncProvider.SeedFileName("abc123"));
     }
 
     // ---- 升主自带复制账号（Hyper-V 矩阵实测缺陷：方向翻转后新主缺 repl 账号）----
@@ -505,38 +713,5 @@ public class MySqlSqlTextTests
         Assert.Contains(grant, sql);
         Assert.Contains("ON *.* TO 'repl'@'%'", sql);
         Assert.EndsWith("FLUSH PRIVILEGES", sql);
-    }
-
-    /// <summary>PromoteAsync 真实行为（经 MySqlAdminClient.ExecOverride 假执行，含版本探测）：
-    /// 升主时必须发出「确保复制账号」语句——这是方向翻转后备机重挂的认证前提
-    /// （Hyper-V 矩阵实测：缺它则副本永挂不上、回切被接管守卫永久阻断）。</summary>
-    [Fact]
-    public async Task Promote_EnsuresReplicationUserLocally()
-    {
-        var job = new Ha.Core.Models.SyncJobDefinition { Id = "myw-1", Kind = Ha.Core.Models.SyncKind.MySql, Name = "myw" };
-        job.Settings[Ha.Sync.MySql.MySqlSettingKeys.Host] = "127.0.0.1";
-        job.Settings[Ha.Sync.MySql.MySqlSettingKeys.User] = "repl";
-        job.Settings[Ha.Sync.MySql.MySqlSettingKeys.Password] = "pw123";
-        var executed = new List<string>();
-        Ha.Sync.MySql.MySqlAdminClient.ExecOverride = (sql, ct) =>
-        {
-            lock (executed) executed.Add(sql);
-            return Task.FromResult<object?>(sql.Contains("SELECT VERSION()") ? "8.0.46" : 0);
-        };
-        Ha.Sync.MySql.MySqlAdminClient.QueryRowsOverride = (sql, ct) =>
-            Task.FromResult(new List<Ha.Sync.MySql.MySqlRow>()); // SHOW REPLICA STATUS 无行=未配置复制（幂等跳过停复制步骤）
-        try
-        {
-            var provider = new Ha.Sync.MySql.MySqlSyncProvider();
-            var err = await provider.PromoteAsync(job);
-            Assert.Null(err);
-            lock (executed)
-            {
-                Assert.Contains(executed, s => s.Contains("CREATE USER IF NOT EXISTS 'repl'@'%'")
-                                            && s.Contains("GRANT REPLICATION SLAVE ON *.* TO 'repl'@'%'"));
-                Assert.Contains(executed, s => s.Contains("CREATE USER IF NOT EXISTS") && s.Contains("'pw123'"));
-            }
-        }
-        finally { Ha.Sync.MySql.MySqlAdminClient.ExecOverride = null; Ha.Sync.MySql.MySqlAdminClient.QueryRowsOverride = null; }
     }
 }

@@ -43,8 +43,13 @@ public readonly record struct MySqlVersion(int Major, int Minor, int Patch) : IC
     /// <summary>≥8.0.23（含 8.4/9.x）：REPLICA 术语（CHANGE REPLICATION SOURCE TO / SHOW REPLICA STATUS / START REPLICA）。</summary>
     public bool UsesReplicaSyntax => this >= new MySqlVersion(8, 0, 23);
 
-    /// <summary>≥8.0.26：CHANGE REPLICATION SOURCE TO 支持 GET_SOURCE_PUBLIC_KEY（caching_sha2_password 复制握手需要）。</summary>
-    public bool SupportsGetSourcePublicKey => this >= new MySqlVersion(8, 0, 26);
+    /// <summary>
+    /// 复制握手取源库 RSA 公钥的 CHANGE 选项名：8.0 起默认认证插件是 caching_sha2_password，非加密连接上
+    /// 源库只在副本主动请求时才下发公钥，不带该选项 IO 线程恒报 2061（Authentication requires secure
+    /// connection）。选项随 8.0.23 的术语改名：之前是 GET_MASTER_PUBLIC_KEY（8.0.4 起），之后是
+    /// GET_SOURCE_PUBLIC_KEY（8.0.25 实机验证已接受）。5.7 的 CHANGE MASTER TO 不认识任何一种写法（1064）。
+    /// </summary>
+    public string? PublicKeyOption => Major < 8 ? null : UsesReplicaSyntax ? "GET_SOURCE_PUBLIC_KEY" : "GET_MASTER_PUBLIC_KEY";
 
     /// <summary>≥8.0.26：mysqldump 才有 --source-data（8.0.23-8.0.25 仍是 --master-data，尽管 SQL 侧已改名）。</summary>
     public bool SupportsSourceDataDump => this >= new MySqlVersion(8, 0, 26);
@@ -65,16 +70,52 @@ public sealed class MySqlRow : Dictionary<string, string>
 /// <summary>binlog 写入坐标（mysqldump 头注释 / SHOW MASTER STATUS 产物）。</summary>
 public readonly record struct DumpCoordinates(string LogFile, long LogPos);
 
-/// <summary>SHOW REPLICA STATUS 解析出的结构化从库状态。</summary>
+/// <summary>SHOW REPLICA STATUS 解析出的结构化从库状态。
+/// 扩展列带缺省值：早期调用点与测试仍可按六参构造。</summary>
 public readonly record struct ReplicaStatus(
     bool IoRunning,
     bool SqlRunning,
     long? SecondsBehind,
     string LastError,
     string GtidExecuted,
-    string GtidRetrieved)
+    string GtidRetrieved,
+    string SourceHost = "",
+    int SourcePort = 0,
+    string SourceUuid = "",
+    int IoErrno = 0,
+    int SqlErrno = 0,
+    bool IoConnecting = false,
+    string SourceLogFile = "",
+    long ReadSourceLogPos = 0,
+    string RelaySourceLogFile = "",
+    long ExecSourceLogPos = 0)
 {
     public bool HasError => !string.IsNullOrEmpty(LastError);
+
+    /// <summary>中继日志里还有已接收未回放的事件：IO 线程的读取位点（源库 binlog 坐标 Source_Log_File +
+    /// Read_Source_Log_Pos）领先于 SQL 线程的执行位点（Relay_Source_Log_File + Exec_Source_Log_Pos）。
+    /// 位点模式下 GTID 集合是空的，积压只能从这两对坐标看出来。</summary>
+    public bool HasRelayBacklog => SourceLogFile.Length > 0 && RelaySourceLogFile.Length > 0
+        && SqlText.HasReachedPosition(ReadSourceLogPos, SourceLogFile, ExecSourceLogPos, RelaySourceLogFile)
+        && !(ReadSourceLogPos == ExecSourceLogPos && string.Equals(SourceLogFile, RelaySourceLogFile, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>SQL 线程停摆或带错：本机回放中断，副本数据不完整——与源库是否在线无关（源库宕机只影响 IO 线程）。</summary>
+    public bool SqlBroken => !SqlRunning || SqlErrno != 0;
+
+    /// <summary>IO 线程错误是否为「鉴权/配置类」而非「源库不可达」。源库宕机时 IO 线程必然带连接类错误
+    /// （2003/2013 等，Seconds_Behind_Source 同时为 NULL），这是故障切换的常态而非副本失效，不能据此
+    /// 撤销就绪；鉴权被拒（1045/1698）、认证插件要求安全连接（2061）、库/表权限不符（1044）则说明
+    /// 复制关系本身建不起来，副本自方向翻转后从未真正收到数据。</summary>
+    public bool IoErrorIsConfigural =>
+        IoErrno is 1044 or 1045 or 1698 or 2061 or 1524;
+
+    /// <summary>IO 线程彻底停死（不是在重连）：源库判定无法继续——位点找不到、server_id 冲突等
+    /// （8.0.22 实测位点被清理时 IO=No、errno 13114）。与「Connecting」不同，它不会自己恢复，
+    /// 期间副本持续陈旧。</summary>
+    public bool IoStopped => !IoRunning && !IoConnecting;
+
+    /// <summary>IO 与 SQL 线程都在运行且无错误：副本正在真实接收并回放。</summary>
+    public bool IsHealthy => IoRunning && SqlRunning && !HasError;
 }
 
 /// <summary>
@@ -139,8 +180,8 @@ public static class SqlText
         sb.Append(v.UsesReplicaSyntax ? "CHANGE REPLICATION SOURCE TO " : "CHANGE MASTER TO ");
         sb.Append($"{p}_HOST={EscapeLiteral(host)}, {p}_PORT={port}, {p}_USER={EscapeLiteral(user)}, {p}_PASSWORD={EscapeLiteral(password)}");
         sb.Append($", {p}_CONNECT_RETRY={connectRetrySeconds}");
-        if (v.UsesReplicaSyntax && v.SupportsGetSourcePublicKey)
-            sb.Append(", GET_SOURCE_PUBLIC_KEY=1");
+        // 8.0 全系列：caching_sha2_password 复制账号在非加密连接上必须请求源库公钥，否则 IO 线程 2061
+        if (v.PublicKeyOption is string publicKey) sb.Append($", {publicKey}=1");
         if (gtid)
         {
             sb.Append(v.UsesReplicaSyntax ? ", SOURCE_AUTO_POSITION=1" : ", MASTER_AUTO_POSITION=1");
@@ -170,12 +211,6 @@ public static class SqlText
     public static string ResetReplicaAll(MySqlVersion v) => v.UsesReplicaSyntax ? "RESET REPLICA ALL" : "RESET SLAVE ALL";
     public static string ResetReplicaAllAlt(MySqlVersion v) => v.UsesReplicaSyntax ? "RESET SLAVE ALL" : "RESET REPLICA ALL";
 
-    /// <summary>查看本机 binlog 写入坐标：8.4+ 优先 SHOW BINARY LOG STATUS，旧版优先 SHOW MASTER STATUS（返回值即双发顺序）。</summary>
-    public static IReadOnlyList<string> MasterStatusCandidates(MySqlVersion v) =>
-        v.PrefersBinaryLogStatus
-            ? new[] { "SHOW BINARY LOG STATUS", "SHOW MASTER STATUS" }
-            : new[] { "SHOW MASTER STATUS", "SHOW BINARY LOG STATUS" };
-
     /// <summary>只读开关：super_read_only 与 read_only 同设（super_read_only 防止有 SUPER 权限的会话误写）。</summary>
     public static string SetReadOnly(bool on) => on
         ? "SET GLOBAL super_read_only=1, read_only=1"
@@ -184,7 +219,8 @@ public static class SqlText
     /// <summary>
     /// mysqldump 参数（密码经 MYSQL_PWD 环境变量传入，不出现在命令行/日志）。
     /// --single-transaction 一致性快照；--source-data=2（≥8.0.26）/--master-data=2 把复制坐标写进 dump 注释；
-    /// 库名经 QuoteIdentifier 白名单校验。databases 为空抛异常（全库模式由调用方先解析出用户库列表）。
+    /// --add-drop-database 让导入成为完全镜像；库名经 ValidateIdentifier 白名单校验后原样直传。
+    /// databases 为空抛异常（全库模式由调用方先解析出用户库列表）。
     /// </summary>
     public static IReadOnlyList<string> BuildDumpArgs(
         MySqlVersion v, string host, int port, string adminUser,
@@ -203,6 +239,9 @@ public static class SqlText
             "--routines",
             "--events",
             "--hex-blob",
+            // 完全镜像语义：每个业务库先 DROP DATABASE IF EXISTS 再重建——否则备机上「源库已删除/从未有过」
+            // 的表会残留在重新种子的副本里（dump 内只有各表的 DROP TABLE，覆盖不到多出来的表）
+            "--add-drop-database",
             v.SupportsSourceDataDump ? "--source-data=2" : "--master-data=2",
             $"--result-file={outputFile}",
             "--databases",
@@ -249,91 +288,343 @@ public static class SqlText
     public static ReplicaStatus? ParseReplicaStatus(MySqlRow? row)
     {
         if (row is null || row.Count == 0) return null;
+        var ioState = Get(row, "Replica_IO_Running", "Slave_IO_Running") ?? "";
         return new ReplicaStatus(
-            IoRunning: IsYes(Get(row, "Replica_IO_Running", "Slave_IO_Running")),
+            IoRunning: IsYes(ioState),
             SqlRunning: IsYes(Get(row, "Replica_SQL_Running", "Slave_SQL_Running")),
             SecondsBehind: long.TryParse(Get(row, "Seconds_Behind_Source", "Seconds_Behind_Master"), out var b) ? b : null,
             LastError: FirstNonEmpty(Get(row, "Last_IO_Error", "Last_IO_Error"), Get(row, "Last_SQL_Error", "Last_SQL_Error")) ?? "",
             GtidExecuted: Get(row, "Executed_Gtid_Set", "Executed_Gtid_Set") ?? "",
-            GtidRetrieved: Get(row, "Retrieved_Gtid_Set", "Retrieved_Gtid_Set") ?? "");
+            GtidRetrieved: Get(row, "Retrieved_Gtid_Set", "Retrieved_Gtid_Set") ?? "",
+            SourceHost: Get(row, "Source_Host", "Master_Host") ?? "",
+            SourcePort: int.TryParse(Get(row, "Source_Port", "Master_Port"), out var port) ? port : 0,
+            // Source_UUID 在 IO 线程首次连上源库后写入复制元数据，线程停掉也保留——是「对端在复制谁」最可靠的判据
+            SourceUuid: Get(row, "Source_UUID", "Master_UUID") ?? "",
+            IoErrno: ParseErrno(Get(row, "Last_IO_Errno", "Last_IO_Errno")),
+            SqlErrno: ParseErrno(Get(row, "Last_SQL_Errno", "Last_SQL_Errno")),
+            IoConnecting: string.Equals(ioState.Trim(), "Connecting", StringComparison.OrdinalIgnoreCase),
+            // IO 线程的读取位点与 SQL 线程的执行位点，都是「源库 binlog 坐标」：两者之差即中继日志积压
+            SourceLogFile: Get(row, "Source_Log_File", "Master_Log_File") ?? "",
+            ReadSourceLogPos: ParsePos(Get(row, "Read_Source_Log_Pos", "Read_Master_Log_Pos")),
+            RelaySourceLogFile: Get(row, "Relay_Source_Log_File", "Relay_Master_Log_File") ?? "",
+            ExecSourceLogPos: ParsePos(Get(row, "Exec_Source_Log_Pos", "Exec_Master_Log_Pos")));
+    }
+
+    private static int ParseErrno(string? v) => int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : 0;
+
+    private static long ParsePos(string? v) => long.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) && n > 0 ? n : 0;
+
+    /// <summary>binlog 文件名先后：同前缀比编号（binlog.000003 &lt; binlog.000010），否则按名称序。
+    /// 任一方不是「前缀 + 纯数字后缀」的常规命名时退回序号比较（不区分大小写）。</summary>
+    public static int CompareBinlogFiles(string a, string b)
+    {
+        SplitBinlogName(a, out var pa, out var na);
+        SplitBinlogName(b, out var pb, out var nb);
+        if (na.HasValue && nb.HasValue)
+        {
+            var c = string.Compare(pa, pb, StringComparison.OrdinalIgnoreCase);
+            return c != 0 ? c : na.Value.CompareTo(nb.Value);
+        }
+        return string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void SplitBinlogName(string name, out string prefix, out long? number)
+    {
+        var dot = name.LastIndexOf('.');
+        var tail = dot >= 0 ? name[(dot + 1)..] : "";
+        number = tail.Length > 0 && long.TryParse(tail, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : null;
+        prefix = dot >= 0 ? name[..dot] : name;
+    }
+
+    /// <summary>源库 binlog 坐标 (file, pos) 是否已到达或越过 (targetFile, targetPos)：
+    /// 同文件比位点，不同文件比先后。用于排空判定（对端执行位点 vs 本机当前位点）与中继积压判断。</summary>
+    public static bool HasReachedPosition(long pos, string file, long targetPos, string targetFile) =>
+        string.Equals(file, targetFile, StringComparison.OrdinalIgnoreCase) ? pos >= targetPos
+            : CompareBinlogFiles(file, targetFile) > 0;
+
+    /// <summary>查看本机 binlog 写入坐标的语句：8.4+ 用 SHOW BINARY LOG STATUS，旧版用 SHOW MASTER STATUS
+    ///（返回值即双发顺序：首选不认识时用另一个）。</summary>
+    public static IReadOnlyList<string> MasterStatusCandidates(MySqlVersion v) =>
+        v.PrefersBinaryLogStatus
+            ? new[] { "SHOW BINARY LOG STATUS", "SHOW MASTER STATUS" }
+            : new[] { "SHOW MASTER STATUS", "SHOW BINARY LOG STATUS" };
+
+    // ---- GTID 集合运算 ----
+    // 集合形态："sid:区间[:区间…][,sid:区间…]"，sid 是 UUID 或带标签的 "UUID:tag"（8.0 GTID 标签，
+    // tag 本身可含冒号），区间是单个序号 "n" 或闭区间 "n-m"。服务端输出在集合间夹换行。
+
+    /// <summary>一个闭区间 [Start, End]（序号从 1 起）。</summary>
+    public readonly record struct GtidInterval(long Start, long End)
+    {
+        public long Count => End - Start + 1;
+    }
+
+    private static bool IsGno(string token) => long.TryParse(token, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) && n > 0;
+
+    private static bool IsGnoRange(string token)
+    {
+        var dash = token.IndexOf('-');
+        return dash > 0 && IsGno(token[..dash]) && IsGno(token[(dash + 1)..]);
+    }
+
+    /// <summary>把 GTID 集合文本解析为 sid → 有序合并后的闭区间表。无法识别的段整体丢弃（宁缺勿假）：
+    /// 非法的序号、倒置的区间、"garbage" 这类非集合文本一律不计入。</summary>
+    internal static Dictionary<string, List<GtidInterval>> ParseGtidSet(string? gtidSet)
+    {
+        var result = new Dictionary<string, List<GtidInterval>>(StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(gtidSet)) return result;
+        foreach (var seg in gtidSet!.SplitTrim(','))
+        {
+            var tokens = seg.Split(':');
+            if (tokens.Length < 2 || tokens[0].Length == 0) continue;
+            // 首段是 UUID；其后直到首个序号形态之前的段都属于 GTID 标签（"aaa:1-5:7" 是无标签双区间，
+            // "uuid:tag:1-5" 才是带标签——以第一个可解析为序号的段为界）
+            var firstGno = 1;
+            while (firstGno < tokens.Length && !IsGno(tokens[firstGno]) && !IsGnoRange(tokens[firstGno])) firstGno++;
+            if (firstGno >= tokens.Length) continue;
+            var sid = string.Join(":", tokens.Take(firstGno));
+            var list = new List<GtidInterval>();
+            var valid = true;
+            for (var i = firstGno; i < tokens.Length; i++)
+            {
+                var t = tokens[i];
+                var dash = t.IndexOf('-');
+                long start, end;
+                if (dash < 0)
+                {
+                    if (!long.TryParse(t, NumberStyles.Integer, CultureInfo.InvariantCulture, out start) || start <= 0) { valid = false; break; }
+                    end = start;
+                }
+                else if (!long.TryParse(t[..dash], NumberStyles.Integer, CultureInfo.InvariantCulture, out start)
+                    || !long.TryParse(t[(dash + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out end)
+                    || start <= 0 || end < start)
+                {
+                    valid = false; break;
+                }
+                list.Add(new GtidInterval(start, end));
+            }
+            if (!valid) continue;
+            if (!result.TryGetValue(sid, out var existing)) result[sid] = existing = new List<GtidInterval>();
+            existing.AddRange(list);
+        }
+        foreach (var list in result.Values) MergeIntervals(list);
+        return result;
+    }
+
+    /// <summary>区间表原地排序并合并相邻/重叠项，得到规范形态。</summary>
+    private static void MergeIntervals(List<GtidInterval> list)
+    {
+        list.Sort((a, b) => a.Start != b.Start ? a.Start.CompareTo(b.Start) : a.End.CompareTo(b.End));
+        var merged = new List<GtidInterval>(list.Count);
+        foreach (var iv in list)
+        {
+            if (merged.Count > 0 && iv.Start <= merged[^1].End + 1)
+            {
+                if (iv.End > merged[^1].End) merged[^1] = new GtidInterval(merged[^1].Start, iv.End);
+            }
+            else merged.Add(iv);
+        }
+        list.Clear();
+        list.AddRange(merged);
+    }
+
+    /// <summary>
+    /// 集合差 a − b，展开为闭区间清单（按 sid、起点有序）。分叉检测（本机有而新主没有的事务）与
+    /// 延迟估算（已接收未回放）共用：这两处要的都是集合语义，不能用两个不同全集的计数相减。
+    /// </summary>
+    public static IReadOnlyList<(string Sid, GtidInterval Interval)> GtidDifference(string? a, string? b)
+    {
+        var left = ParseGtidSet(a);
+        var right = ParseGtidSet(b);
+        var result = new List<(string, GtidInterval)>();
+        foreach (var entry in left)
+        {
+            var sid = entry.Key;
+            var sub = right.TryGetValue(sid, out var holes) ? holes : new List<GtidInterval>();
+            foreach (var iv in entry.Value)
+            {
+                // 逐个被 b 覆盖的洞切分：游标 cursor 沿区间前进，洞与洞之间的空隙就是 a 独有的部分
+                var cursor = iv.Start;
+                foreach (var hole in sub)
+                {
+                    if (hole.End < cursor) continue;
+                    if (hole.Start > iv.End) break;
+                    if (hole.Start > cursor) result.Add((sid, new GtidInterval(cursor, hole.Start - 1)));
+                    cursor = hole.End + 1;
+                    if (cursor > iv.End) break;
+                }
+                if (cursor <= iv.End) result.Add((sid, new GtidInterval(cursor, iv.End)));
+            }
+        }
+        return result;
     }
 
     /// <summary>
     /// GTID 集合事务计数：形如 "uuid:1-5:7,uuid2:2-4"，按区间求和（1-5 计 5 个）。
-    /// 空串/无法解析的段按 0 计（宁缺勿假）。用于 Seconds_Behind 为 NULL 时的延迟估算。
+    /// 空串/无法解析的段按 0 计（宁缺勿假）。
     /// </summary>
     public static long CountGtidTransactions(string? gtidSet)
     {
-        if (string.IsNullOrWhiteSpace(gtidSet)) return 0;
         long total = 0;
-        foreach (var seg in gtidSet!.SplitTrim(','))
-        {
-            var colon = seg.IndexOf(':');
-            if (colon <= 0 || colon == seg.Length - 1) continue; // 非 "<uuid>:<区间>" 形态跳过
-            foreach (var iv in seg[(colon + 1)..].SplitTrim(':'))
-            {
-                var dash = iv.IndexOf('-');
-                if (dash < 0)
-                {
-                    if (long.TryParse(iv, NumberStyles.Integer, CultureInfo.InvariantCulture, out var single) && single > 0)
-                        total += 1;
-                }
-                else if (long.TryParse(iv[..dash], NumberStyles.Integer, CultureInfo.InvariantCulture, out var lo)
-                    && long.TryParse(iv[(dash + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var hi)
-                    && hi >= lo && lo > 0)
-                {
-                    total += hi - lo + 1;
-                }
-            }
-        }
+        foreach (var intervals in ParseGtidSet(gtidSet).Values)
+            foreach (var iv in intervals) total += iv.Count;
+        return total;
+    }
+
+    /// <summary>
+    /// 已接收未回放的事务数 = |Retrieved_Gtid_Set − Executed_Gtid_Set|。
+    /// 返回 null 表示无法量化：未配置复制、非 GTID 模式，或 IO 线程尚未收到任何事务
+    /// （此时既不能证明追平、也不能证明落后——调用方按「未知」处理，不得当作 0）。
+    /// </summary>
+    public static long? OutstandingTransactions(ReplicaStatus? s)
+    {
+        if (s is null || s.Value.GtidRetrieved.Length == 0) return null;
+        long total = 0;
+        foreach (var (_, iv) in GtidDifference(s.Value.GtidRetrieved, s.Value.GtidExecuted)) total += iv.Count;
         return total;
     }
 
     /// <summary>
     /// 有效延迟秒数（供 SyncJobStatus.LagSeconds / 自动回切门控）：
-    /// Seconds_Behind 有值优先（服务端权威）；为 NULL（SQL 线程卡住等场景）且 GTID 集齐全时，
-    /// 用 Retrieved-Executed 事务差估算（事务数≈秒是粗估，好过未知）；两者皆缺返回 null。
+    /// Seconds_Behind 有值优先（服务端权威）；为 NULL（SQL 线程卡住、线程刚起等场景）时用
+    /// 「已接收未回放」事务数估算（事务数≈秒是粗估，好过未知）；无法量化返回 null。
     /// </summary>
     public static long? EstimateLagSeconds(ReplicaStatus? s)
     {
         if (s is null) return null;
         if (s.Value.SecondsBehind is long b) return b;
-        if (s.Value.GtidRetrieved.Length > 0 && s.Value.GtidExecuted.Length > 0)
-        {
-            var backlog = CountGtidTransactions(s.Value.GtidRetrieved) - CountGtidTransactions(s.Value.GtidExecuted);
-            return backlog > 0 ? backlog : 0;
-        }
-        return null;
+        return OutstandingTransactions(s);
     }
 
     /// <summary>
-    /// CatchUp 判定：IO/SQL 两线程运行、无复制错误、Seconds_Behind 收敛到 0；
-    /// Seconds_Behind 为 NULL 但 GTID 集齐全时以「已取回 ≤ 已执行」判定追平（0 也算）。
+    /// CatchUp 判定：IO/SQL 两线程运行、无复制错误，且 Seconds_Behind 收敛到 0；
+    /// Seconds_Behind 为 NULL 时以「已接收的事务全部回放完」判定追平，无法量化（未知）不算追平。
     /// </summary>
     public static bool IsCaughtUp(ReplicaStatus? s) =>
-        s is not null && s.Value.IoRunning && s.Value.SqlRunning && !s.Value.HasError
+        s is not null && s.Value.IsHealthy
         && (s.Value.SecondsBehind == 0
-            || (s.Value.SecondsBehind is null
-                && s.Value.GtidRetrieved.Length > 0
-                && CountGtidTransactions(s.Value.GtidRetrieved) <= CountGtidTransactions(s.Value.GtidExecuted)));
+            || (s.Value.SecondsBehind is null && OutstandingTransactions(s) == 0));
 
-    /// <summary>GUI Lag 字段文案。</summary>
+    /// <summary>集合差 → 人工可读文案（"sid:1-5:9, sid2:3"），空差集返回空串。截断到前若干段，避免分叉很大时刷屏。</summary>
+    public static string DescribeGtidDifference(IReadOnlyList<(string Sid, GtidInterval Interval)> diff, int maxIntervals = 10)
+    {
+        if (diff.Count == 0) return "";
+        var parts = diff.Take(maxIntervals)
+            .GroupBy(x => x.Sid)
+            .Select(g => g.Key + ":" + string.Join(":", g.Select(x => x.Interval.Start == x.Interval.End ? x.Interval.Start.ToString(CultureInfo.InvariantCulture) : x.Interval.Start.ToString(CultureInfo.InvariantCulture) + "-" + x.Interval.End.ToString(CultureInfo.InvariantCulture))));
+        var text = string.Join(", ", parts);
+        return diff.Count > maxIntervals ? text + $" …（共 {diff.Count} 段）" : text;
+    }
+
+    /// <summary>区间清单 → GTID 集合文本（"sid:1-5:9,sid2:3"），与 GtidDifference 的输出互逆：
+    /// 需要把一次差集的结果再对另一个集合求差时用。</summary>
+    internal static string ToGtidSet(IReadOnlyList<(string Sid, GtidInterval Interval)> intervals)
+    {
+        var ordered = new List<string>();
+        var parts = new Dictionary<string, List<string>>();
+        foreach (var (sid, iv) in intervals)
+        {
+            if (!parts.TryGetValue(sid, out var list)) parts[sid] = list = new List<string>();
+            if (list.Count == 0) ordered.Add(sid);
+            list.Add(iv.Start == iv.End
+                ? iv.Start.ToString(CultureInfo.InvariantCulture)
+                : iv.Start.ToString(CultureInfo.InvariantCulture) + "-" + iv.End.ToString(CultureInfo.InvariantCulture));
+        }
+        return string.Join(",", ordered.Select(sid => sid + ":" + string.Join(":", parts[sid])));
+    }
+
+    /// <summary>GUI Lag 字段文案。带错时优先给出错误原文——源库宕机时 IO 线程是 Connecting + 连接错误，
+    /// 这比「复制线程未运行」更能说明问题。</summary>
     public static string DescribeLag(ReplicaStatus? s)
     {
         if (s is null) return "未配置复制";
-        if (!s.Value.IoRunning || !s.Value.SqlRunning) return "复制线程未运行";
         if (s.Value.HasError) return $"复制错误: {Truncate(s.Value.LastError, 120)}";
+        if (!s.Value.IoRunning || !s.Value.SqlRunning) return "复制线程未运行";
         return s.Value.SecondsBehind is long b ? $"落后 {b} 秒"
             : EstimateLagSeconds(s) is long g ? $"落后约 {g} 个事务（GTID 估算）" : "延迟未知";
     }
 
-    /// <summary>自动生成 server_id：取 IPv4 末段（保证两机不同），非法地址回退随机值。</summary>
-    public static uint SuggestServerId(string ipAddress)
+    /// <summary>
+    /// 自动生成 server_id：由实例的 @@server_uuid 稳定哈希得到 2 ~ 2^32-2 内的值。
+    /// 为什么不用本机 IP 末段：双机常配置同网段末段相同的地址，同机双实例（容器/单机 e2e）更是同一地址，
+    /// 而且取哪块网卡取决于枚举顺序（VMware/Hyper-V 虚拟网卡常排在前面）——两机算出同值复制直接报错。
+    /// server_uuid 是每个实例初始化时生成并落 auto.cnf 的，实例间必不同且跨重启稳定。
+    /// </summary>
+    public static uint SuggestServerId(string serverUuid)
     {
-        var parts = (ipAddress ?? "").Split('.');
-        if (parts.Length == 4 && int.TryParse(parts[3], out var last) && last > 0)
-            return (uint)last;
-        return (uint)CryptoCompat.Shared.Next(1000, int.MaxValue);
+        // FNV-1a 32 位：位运算在 unchecked 下环绕，结果与平台无关
+        uint hash = 2166136261;
+        foreach (var ch in (serverUuid ?? "").Trim().ToLowerInvariant())
+            hash = unchecked((hash ^ ch) * 16777619);
+        const uint span = uint.MaxValue - 1; // 2 .. 2^32-2
+        return 2 + hash % span;
+    }
+
+    // ---- 账号导出/回放（应用账号随种子同步）----
+
+    /// <summary>MySQL 内置系统账号：每个实例自带，8.0 直接拒绝重建，不随种子同步。</summary>
+    private static readonly string[] BuiltInAccounts = { "mysql.sys", "mysql.session", "mysql.infoschema" };
+
+    /// <summary>该账号是否不随种子同步：内置系统账号，或 HotHA 自己管理的账号（复制账号、管理员账号——
+    /// 两端由任务配置各自保证一致，覆盖它们会让备机失去自己的管理入口）。</summary>
+    public static bool IsExcludedAccount(string user, string? hotHaManagedUser) =>
+        BuiltInAccounts.Contains(user, StringComparer.OrdinalIgnoreCase)
+        || (!string.IsNullOrWhiteSpace(hotHaManagedUser) && string.Equals(user, hotHaManagedUser, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>账号引用，用反引号标识符引用（单引号/反斜杠转义受 sql_mode 影响，反引号 doubling 不受）：
+    /// SHOW CREATE USER / SHOW GRANTS 的 FOR 子句在 5.7 与 8.0 都接受该形态。</summary>
+    public static string QuoteAccount(string user, string host) =>
+        $"`{user.Replace("`", "``")}`@`{host.Replace("`", "``")}`";
+
+    /// <summary>SHOW CREATE USER 文本拆成「账号字面量 + 其余子句」。其余子句必须以 IDENTIFIED / REQUIRE /
+    /// PASSWORD / ACCOUNT 之一开头（或为空），否则视为格式不认识（返回 false，调用方跳过该账号并告警）。</summary>
+    internal static bool TrySplitCreateUserText(string? text, out string account, out string rest)
+    {
+        account = "";
+        rest = "";
+        const string prefix = "CREATE USER ";
+        if (text is null || !text.StartsWith(prefix, StringComparison.Ordinal) || text.Length <= prefix.Length) return false;
+        var i = prefix.Length;
+        if (!TryReadQuoted(text, ref i, out _) || !SkipSpaces(text, ref i) || text[i] != '@') return false;
+        i++;
+        if (!SkipSpaces(text, ref i) || !TryReadQuoted(text, ref i, out _)) return false;
+        account = text[prefix.Length..i];
+        rest = text[i..].TrimStart();
+        // 不按分号/引号/反斜杠判非法：caching_sha2_password 的口令哈希是任意字节，SHOW CREATE USER 只转义
+        // 换行、回车、NUL、Ctrl-Z、退格、引号和反斜杠，分号等原样出现在哈希字面量里（8.0.22 实测 300 个账号
+        // 中 39 个含分号、41 个含引号）。形态是否可信只看账号字面量之后是不是已知的账号选项子句。
+        return rest.Length == 0
+            || rest.StartsWith("IDENTIFIED", StringComparison.Ordinal)
+            || rest.StartsWith("REQUIRE", StringComparison.Ordinal)
+            || rest.StartsWith("PASSWORD", StringComparison.Ordinal)
+            || rest.StartsWith("ACCOUNT", StringComparison.Ordinal);
+    }
+
+    private static bool SkipSpaces(string s, ref int i)
+    {
+        while (i < s.Length && s[i] == ' ') i++;
+        return i < s.Length;
+    }
+
+    /// <summary>读取一个引号字面量（单引号或反引号，内部以同引号 doubling 转义），i 推进到字面量之后。</summary>
+    private static bool TryReadQuoted(string s, ref int i, out string literal)
+    {
+        literal = "";
+        if (i >= s.Length || (s[i] != '\'' && s[i] != '`')) return false;
+        var quote = s[i];
+        var j = i + 1;
+        while (j < s.Length)
+        {
+            if (s[j] == quote)
+            {
+                if (j + 1 < s.Length && s[j + 1] == quote) { j += 2; continue; }
+                literal = s[i..(j + 1)];
+                i = j + 1;
+                return true;
+            }
+            j++;
+        }
+        return false;
     }
 
     private static bool IsYes(string? v) => string.Equals(v, "Yes", StringComparison.OrdinalIgnoreCase);

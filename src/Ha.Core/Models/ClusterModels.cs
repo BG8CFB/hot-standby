@@ -266,6 +266,12 @@ public sealed class ClusterConfig
 
     public int Version { get; set; } = CurrentVersion;
 
+    /// <summary>配置修订号（2026-10-24 第三轮 P1#8：任务定义跨节点自动同步）。本机每次
+    /// config.save 保存 +1（服务端权威赋值，不信任管道来值）；对端按「修订号大者胜」决定是否
+    /// 采纳推送（防回环/回滚：旧修订一律拒绝；同号并发编辑按节点名字典序决胜）。接收采纳不递增
+    /// （无回声）。0=尚未参与同步的存量配置，ConfigMigrator 会把真实配置基线化为 1。</summary>
+    public long ConfigRevision { get; set; }
+
     /// <summary>向导配对 Token（审计缺陷 C3）：仅存在于向导「导出对端配置」产生的文件中，
     /// 对端 Agent 加载时采纳为本机 Token（AdoptPairingToken）后即清空回写——保证默认部署
     /// 双机 Token 自动一致（否则各自随机生成 → HTTP 互 401、心跳 HMAC 互拒）。
@@ -299,6 +305,11 @@ public sealed class ClusterConfig
 
     /// <summary>跨节点数据传输监听端口（HTTP+Token），默认 5391。</summary>
     public int TransferPort { get; set; } = 5391;
+
+    /// <summary>系统盘已用百分比运行期告警阈值（第三轮 D-6 修复：备机系统盘写满零告警）。
+    /// 双节点各自自查 + 对端心跳值互查（本机视角的对端盘水位）；默认 90，0=禁用。
+    /// 达阈值 WARN（每小时限频）并进入 Alerter 告警链；回落沿 INFO 留痕。</summary>
+    public int DiskWarnPercent { get; set; } = 90;
 
     /// <summary>对端传输端口（默认 null=与 TransferPort 相同）。</summary>
     public int? PeerTransferPort { get; set; }

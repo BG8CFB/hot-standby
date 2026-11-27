@@ -20,6 +20,7 @@ namespace Ha.Tests;
 public sealed class SqlServerInitialSyncScenarioTests : IDisposable
 {
     private readonly string _cfgDir = Path.Combine(Path.GetTempPath(), "hotha-sqlseed-cfg-" + Guid.NewGuid().ToString("N"));
+    private readonly string? _oldDir = Environment.GetEnvironmentVariable("HOTHA_CONFIG_DIR"); // Dispose 时原样恢复，不得置 null（见 TestEnv）
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "hotha-sqlseed-bak-" + Guid.NewGuid().ToString("N"));
     private readonly SqlServerSyncProvider _provider = new();
     private readonly SyncJobDefinition _job;
@@ -48,13 +49,16 @@ public sealed class SqlServerInitialSyncScenarioTests : IDisposable
         Sql.QueryOverride = null;
         Sql.ScalarOverride = null;
         SyncRuntime.Configure(null, null, null);
-        Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", null);
+        Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", _oldDir);
         try { Directory.Delete(_dir, true); } catch (IOException) { }
         try { Directory.Delete(_cfgDir, true); } catch (IOException) { }
     }
 
     private List<string> ExecSqls() { lock (_rec) return new List<string>(_sql.Exec); }
     private List<string> Pushes() { lock (_rec) return new List<string>(_transfer.PushLog); }
+
+    /// <summary>推送清单里的种子分片（按推送顺序）。清单里另有 `_hotah_*` 控制文件，不属于种子。</summary>
+    private string[] SeedPushes() => Pushes().Where(p => p.StartsWith("seed_", StringComparison.Ordinal)).ToArray();
 
     private static string ReadText(string path) => File.ReadAllText(path);
 
@@ -106,17 +110,21 @@ public sealed class SqlServerInitialSyncScenarioTests : IDisposable
         Assert.Equal(3, DiskTargets(backup)); // 三个分片目标
         Assert.Contains("WITH INIT, CHECKSUM", backup);
 
-        // 本地分片与清单都落地
-        Assert.True(File.Exists(Path.Combine(_dir, "seed_manifest.txt")));
+        // 本地清单落地在该任务自己的子目录（每个任务的备份互不混装）；分片成功消费后即清除
+        // （2026-10-25 语义收窄：跨轮复用旧快照曾把对端重基线到旧 LSN → 备侧 4305 死循环；
+        // 断点续传只在「同一轮种子内」成立）
+        var taskDir = BackupLayout.TaskDir(_dir, "testdb", _job.Id);
+        Assert.True(Directory.Exists(taskDir), "种子产物必须落在任务子目录，不得与其它任务混装");
+        Assert.True(File.Exists(Path.Combine(taskDir, "seed_manifest.txt")));
         for (var i = 1; i <= 3; i++)
-            Assert.True(File.Exists(Path.Combine(_dir, $"seed_{i:D2}.bak")), $"seed_{i:D2}.bak 未生成");
-        var manifest = ReadText(Path.Combine(_dir, "seed_manifest.txt"));
+            Assert.False(File.Exists(Path.Combine(taskDir, $"seed_{i:D2}.bak")), $"seed_{i:D2}.bak 成功后应清除");
+        var manifest = ReadText(Path.Combine(taskDir, "seed_manifest.txt"));
         Assert.Contains("db=testdb", manifest);
         foreach (var line in new[] { "seed_01.bak ", "seed_02.bak ", "seed_03.bak " })
             Assert.Contains(line, manifest);
 
-        // 逐片推送（3 次），还原引用全部分片 + NORECOVERY/REPLACE/CHECKSUM
-        Assert.Equal(new[] { "seed_01.bak", "seed_02.bak", "seed_03.bak" }, Pushes());
+        // 逐片推送（3 次；推送清单里另有控制文件，只取种子分片），还原引用全部分片 + NORECOVERY/REPLACE/CHECKSUM
+        Assert.Equal(new[] { "seed_01.bak", "seed_02.bak", "seed_03.bak" }, SeedPushes());
         var restore = Assert.Single(execs.Where(s => s.Contains("RESTORE DATABASE")));
         Assert.Equal(3, DiskTargets(restore));
         Assert.Contains("NORECOVERY, REPLACE, CHECKSUM", restore);
@@ -133,25 +141,28 @@ public sealed class SqlServerInitialSyncScenarioTests : IDisposable
     [Fact]
     public async Task Seed_ResumeSkipsPushedStripes_AndReusesBackup()
     {
-        // 预置：上次中断现场——本地 3 片 + 清单与文件吻合；对端已有前 2 片（大小一致）
+        // 预置：上次中断现场——本地 3 片 + 清单与文件吻合；对端已有前 2 片（大小一致）。
+        // 产物按任务子目录布局（见 BackupLayout）
+        var taskDir = BackupLayout.TaskDir(_dir, "testdb", _job.Id);
+        Directory.CreateDirectory(taskDir);
         var sizes = new[] { 1000L, 2000L, 3000L };
         var stripes = new List<SeedBackup.StripeInfo>();
         for (var i = 0; i < 3; i++)
         {
             var name = $"seed_{i + 1:D2}.bak";
-            File.WriteAllBytes(Path.Combine(_dir, name), new byte[sizes[i]]);
+            File.WriteAllBytes(Path.Combine(taskDir, name), new byte[sizes[i]]);
             stripes.Add(new SeedBackup.StripeInfo(name, sizes[i]));
         }
-        File.WriteAllText(Path.Combine(_dir, SeedBackup.ManifestFileName),
+        File.WriteAllText(Path.Combine(taskDir, SeedBackup.ManifestFileName),
             SeedBackup.BuildManifest("testdb", stripes, DateTime.UtcNow));
-        _transfer.PutPeerFile(Path.Combine(_dir, "seed_01.bak"), sizes[0]);
-        _transfer.PutPeerFile(Path.Combine(_dir, "seed_02.bak"), sizes[1]);
+        _transfer.PutPeerFile(Path.Combine(taskDir, "seed_01.bak"), sizes[0]);
+        _transfer.PutPeerFile(Path.Combine(taskDir, "seed_02.bak"), sizes[1]);
 
         var err = await _provider.InitialSyncAsync(_job, NodeRole.Primary, CancellationToken.None);
         Assert.Null(err);
 
         Assert.Empty(ExecSqls().Where(s => s.Contains("BACKUP DATABASE"))); // 复用中断备份，绝不重备
-        Assert.Equal(new[] { "seed_03.bak" }, Pushes()); // 只补缺失的第 3 片
+        Assert.Equal(new[] { "seed_03.bak" }, SeedPushes()); // 只补缺失的第 3 片
         var restore = Assert.Single(ExecSqls(), s => s.Contains("RESTORE DATABASE"));
         Assert.Equal(3, DiskTargets(restore)); // 还原仍需全部分片
     }
@@ -162,45 +173,49 @@ public sealed class SqlServerInitialSyncScenarioTests : IDisposable
     public async Task Seed_LocalStripeCorrupted_RestartsWithFreshBackup()
     {
         _job.Settings[SettingsKeys.StripeCount] = "3";
+        // 预置现场按任务子目录布局——只有这样才会走到「清单与本地分片不吻合」这条分支，
+        // 而不是因为找不到清单而简单地当作「从未备份过」
+        var taskDir = BackupLayout.TaskDir(_dir, "testdb", _job.Id);
+        Directory.CreateDirectory(taskDir);
         var stripes = new List<SeedBackup.StripeInfo>();
         for (var i = 1; i <= 3; i++)
         {
             var name = $"seed_{i:D2}.bak";
-            File.WriteAllBytes(Path.Combine(_dir, name), new byte[i * 1024]);
+            File.WriteAllBytes(Path.Combine(taskDir, name), new byte[i * 1024]);
             stripes.Add(new SeedBackup.StripeInfo(name, i * 1024));
         }
-        File.WriteAllText(Path.Combine(_dir, SeedBackup.ManifestFileName),
+        File.WriteAllText(Path.Combine(taskDir, SeedBackup.ManifestFileName),
             SeedBackup.BuildManifest("testdb", stripes, DateTime.UtcNow));
         // 损毁：清单写 9999，实际文件被截断/换代 → 不吻合
-        File.WriteAllBytes(Path.Combine(_dir, "seed_02.bak"), new byte[100]);
-        _transfer.PutPeerFile(Path.Combine(_dir, "seed_01.bak"), 1024); // 对端旧片不得被复用（内容可能已换代）
+        File.WriteAllBytes(Path.Combine(taskDir, "seed_02.bak"), new byte[100]);
+        _transfer.PutPeerFile(Path.Combine(taskDir, "seed_01.bak"), 1024); // 对端旧片不得被复用（内容可能已换代）
 
         var err = await _provider.InitialSyncAsync(_job, NodeRole.Primary, CancellationToken.None);
         Assert.Null(err);
 
         Assert.Contains(ExecSqls(), s => s.Contains("BACKUP DATABASE")); // 全量重备份
-        Assert.Equal(new[] { "seed_01.bak", "seed_02.bak", "seed_03.bak" }, Pushes()); // 全部重推
+        Assert.Equal(new[] { "seed_01.bak", "seed_02.bak", "seed_03.bak" }, SeedPushes()); // 全部重推
     }
 
     // ---- C15 场景 5：片间暂停/恢复（分批执行边界的真实语义）----
+    // DBS-10：种子进行中点「暂停」不得把调用方（引擎）挂住——立即返回「已暂停」，
+    // 状态如实显示；恢复后从头执行种子并完成。
 
     [Fact]
-    public async Task Seed_PausesAtStripeBoundary_AndResumesFromThere()
+    public async Task Seed_PausesImmediately_WhenPaused_AndResumesFromThere()
     {
         _job.Settings[SettingsKeys.StripeCount] = "3";
         await _provider.StopAsync(_job); // pause（产品语义：pause→StopAsync 置暂停门）
 
-        var seed = _provider.InitialSyncAsync(_job, NodeRole.Primary, CancellationToken.None);
-        await Task.Delay(2500); // 备份（瞬时）后应停在第一个分片边界；观测窗 ≥2 个 1s 暂停轮询周期抗负载抖动
-        Assert.False(seed.IsCompleted, "暂停期间种子不得完成");
-        Assert.Empty(Pushes()); // 一片都没推
-        Assert.Contains("已暂停", _provider.GetStatus(_job.Id).Lag); // 状态如实展示等待原因
+        var paused = await _provider.InitialSyncAsync(_job, NodeRole.Primary, CancellationToken.None);
+        Assert.NotNull(paused);                                   // 未完成种子
+        Assert.Contains("已暂停", paused);                         // 原因如实返回给调用方（不再阻塞等待恢复）
+        Assert.Equal("Paused", _provider.GetStatus(_job.Id).State);
+        Assert.Empty(Pushes());                                   // 一片都没推
 
         await _provider.StartAsync(_job, NodeRole.Primary, CancellationToken.None); // resume 放行
-        var done = await Task.WhenAny(seed, Task.Delay(TimeSpan.FromSeconds(15)));
-        Assert.Same(seed, done);
-        Assert.Null(await seed);
-        Assert.Equal(new[] { "seed_01.bak", "seed_02.bak", "seed_03.bak" }, Pushes()); // 从头三片全部推出
+        Assert.Null(await _provider.InitialSyncAsync(_job, NodeRole.Primary, CancellationToken.None));
+        Assert.Equal(new[] { "seed_01.bak", "seed_02.bak", "seed_03.bak" }, SeedPushes()); // 三片全部推出
         Assert.Equal("CaughtUp", _provider.GetStatus(_job.Id).State);
         await _provider.StopAsync(_job); // 收尾停循环
     }

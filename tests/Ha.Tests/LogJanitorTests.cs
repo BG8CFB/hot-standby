@@ -44,6 +44,58 @@ public class LogJanitorTests : IDisposable
         Assert.True(File.Exists(Path.Combine(_dir, "app-notes.txt")));
     }
 
+    /// <summary>GUI 的异常日志是单文件、文件名不带日期，须按最后写入时间纳入保留期清理（AGT-27）：
+    /// 文件名不带日期，不在 hotha-/events- 按天命名的识别范围内，须单独按最后写入时间判定。</summary>
+    [Fact]
+    public void GUI错误日志_超过保留期删除_期内保留()
+    {
+        var oldDir = Path.Combine(_dir, "old");
+        var freshDir = Path.Combine(_dir, "fresh");
+        Directory.CreateDirectory(oldDir);
+        Directory.CreateDirectory(freshDir);
+        var old = Path.Combine(oldDir, "gui-errors.log");
+        var fresh = Path.Combine(freshDir, "gui-errors.log");
+        File.WriteAllText(old, "x");
+        File.WriteAllText(fresh, "x");
+        File.SetLastWriteTime(old, DateTime.Now.AddDays(-30));
+        File.SetLastWriteTime(fresh, DateTime.Now.AddDays(-2));
+
+        Assert.Equal(1, LogJanitor.Cleanup(oldDir, retainDays: 14));
+        Assert.False(File.Exists(old));
+        Assert.Equal(0, LogJanitor.Cleanup(freshDir, retainDays: 14));
+        Assert.True(File.Exists(fresh));
+    }
+
+    /// <summary>周期调用入口（AGT-27）：常驻服务可把它挂在既有节拍上，同一目录 24 小时内至多真正清理一次。</summary>
+    [Fact]
+    public void 周期入口_同目录24小时内至多执行一次()
+    {
+        var start = DateTime.Now;
+        var clock = start;
+        LogJanitor.Now = () => clock;
+        try
+        {
+            Touch("hotha-20260101.log", start.AddDays(-30));
+            Assert.True(LogJanitor.CleanupIfDue(_dir, 14, out var removed));
+            Assert.Equal(1, removed);
+
+            Touch("hotha-20260102.log", start.AddDays(-30));
+            clock = start.AddHours(23);
+            Assert.False(LogJanitor.CleanupIfDue(_dir, 14, out removed)); // 未到下次清理时机：跳过
+            Assert.Equal(0, removed);
+            Assert.True(File.Exists(Path.Combine(_dir, "hotha-20260102.log")));
+
+            clock = start.AddHours(25);
+            Assert.True(LogJanitor.CleanupIfDue(_dir, 14, out removed));
+            Assert.Equal(1, removed);
+            Assert.False(File.Exists(Path.Combine(_dir, "hotha-20260102.log")));
+        }
+        finally
+        {
+            LogJanitor.Now = () => DateTime.Now;
+        }
+    }
+
     [Fact]
     public void 保留天数非正或目录不存在_零操作()
     {

@@ -1,30 +1,28 @@
-using System.ComponentModel;
-using System.Runtime.CompilerServices;
 using System.Windows.Input;
 
 namespace Ha.Gui;
 
-/// <summary>手写 MVVM 基类（不引第三方框架）：属性变更通知。</summary>
-public abstract class ViewModelBase : INotifyPropertyChanged
+/// <summary>
+/// 命令：主窗口的每个操作一个实例，命令栏按钮、右键菜单项、快捷键、告警条按钮全部绑定同一个对象，
+/// 所以走同一段代码、同一套确认；可用性只在 CanExecute 一处判断（界面入口随之置灰）。
+/// CanExecuteChanged 挂在 CommandManager 的重查询上：用户输入后自动刷新；状态轮询后再调 Refresh() 立即刷新。
+/// 异步操作的写法：Execute 里调用会自己捕获异常的 async Task 方法（见 MainWindow.RunSafely）。
+/// </summary>
+public sealed class RelayCommand : ICommand
 {
-    public event PropertyChangedEventHandler? PropertyChanged;
+    private readonly Action<object?> _execute;
+    private readonly Predicate<object?>? _canExecute;
 
-    protected void Raise([CallerMemberName] string? name = null) =>
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name!));
-
-    protected bool Set<T>(ref T field, T value, [CallerMemberName] string? name = null)
+    public RelayCommand(Action execute, Func<bool>? canExecute = null)
+        : this(_ => execute(), canExecute is null ? null : _ => canExecute())
     {
-        if (EqualityComparer<T>.Default.Equals(field, value)) return false;
-        field = value;
-        Raise(name);
-        return true;
     }
-}
 
-/// <summary>手写命令：绑定到按钮 Command。</summary>
-public sealed class RelayCommand(Action<object?> execute, Func<object?, bool>? canExecute = null) : ICommand
-{
-    private readonly Action<object?> _execute = execute ?? throw new ArgumentNullException(nameof(execute));
+    public RelayCommand(Action<object?> execute, Predicate<object?>? canExecute = null)
+    {
+        _execute = execute ?? throw new ArgumentNullException(nameof(execute));
+        _canExecute = canExecute;
+    }
 
     public event EventHandler? CanExecuteChanged
     {
@@ -32,7 +30,10 @@ public sealed class RelayCommand(Action<object?> execute, Func<object?, bool>? c
         remove => CommandManager.RequerySuggested -= value;
     }
 
-    public bool CanExecute(object? parameter) => canExecute?.Invoke(parameter) ?? true;
+    public bool CanExecute(object? parameter) => _canExecute?.Invoke(parameter) ?? true;
 
     public void Execute(object? parameter) => _execute(parameter);
+
+    /// <summary>状态变化后立即让所有绑定处重新判断可用性（不必等下一次用户输入）。</summary>
+    public void Refresh() => CommandManager.InvalidateRequerySuggested();
 }

@@ -6,10 +6,10 @@ using System.IO;
 using System.IO.Pipes;
 using System.Linq;
 using System.Net;
-using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -20,18 +20,37 @@ namespace Ha.Core.Support;
 /// 用途：集中承载 net10-only API 在 .NET Framework 上的等价实现；业务代码只调本层，
 /// 禁止在调用点散落 #if（同一差异只允许出现在这一处）。
 /// 失败条件：net4x 分支依赖 taskkill/RtlGetVersion 等 2008 SP2 起即存在的系统设施，无已知失败条件；
-/// StreamCompat/UdpCompat 的取消语义为「放弃等待」而非「中断底层 IO」，与既有调用点的外层超时兜底配套使用。
+/// StreamCompat 的取消语义为「放弃等待」而非「中断底层 IO」，与既有调用点的外层超时兜底配套使用。
 /// </summary>
 public static class ProcessCompat
 {
-    /// <summary>等价 Process.WaitForExitAsync(ct)。net4x 分支取消时仅放弃等待线程，不杀进程。
-    /// 扩展方法形式：net10 上被同名实例方法遮蔽，调用点两种写法（带/不带 this）均可。</summary>
+    /// <summary>等价 Process.WaitForExitAsync(ct)。取消只放弃等待、不杀进程（两轨一致）；
+    /// 调用方在超时路径上自行终止进程。</summary>
     public static Task WaitForExitAsync(this Process process, CancellationToken cancellationToken = default)
     {
 #if NET10_0_OR_GREATER
         return process.WaitForExitAsync(cancellationToken);
 #else
-        return Task.Run(() => process.WaitForExit(), cancellationToken);
+        // 已启动的阻塞委托不会因取消转为 Canceled：以 TCS 显式响应取消，调用方的超时判定才触发得了
+        var completion = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var registration = cancellationToken.Register(() => completion.TrySetCanceled(cancellationToken));
+        ThreadPool.UnsafeQueueUserWorkItem(_ =>
+        {
+            try
+            {
+                process.WaitForExit();
+                completion.TrySetResult(null);
+            }
+            catch (Exception ex)
+            {
+                completion.TrySetException(ex);
+            }
+            finally
+            {
+                registration.Dispose();
+            }
+        }, null);
+        return completion.Task;
 #endif
     }
 
@@ -41,7 +60,7 @@ public static class ProcessCompat
 #if NET10_0_OR_GREATER
         process.Kill(entireProcessTree: true);
 #else
-        var psi = new ProcessStartInfo("taskkill", "/PID " + process.Id + " /T /F")
+        var psi = new ProcessStartInfo(SystemToolPath("taskkill.exe"), "/PID " + process.Id + " /T /F")
         {
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -50,6 +69,40 @@ public static class ProcessCompat
         killer?.WaitForExit(5000);
 #endif
     }
+
+    /// <summary>
+    /// 系统工具（netsh / taskkill / ping 等）的绝对路径：%SystemRoot%\System32（32 位进程为 SysWOW64）。
+    /// 不以裸名经搜索路径解析：应用目录与当前目录排在搜索路径最前，安装到用户可写目录时会被同名程序顶替。
+    /// </summary>
+    public static string SystemToolPath(string fileName) => Path.Combine(Environment.SystemDirectory, fileName);
+
+    private static readonly Lazy<Encoding> LazySystemToolEncoding = new(LoadSystemToolEncoding);
+
+    /// <summary>系统工具的输出编码：OEM 代码页——控制台程序重定向到管道时按它输出（简中 936、英文 437）。
+    /// 恒按 UTF-8 或 GBK 解码，非对应区域的系统上错误文案就是乱码。取不到时代码页时回落 UTF-8。</summary>
+    public static Encoding SystemToolEncoding => LazySystemToolEncoding.Value;
+
+    private static Encoding LoadSystemToolEncoding()
+    {
+        try
+        {
+            var oemCodePage = (int)GetOEMCP();
+#if NET10_0_OR_GREATER
+            return CodePagesEncodingProvider.Instance.GetEncoding(oemCodePage) ?? Encoding.UTF8;
+#else
+            // net4x 无 CodePagesEncodingProvider 类型（属 System.Text.Encoding.CodePages 包）；
+            // 全功能框架自带全部 Windows 代码页，直接按代码页取
+            return Encoding.GetEncoding(oemCodePage);
+#endif
+        }
+        catch
+        {
+            return Encoding.UTF8; // 代码页表在裁剪过的运行时上可能缺失
+        }
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetOEMCP();
 
     /// <summary>等价 psi.ArgumentList 逐项填充；net4x 无 ArgumentList，回落为带引号的 Arguments 串。</summary>
     public static void SetArguments(ProcessStartInfo psi, IEnumerable<string> arguments)
@@ -63,16 +116,48 @@ public static class ProcessCompat
 #endif
     }
 
-    /// <summary>Windows 命令行参数引用（MSVCRT 规则：空白/引号触发包裹，内嵌引号反斜杠转义）。</summary>
+    /// <summary>
+    /// Windows 命令行参数引用，与 ProcessStartInfo.ArgumentList 逐字符一致（MSVCRT 解析规则的逆运算）：
+    /// 无空白、无引号则原样；否则两端加引号，引号前的连续反斜杠加倍，结尾的连续反斜杠也加倍。
+    /// 结尾反斜杠不加倍时，「"C:\Program Files\…\data\"」里的 \" 被解析成转义引号，引号不闭合，
+    /// 后面的参数全被并进同一个参数。
+    /// </summary>
     public static string QuoteArgument(string? argument)
     {
         argument ??= string.Empty;
-        var needsQuoting = argument.Length == 0
-            || argument.Any(char.IsWhiteSpace)
-            || argument.IndexOf('"') >= 0;
-        if (!needsQuoting)
-            return argument;
-        return "\"" + argument.Replace("\"", "\\\"") + "\"";
+        if (argument.Length == 0) return "\"\"";
+        if (!argument.Any(c => char.IsWhiteSpace(c) || c == '"')) return argument;
+
+        var builder = new System.Text.StringBuilder(argument.Length + 2);
+        builder.Append('"');
+        var index = 0;
+        while (index < argument.Length)
+        {
+            var backslashes = 0;
+            while (index < argument.Length && argument[index] == '\\')
+            {
+                index++;
+                backslashes++;
+            }
+            if (index == argument.Length)
+            {
+                builder.Append('\\', backslashes * 2); // 结尾的连续反斜杠：不能被当成引号的转义前缀
+                break;
+            }
+            var current = argument[index++];
+            if (current == '"')
+            {
+                builder.Append('\\', backslashes * 2 + 1);
+                builder.Append('"');
+            }
+            else
+            {
+                builder.Append('\\', backslashes);
+                builder.Append(current);
+            }
+        }
+        builder.Append('"');
+        return builder.ToString();
     }
 }
 
@@ -134,19 +219,29 @@ public static class HashCompat
 
 public static class FileCompat
 {
+    private const uint MOVEFILE_REPLACE_EXISTING = 0x1;
+    private const uint MOVEFILE_WRITE_THROUGH = 0x8;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool MoveFileEx(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+
     /// <summary>
-    /// 等价 File.Move(src, dst, overwrite: true)。
-    /// net4x 实现为先删后移：存在极小的非原子窗口（目标暂缺），调用点均为配置/状态落盘场景，可接受；
-    /// 若未来用于强一致路径需改为 Copy+Delete 并回滚。
+    /// 等价 File.Move(src, dst, overwrite: true)：同卷内原子替换——目标在任一时刻要么是旧版本、要么是新版本，
+    /// 不存在「已删未移」的窗口（配置/状态落盘与数据面 PUT 落盘共用，断电或被杀都不会丢目标文件）。
+    /// 失败条件：源文件不存在抛 FileNotFoundException；目标被其它进程以不共享删除的方式打开、只读等
+    /// 原因被系统拒绝时抛 IOException / UnauthorizedAccessException（Win32 错误码按运行时规则映射）。
     /// </summary>
     public static void MoveWithOverwrite(string sourceFileName, string destFileName)
     {
 #if NET10_0_OR_GREATER
         File.Move(sourceFileName, destFileName, overwrite: true);
 #else
-        if (File.Exists(destFileName))
-            File.Delete(destFileName);
-        File.Move(sourceFileName, destFileName);
+        if (!File.Exists(sourceFileName)) throw new FileNotFoundException(null, sourceFileName);
+        // MOVEFILE_REPLACE_EXISTING：目标存在即覆盖（重命名语义，非「删后移」）；
+        // MOVEFILE_WRITE_THROUGH：函数返回前完成落盘（跨卷拷贝场景下刷盘后再返回）
+        if (!MoveFileEx(sourceFileName, destFileName, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            Marshal.ThrowExceptionForHR(Marshal.GetHRForLastWin32Error());
 #endif
     }
 
@@ -201,9 +296,76 @@ public static class FileCompat
 #endif
 }
 
+public static class FileSystemCompat
+{
+    /// <summary>
+    /// 路径是否为「名字代理类」重解析点——目录联接、符号链接、DFS 名字空间这类会把路径重定向到别处的链接
+    /// （IO_REPARSE_TAG_IS_NAME_SURROGATE）。数据去重、云文件占位等同样带 ReparsePoint 属性但不改变路径指向，
+    /// 不算在内：去重卷上的备份目录是正常业务目录。
+    /// 失败条件：路径不存在或无法打开（含超长路径在 net4x 上超出 MAX_PATH）时返回 false。
+    /// </summary>
+    public static bool IsNameSurrogateLink(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return false;
+#if NET10_0_OR_GREATER
+        try
+        {
+            var info = Directory.Exists(path) ? new DirectoryInfo(path) : (FileSystemInfo)new FileInfo(path);
+            return info.LinkTarget is not null;
+        }
+        catch { return false; }
+#else
+        Win32FindData data;
+        using (var handle = FindFirstFile(path, out data))
+        {
+            if (handle.IsInvalid) return false;
+            return (data.dwFileAttributes & (int)FileAttributes.ReparsePoint) != 0
+                   && (data.dwReserved0 & NameSurrogateTagBit) != 0;
+        }
+#endif
+    }
+
+#if !NET10_0_OR_GREATER
+    // IO_REPARSE_TAG_IS_NAME_SURROGATE：重分析标记的第 29 位标识「名字代理」类链接
+    private const uint NameSurrogateTagBit = 0x20000000;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct Win32FindData
+    {
+        public int dwFileAttributes;
+        // FILETIME 是两个 DWORD、4 字节对齐：用 8 字节对齐的 long 会把其后的字段整体后移 4 字节
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
+        public int nFileSizeHigh;
+        public int nFileSizeLow;
+        public uint dwReserved0; // 重解析标记（带 ReparsePoint 属性时有效）
+        public uint dwReserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string cFileName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string cAlternateFileName;
+    }
+
+    /// <summary>FindFirstFile 句柄的包装（.NET Framework 自带的 SafeFindHandle 不可访问）。</summary>
+    private sealed class SafeFindHandle : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid
+    {
+        public SafeFindHandle() : base(true) { }
+
+        protected override bool ReleaseHandle() => FindClose(handle);
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFindHandle FindFirstFile(string lpFileName, out Win32FindData lpFindFileData);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool FindClose(IntPtr handle);
+#endif
+}
+
 public static class PathCompat
 {
-    /// <summary>等价 Path.GetRelativePath；net4x 经 Uri.MakeRelativeUri 实现（同盘符路径）。</summary>
+    /// <summary>等价 Path.GetRelativePath；net4x 经 Uri.MakeRelativeUri 实现。
+    /// 两者没有相对关系（不同盘符 / 不同 UNC 共享）时返回目标绝对路径——与 net10 的 Path.GetRelativePath 一致。</summary>
     public static string GetRelativePath(string relativeTo, string path)
     {
 #if NET10_0_OR_GREATER
@@ -211,12 +373,11 @@ public static class PathCompat
 #else
         var from = Path.GetFullPath(relativeTo);
         var to = Path.GetFullPath(path);
+        if (!string.Equals(Path.GetPathRoot(from), Path.GetPathRoot(to), StringComparison.OrdinalIgnoreCase)) return to;
         if (!from.EndsWith(Path.DirectorySeparatorChar))
             from += Path.DirectorySeparatorChar;
         var fromUri = new Uri(from);
         var toUri = new Uri(to);
-        if (fromUri.Scheme != toUri.Scheme)
-            return path;
         var relative = fromUri.MakeRelativeUri(toUri).ToString();
         return Uri.UnescapeDataString(relative).Replace('/', Path.DirectorySeparatorChar);
 #endif
@@ -275,12 +436,17 @@ public static class CryptoCompat
 
 public static class StreamCompat
 {
-    /// <summary>等价 Stream.ReadAsync(Memory&lt;byte&gt;, ct)；net4x 经数组中转（一次额外拷贝）。</summary>
+    /// <summary>
+    /// 等价 Stream.ReadAsync(Memory&lt;byte&gt;, ct)。Memory 由数组承载时直接下传数组重载——零拷贝、零额外分配；
+    /// 否则（自定义 MemoryManager 等）net4x 经临时数组中转。
+    /// </summary>
     public static async Task<int> ReadAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
 #if NET10_0_OR_GREATER
         return await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
 #else
+        if (MemoryMarshal.TryGetArray<byte>(buffer, out var segment)) // net4x 的 System.Memory 只有 ReadOnlyMemory 重载，泛型实参须显式给出
+            return await stream.ReadAsync(segment.Array!, segment.Offset, segment.Count, cancellationToken).ConfigureAwait(false);
         var rent = new byte[buffer.Length];
         var read = await stream.ReadAsync(rent, 0, rent.Length, cancellationToken).ConfigureAwait(false);
         rent.AsSpan(0, read).CopyTo(buffer.Span);
@@ -288,56 +454,22 @@ public static class StreamCompat
 #endif
     }
 
-    /// <summary>等价 Stream.WriteAsync(ReadOnlyMemory&lt;byte&gt;, ct)；net4x 经数组中转。</summary>
+    /// <summary>
+    /// 等价 Stream.WriteAsync(ReadOnlyMemory&lt;byte&gt;, ct)。ReadOnlyMemory 由数组承载时直接下传数组重载；
+    /// 否则 net4x 经临时数组中转。
+    /// </summary>
     public static async Task WriteAsync(Stream stream, ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
 #if NET10_0_OR_GREATER
         await stream.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
 #else
+        if (MemoryMarshal.TryGetArray<byte>(buffer, out var segment))
+        {
+            await stream.WriteAsync(segment.Array!, segment.Offset, segment.Count, cancellationToken).ConfigureAwait(false);
+            return;
+        }
         var rent = buffer.ToArray();
         await stream.WriteAsync(rent, 0, rent.Length, cancellationToken).ConfigureAwait(false);
-#endif
-    }
-}
-
-public static class UdpCompat
-{
-    /// <summary>
-    /// 等价 UdpClient.ReceiveAsync(ct)。net4x 分支：取消只放弃等待任务，
-    /// 底层 BeginReceive 保持挂起直至客户端关闭（客户端 Dispose 会令其抛异常终结），
-    /// 因此调用方必须在放弃后关闭/复用客户端，与现有超时兜底策略配套。
-    /// </summary>
-    public static Task<UdpReceiveResult> ReceiveAsync(UdpClient client, CancellationToken cancellationToken = default)
-    {
-#if NET10_0_OR_GREATER
-        return client.ReceiveAsync(cancellationToken).AsTask();
-#else
-        var tcs = new TaskCompletionSource<UdpReceiveResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-        client.BeginReceive(static ar =>
-        {
-            var (udp, source) = ((UdpClient, TaskCompletionSource<UdpReceiveResult>))ar.AsyncState!;
-            try
-            {
-                IPEndPoint? remote = null;
-                var bytes = udp.EndReceive(ar, ref remote);
-                source.TrySetResult(new UdpReceiveResult(bytes, remote ?? new IPEndPoint(IPAddress.Any, 0)));
-            }
-            catch (Exception ex)
-            {
-                source.TrySetException(ex);
-            }
-        }, (client, tcs));
-        var registration = cancellationToken.Register(() => tcs.TrySetCanceled(cancellationToken));
-        return tcs.Task.ContinueWith(
-            static (task, state) =>
-            {
-                ((IDisposable)state!).Dispose();
-                return task.Result;
-            },
-            registration,
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
 #endif
     }
 }
@@ -401,17 +533,21 @@ public static class PipeCompat
 public static class TaskCompat
 {
     /// <summary>
-    /// 等价 Task.WaitAsync(timeout, ct)：超时抛 TimeoutException，取消抛 OperationCanceledException。
-    /// 作为 Task 的扩展方法定义，net10 上被同名实例方法遮蔽（重载决议优先实例），两轨行为一致。
+    /// 等价 Task.WaitAsync(timeout, ct)：超时抛 TimeoutException，取消抛 OperationCanceledException（两轨一致）。
+    /// 作为 Task 的扩展方法定义，net10 上被同名实例方法遮蔽（重载决议优先实例）。
     /// </summary>
     public static async Task WaitAsync(this Task task, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
 #if NET10_0_OR_GREATER
         await task.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
 #else
-        var completed = await Task.WhenAny(task, Task.Delay(timeout, cancellationToken)).ConfigureAwait(false);
+        var delay = Task.Delay(timeout, cancellationToken);
+        var completed = await Task.WhenAny(task, delay).ConfigureAwait(false);
         if (completed != task)
+        {
+            cancellationToken.ThrowIfCancellationRequested(); // 调用方取消优先于超时
             throw new TimeoutException("The operation has timed out.");
+        }
         await task.ConfigureAwait(false);
 #endif
     }

@@ -1,0 +1,95 @@
+<w:WizardPage x:Class="Ha.Gui.Wizard.PreflightStep"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:Ha.Gui.Controls"
+             xmlns:w="clr-namespace:Ha.Gui.Wizard"
+             SizeChanged="Page_SizeChanged">
+    <!-- 向导第 ② 步：环境检查。进入即自动检查；结果表三列（检查项 140 / 结果 88 / 说明与处理办法），
+         阻断行浅红底。13～14 项要在 880×600 的一屏内放下（编辑模式还多一条提示带）：行高 22、表头 22、
+         页面高度不够时收起说明文字（规格 1/2 §4.0「放不下时压缩说明文字」）。
+         有阻断项时点「下一步」不跳转，状态行变成红条说明还有几项必须解决（规格 1/2 §4.1 ②）。 -->
+    <w:WizardPage.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Wizard/WizardStyles.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Icons.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </w:WizardPage.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="4" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <w:PageHeader x:Name="Header" Title="检查这台机器是否满足运行条件"
+                      Description="自动进行，约 10 秒。标红的项目需要先解决。" />
+
+        <!-- 状态行：平时是结论 + 「重新检查」；有阻断项还点「下一步」时整行变成红条 -->
+        <Border x:Name="StatusRow" Grid.Row="1" MinHeight="28" CornerRadius="6" Padding="12,0" Margin="0,4,-12,0">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel x:Name="ProgressRow" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,16,0">
+                    <ProgressBar IsIndeterminate="True" Width="120" Height="4" Foreground="{StaticResource BrushPrimary}" VerticalAlignment="Center" />
+                    <TextBlock x:Name="ProgressText" Style="{StaticResource TextCaption}" Margin="8,0,0,0" VerticalAlignment="Center" />
+                </StackPanel>
+                <DockPanel x:Name="SummaryRow" VerticalAlignment="Center" Margin="0,0,16,0">
+                    <ctl:StatusIcon x:Name="SummaryIcon" DockPanel.Dock="Left" Diameter="16" VerticalAlignment="Center" Margin="0,0,6,0" Visibility="Collapsed" />
+                    <TextBlock x:Name="SummaryText" FontSize="{StaticResource FsBody}" Foreground="{StaticResource BrushText}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                </DockPanel>
+                <ctl:CommandButton x:Name="BtnRecheck" Grid.Column="1" Style="{StaticResource BtnInline}" Content="重新检查" Click="BtnRecheck_Click"
+                                    Margin="8,0,0,0" Height="28" MinWidth="0" Padding="12,0" />
+            </Grid>
+        </Border>
+
+        <Border Grid.Row="3" Style="{StaticResource WizardCard}" ClipToBounds="True">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="22" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <Grid Margin="16,0,12,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="140" />
+                        <ColumnDefinition Width="88" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="检查项" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1" Text="结果" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="2" Text="说明与处理办法" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                </Grid>
+                <ListBox x:Name="List" Grid.Row="1" Style="{StaticResource ListPlain}" ItemContainerStyle="{StaticResource RowCheck}"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <Border Background="{Binding RowBackground}">
+                                <Grid MinHeight="22" Margin="16,0,12,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="140" />
+                                        <ColumnDefinition Width="88" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="{Binding Name}" FontSize="{StaticResource FsBody}" VerticalAlignment="Center" />
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ctl:StatusIcon Diameter="16" Tone="{Binding Tone}" Glyph="{Binding Glyph}" VerticalAlignment="Center" />
+                                        <TextBlock Text="{Binding LevelText}" FontSize="{StaticResource FsCaption}" Foreground="{Binding LevelBrush}"
+                                                   Margin="6,0,0,0" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <TextBlock Grid.Column="2" Text="{Binding Detail}" FontSize="{StaticResource FsCaption}"
+                                               Foreground="{StaticResource BrushTextSecondary}" TextWrapping="Wrap"
+                                               VerticalAlignment="Center" Margin="0,1,0,1" />
+                                </Grid>
+                            </Border>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </Grid>
+        </Border>
+    </Grid>
+</w:WizardPage>

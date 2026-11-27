@@ -1,0 +1,160 @@
+<UserControl x:Class="Ha.Gui.Controls.TasksPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:Ha.Gui.Controls">
+    <!--
+      同步任务页（规格 1/2 §3.4）：左边任务表（名称 / 类型 / 状态 / 延迟 / 队列 / 最后同步，行高 36，
+      选中 = 选中色底 + 左侧 3px 主色条），右边任务详情与操作。窗口宽度不到 1200 时详情移到列表下方（高 240）。
+      列宽在表头与行里各写一份，两处必须一致；名称列吃剩余宽度，其余列定宽——不靠 SharedSizeGroup。
+    -->
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Styles.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Icons.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </UserControl.Resources>
+
+    <Grid Margin="16,16,16,0">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="12" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- 页头 -->
+        <DockPanel Grid.Row="0">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                <ctl:DropDownButton x:Name="AddButton" Style="{StaticResource BtnSecondaryToggle}" Margin="0,0,8,0" Click="AddButton_Click">
+                    <StackPanel Orientation="Horizontal">
+                        <ctl:Icon Data="{StaticResource GeoAdd}" Width="16" Height="16" VerticalAlignment="Center" />
+                        <TextBlock Text="添加任务" Margin="6,0,4,0" VerticalAlignment="Center" />
+                        <Path Data="M0,0 L4,4 L8,0" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                              StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round" VerticalAlignment="Center" />
+                    </StackPanel>
+                </ctl:DropDownButton>
+                <ctl:CommandButton x:Name="ScanButton" Style="{StaticResource BtnSecondary}" Content="自动扫描数据库" />
+            </StackPanel>
+            <TextBlock Text="同步任务" Style="{StaticResource TextPageTitle}" VerticalAlignment="Center" />
+        </DockPanel>
+
+        <!-- 列表 + 详情 -->
+        <Grid x:Name="Body" Grid.Row="2">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="16" />
+                <ColumnDefinition Width="320" />
+            </Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*" />
+                <RowDefinition Height="12" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <Border x:Name="ListCard" Background="{StaticResource BrushCard}" BorderBrush="{StaticResource BrushLine}"
+                    BorderThickness="1" CornerRadius="8" ClipToBounds="True" SnapsToDevicePixels="True">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="32" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <!-- 表头 -->
+                    <Grid Grid.Row="0" Margin="12,0,12,0" Background="{StaticResource BrushCard}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" MinWidth="140" />
+                            <ColumnDefinition Width="84" />
+                            <ColumnDefinition Width="124" />
+                            <ColumnDefinition Width="76" />
+                            <ColumnDefinition Width="56" />
+                            <ColumnDefinition Width="100" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="名称" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="1" Text="类型" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="2" Text="状态" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="3" Text="延迟" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="4" Text="队列" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="5" Text="最后同步" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                    </Grid>
+                    <!-- 任务行 -->
+                    <ListBox x:Name="TaskList" Grid.Row="1" Style="{StaticResource ListPlain}" ItemContainerStyle="{StaticResource RowTask}"
+                             Padding="0,4,0,4" SelectionChanged="TaskList_SelectionChanged">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" MinWidth="140" />
+                                        <ColumnDefinition Width="84" />
+                                        <ColumnDefinition Width="124" />
+                                        <ColumnDefinition Width="76" />
+                                        <ColumnDefinition Width="56" />
+                                        <ColumnDefinition Width="100" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="{Binding Name}" FontSize="13" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" />
+                                    <TextBlock Grid.Column="1" Text="{Binding KindText}" FontSize="12" Foreground="{StaticResource BrushTextSecondary}" VerticalAlignment="Center" />
+                                    <ctl:StatusBadge Grid.Column="2" Text="{Binding StatusText}" Tone="{Binding Tone}" Glyph="{Binding Glyph}" VerticalAlignment="Center" HorizontalAlignment="Left" />
+                                    <TextBlock Grid.Column="3" Text="{Binding LagText}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip="{Binding LagText}" />
+                                    <TextBlock Grid.Column="4" Text="{Binding QueueText}" FontSize="12" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="5" Text="{Binding LastSyncText}" FontSize="12" Foreground="{StaticResource BrushTextSecondary}" VerticalAlignment="Center" />
+                                </Grid>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                    <ctl:EmptyState x:Name="ListEmpty" Grid.Row="1" Visibility="Collapsed" />
+                    <Border x:Name="OfflineHint" Grid.Row="2" Background="{StaticResource BrushWarnLight}" Padding="12,0" Visibility="Collapsed">
+                        <TextBlock x:Name="OfflineHintText" FontSize="12" Foreground="{StaticResource BrushWarningText}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                    </Border>
+                </Grid>
+            </Border>
+
+            <!-- 详情面板 -->
+            <Border x:Name="DetailPanel" Grid.Column="2" Background="{StaticResource BrushCard}" BorderBrush="{StaticResource BrushLine}"
+                    BorderThickness="1" CornerRadius="8" Padding="16" SnapsToDevicePixels="True">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel>
+                        <ctl:EmptyState x:Name="DetailEmpty" Icon="{StaticResource GeoEye}" Title="选择一个任务查看详情"
+                                        Hint="点选一个任务查看详情；右键有更多操作" Margin="12,24" />
+
+                        <StackPanel x:Name="DetailBody" Visibility="Collapsed">
+                            <DockPanel LastChildFill="False">
+                                <ctl:StatusBadge x:Name="JobBadge" DockPanel.Dock="Right" VerticalAlignment="Top" />
+                                <TextBlock x:Name="JobName" FontSize="16" FontWeight="Bold" Foreground="{StaticResource BrushText}"
+                                           TextWrapping="Wrap" MaxWidth="190" VerticalAlignment="Center" />
+                            </DockPanel>
+                            <TextBlock x:Name="JobKind" Style="{StaticResource TextCaption}" Margin="0,4,0,0" />
+                            <TextBlock x:Name="JobFacts" FontSize="13" Foreground="{StaticResource BrushText}" Margin="0,8,0,0" TextWrapping="Wrap" />
+                            <TextBlock x:Name="JobDetail" FontSize="13" Foreground="{StaticResource BrushTextSecondary}" Margin="0,4,0,0" TextWrapping="Wrap" />
+
+                            <StackPanel x:Name="ErrorSection" Visibility="Collapsed" Margin="0,12,0,0">
+                                <DockPanel>
+                                    <ctl:CommandButton x:Name="CopyErrorButton" DockPanel.Dock="Right" Style="{StaticResource BtnGhost}" Content="复制"
+                                                       MinWidth="0" Height="24" Padding="8,0" FontSize="12" Click="CopyErrorButton_Click"
+                                                       Hint="复制完整的错误信息" />
+                                    <TextBlock Text="最后错误" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                                </DockPanel>
+                                <TextBox x:Name="ErrorText" Style="{StaticResource InputBoxMultiline}" IsReadOnly="True" FontSize="12" Margin="0,6,0,0" />
+                            </StackPanel>
+
+                            <Expander Style="{StaticResource Fold}" Header="参数（只读）" Margin="0,12,0,0">
+                                <StackPanel x:Name="ParamRows" Margin="0,4,12,0" />
+                            </Expander>
+
+                            <TextBlock Text="操作" Style="{StaticResource TextCaption}" Margin="0,16,0,6" />
+                            <WrapPanel x:Name="ActionRow" />
+                            <TextBlock Text="危险操作" Style="{StaticResource TextCaption}" Foreground="{StaticResource BrushDangerText}" Margin="0,16,0,6" />
+                            <WrapPanel x:Name="DangerRow" Margin="0,0,0,16" />
+                        </StackPanel>
+
+                        <!-- 自动扫描数据库的结果 -->
+                        <StackPanel x:Name="ScanPanel" Visibility="Collapsed">
+                            <TextBlock x:Name="ScanTitle" FontSize="16" FontWeight="Bold" Foreground="{StaticResource BrushText}" TextWrapping="Wrap" />
+                            <TextBlock x:Name="ScanHint" FontSize="13" Foreground="{StaticResource BrushTextSecondary}" TextWrapping="Wrap" Margin="0,6,0,0" />
+                            <StackPanel x:Name="ScanRows" Margin="0,12,0,16" />
+                        </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
+            </Border>
+        </Grid>
+    </Grid>
+</UserControl>

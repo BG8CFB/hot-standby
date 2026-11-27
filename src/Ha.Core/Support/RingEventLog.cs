@@ -25,7 +25,22 @@ public sealed class RingEventLog
         var now = DateTime.Now;
         _items.Enqueue((now, level, msg));
         while (_items.Count > _capacity && _items.TryDequeue(out _)) { }
-        OnAppended?.Invoke(now, level, msg);
+        var handlers = OnAppended;
+        if (handlers is null) return;
+        // 订阅者逐个隔离：日志调用点遍布引擎循环与各 Provider，任何一个订阅者（告警器/桥接/落盘）自身出错
+        // 都不得把异常抛回调用点——那会让每一次 Info/Error 都在业务代码里炸，且排在后面的订阅者再也收不到
+        foreach (Action<DateTime, string, string> handler in handlers.GetInvocationList())
+        {
+            try
+            {
+                handler(now, level, msg);
+            }
+            catch (Exception ex)
+            {
+                // 不经本日志再记（订阅者持续失败会无限递归），只进调试跟踪
+                System.Diagnostics.Trace.TraceError($"[HotHA] RingEventLog 订阅者异常（已隔离）: {ex}");
+            }
+        }
     }
 
     public IReadOnlyList<(DateTime Time, string Level, string Message)> Snapshot() => _items.ToArray();

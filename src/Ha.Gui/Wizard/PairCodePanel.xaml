@@ -1,0 +1,75 @@
+<UserControl x:Class="Ha.Gui.Wizard.PairCodePanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:Ha.Gui.Controls"
+             xmlns:svc="clr-namespace:Ha.Gui.Services"
+             xmlns:w="clr-namespace:Ha.Gui.Wizard">
+    <!-- 配对码面板（规格 1/2 §4.3）：嵌在向导完成页的右栏（约 300 宽）与「出示配对码」窗口里复用，
+         所以按窄栏设计：三步说明通栏、地址与配对码各占一行、文字都折行。
+         配对码是 32px 等宽大字 TextBlock（不是文本框），高度随字号自适应，任何缩放下不裁切。 -->
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Wizard/WizardStyles.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Icons.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </UserControl.Resources>
+
+    <Border Background="{StaticResource BrushPrimaryLight}" BorderBrush="{StaticResource BrushLine}" BorderThickness="1"
+            CornerRadius="8" Padding="12" SnapsToDevicePixels="True">
+        <StackPanel>
+            <!-- 标题行：右侧是「重新生成」；有效期写在下面配对码那一行的右端 -->
+            <DockPanel>
+                <ctl:CommandButton x:Name="BtnRegen" DockPanel.Dock="Right" Style="{StaticResource BtnInline}" Content="重新生成"
+                                   MinWidth="0" Padding="10,0" FontSize="{StaticResource FsCaption}" Click="BtnRegen_Click" VerticalAlignment="Center" />
+                <TextBlock Text="在另一台服务器上加入" FontSize="{StaticResource FsEmphasis}" FontWeight="SemiBold" Foreground="{StaticResource BrushText}"
+                           VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,8,0" />
+            </DockPanel>
+
+            <StackPanel Margin="0,8,0,0">
+                <TextBlock FontSize="{StaticResource FsBody}" TextWrapping="Wrap" Text="1. 在另一台服务器上打开 HotHA 控制台，选择「配置集群」。" />
+                <TextBlock FontSize="{StaticResource FsBody}" TextWrapping="Wrap" Margin="0,2,0,0" Text="2. 第一步选择「加入现有集群」。" />
+                <TextBlock FontSize="{StaticResource FsBody}" TextWrapping="Wrap" Margin="0,2,0,0" Text="3. 输入下面的地址和配对码。" />
+            </StackPanel>
+
+            <Border Background="{StaticResource BrushCard}" BorderBrush="{StaticResource BrushLine}" BorderThickness="1" CornerRadius="6"
+                    Padding="8,8" Margin="0,10,0,0">
+                <StackPanel>
+                    <!-- 主节点地址一行 -->
+                    <DockPanel>
+                        <ctl:CommandButton x:Name="BtnCopyAddress" DockPanel.Dock="Right" Style="{StaticResource BtnGhost}" Content="复制地址"
+                                            MinWidth="0" Height="24" Padding="8,0" FontSize="{StaticResource FsCaption}" Click="BtnCopyAddress_Click" VerticalAlignment="Center" />
+                        <TextBlock Text="主节点地址" FontSize="{StaticResource FsCaption}" Foreground="{StaticResource BrushTextSecondary}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                        <TextBlock x:Name="AddressText" FontSize="{StaticResource FsBody}" Foreground="{StaticResource BrushText}" VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis" />
+                    </DockPanel>
+                    <!-- 「配对码」标签在左、剩余有效期在右；下一行是大字配对码 + 复制按钮，窄的时候按钮折到下一行 -->
+                    <DockPanel Margin="0,8,0,0">
+                        <TextBlock x:Name="ValidityText" DockPanel.Dock="Right" FontSize="{StaticResource FsCaption}" Foreground="{StaticResource BrushTextSecondary}" VerticalAlignment="Center" />
+                        <TextBlock Text="配对码" FontSize="{StaticResource FsCaption}" Foreground="{StaticResource BrushTextSecondary}" VerticalAlignment="Center" />
+                    </DockPanel>
+                    <!-- 复制按钮先占右侧，配对码占其余宽度：按钮不会折到下一行把面板撑高（最小窗口下面板只有约 270 宽） -->
+                    <DockPanel>
+                        <ctl:CommandButton x:Name="BtnCopyCode" DockPanel.Dock="Right" Style="{StaticResource BtnSecondary}" Content="复制配对码"
+                                            MinWidth="0" Padding="10,0" FontSize="{StaticResource FsCaption}" VerticalAlignment="Center" Click="BtnCopyCode_Click" />
+                        <!-- 行高 44 = 字号 32 × 1.375：等宽字体自然行高约 1.17 倍，留足上下空间，字形不会被裁切 -->
+                        <TextBlock x:Name="CodeText" FontFamily="{StaticResource MonoFamily}" FontSize="{x:Static svc:Tokens.FontPairCode}"
+                                   FontWeight="Bold" Foreground="{StaticResource BrushText}" LineHeight="44" LineStackingStrategy="BlockLineHeight" />
+                    </DockPanel>
+                </StackPanel>
+            </Border>
+
+            <w:InlineResult x:Name="PanelHint" Margin="0,8,0,0" />
+
+            <TextBlock FontSize="{StaticResource FsCaption}" Foreground="{StaticResource BrushTextSecondary}" TextWrapping="Wrap" Margin="0,8,0,0"
+                       Text="配对码只能使用一次，30 分钟内有效。过期或遗失时点「重新生成」，旧配对码会立即作废。" />
+
+            <!-- 离线方式与安全提示写成一段：窄栏里少占一行 -->
+            <TextBlock FontSize="{StaticResource FsCaption}" TextWrapping="Wrap" Margin="0,8,0,0" Foreground="{StaticResource BrushTextSecondary}">
+                <Run Text="两台服务器连不通？" /><Hyperlink Click="BtnExport_Click" Foreground="{StaticResource BrushPrimary}"><Run Text="导出对端配置文件…" /></Hyperlink><LineBreak />
+                <Run Text="导出的文件包含集群密钥，请用安全渠道传递，对端导入后请删除。" Foreground="{StaticResource BrushWarningText}" />
+            </TextBlock>
+        </StackPanel>
+    </Border>
+</UserControl>

@@ -75,6 +75,39 @@ public class HeartbeatMessageTests
         Assert.True(decoded.VipHeld);
         Assert.Equal(42, decoded.Epoch);
         Assert.Equal(7, decoded.Seq);
+        Assert.Null(decoded.Cpu);
+        Assert.Null(decoded.Mem);
+        Assert.Null(decoded.Disk);
+    }
+
+    [Fact]
+    public void Decode_OldJsonWithoutResourceFields_LeavesThemNull()
+    {
+        var json = "{\"Node\":\"A\",\"Role\":1,\"Health\":0,\"VipHeld\":true,\"Epoch\":1,\"Seq\":2}";
+        var msg = HeartbeatMessage.TryDecode(System.Text.Encoding.UTF8.GetBytes(json));
+        Assert.NotNull(msg);
+        Assert.Null(msg!.Cpu);
+        Assert.Null(msg.Mem);
+        Assert.Null(msg.Disk);
+    }
+
+    [Fact]
+    public void EncodeDecode_ResourceFields_Roundtrip_AndNullsAreOmitted()
+    {
+        var with = new HeartbeatMessage
+        {
+            Node = "A", Role = 1, Health = 0, VipHeld = false, Epoch = 1, Seq = 2, Cpu = 12, Mem = 34, Disk = 56
+        };
+        var decoded = HeartbeatMessage.TryDecode(HeartbeatMessage.Encode(with));
+        Assert.Equal(12, decoded!.Cpu);
+        Assert.Equal(34, decoded.Mem);
+        Assert.Equal(56, decoded.Disk);
+
+        var bare = new HeartbeatMessage { Node = "A", Role = 1, Health = 0, VipHeld = false, Epoch = 1, Seq = 2 };
+        var json = System.Text.Encoding.UTF8.GetString(HeartbeatMessage.Encode(bare));
+        Assert.DoesNotContain("\"Cpu\"", json);
+        Assert.DoesNotContain("\"Mem\"", json);
+        Assert.DoesNotContain("\"Disk\"", json);
     }
 
     [Fact]

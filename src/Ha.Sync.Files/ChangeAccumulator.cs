@@ -1,9 +1,11 @@
 namespace Ha.Sync.Files;
 
 /// <summary>一条待同步变更（防抖合并后的产物）。</summary>
-/// <param name="RelativePath">相对 SourceDir 的相对路径，统一用 '\\' 分隔。</param>
+/// <param name="RelativePath">相对 SourceDir 的相对路径，统一用 '\\' 分隔；大小写取最近一次事件（仅大小写不同的重命名靠它识别）。</param>
 /// <param name="Kind">变更类型。</param>
-public sealed record PendingChange(string RelativePath, ChangeKind Kind);
+/// <param name="PriorDelete">折叠前该路径先发生过删除：处理时先把对端同路径的旧条目删掉（目录或文件）再执行 Kind。
+/// 「删目录 a → 建同名文件 a」若只留一条 Upsert，文件会被推到对端同名目录上，每次都失败。</param>
+public sealed record PendingChange(string RelativePath, ChangeKind Kind, bool PriorDelete = false);
 
 public enum ChangeKind
 {
@@ -16,30 +18,28 @@ public enum ChangeKind
 }
 
 /// <summary>
-/// 变更累积器：FileSystemWatcher 事件的防抖合并。规则（任务约定）：
-///  - 同一路径的事件折叠为一条（后到事件类型覆盖先到：Created→Changed→Changed 收敛为一条 Upsert；
-///    Upsert 后 Delete 收敛为 Delete；Delete 后再建收敛为 Upsert）。折叠有上限（MergeWindow，默认 500ms）：
-///    单路径距「首见」超过该窗口即强制出队——持续被改写的热文件不会被静默期无限扣住，
-///    变更至多延迟 MergeWindow+批处理窗口传播（不再只依赖静默期）；
-///  - 最后一次事件后静默 3 秒（QuietWindow）才整批吐出（FlushIfQuiet），交由上层批处理；
-///  - 防饿死上限（MaxPendingAge）：最早待同步事件等待超过该时长后，无视静默窗口强制吐整批（AV 持续触碰场景）。
+/// 变更累积器：FileSystemWatcher 事件的防抖合并。规则：
+///  - 同一路径的事件折叠为一条，类型留最新：Created→Changed→Changed 收敛为一条 Upsert；Upsert 后 Delete 收敛为 Delete；
+///    Delete 后再建收敛为新类型并带「先行删除」标记——被删的旧条目可能是另一种类型（目录↔文件互换），
+///    对端的旧条目必须先清掉，否则建目录落在同名文件上、推送撞上同名目录，任务永久 Error。
+///  - 逐路径防抖：某条路径自它的最后一次事件起静默 QuietWindow（3 秒）才出队。此前按「首见 500ms」出队，
+///    分步保存（建→写→改名）的文件会在写到一半时被推走，每个阶段再全量重推一次；
+///  - 热文件上限：单路径持续有事件超过 MaxPendingAge 仍强制出队——应用一直在改的文件至多每 10 秒推一次，不被静默期无限扣住；
+///    其他路径的出队不受它影响（各路径独立计时）。
 /// 线程安全：Watcher 回调（线程池）与扫描循环并发读写，全程持锁。
 /// </summary>
 public sealed class ChangeAccumulator
 {
-    /// <summary>同路径折叠窗口上限：单路径从首见到出队的最大滞留时长。静默窗口(3s)通常&gt;折叠上限，常规场景仍由静默期整批吐出。</summary>
-    public TimeSpan MergeWindow { get; init; } = TimeSpan.FromMilliseconds(500);
-
-    /// <summary>静默批处理窗口：最后一次事件后静默该时长，FlushIfQuiet 才会吐出整批。</summary>
+    /// <summary>逐路径静默批处理窗口：某路径最后一次事件后静默该时长，FlushIfQuiet 才会吐出它。</summary>
     public TimeSpan QuietWindow { get; init; } = TimeSpan.FromSeconds(3);
 
-    /// <summary>防饿死上限：最早待同步事件等待超过该时长后，无视静默窗口强制吐批（AV 持续触碰场景）。</summary>
+    /// <summary>热文件最大滞留时长：单路径从首见到出队的上限（持续被改写的文件不被静默期无限扣住）。</summary>
     public TimeSpan MaxPendingAge { get; init; } = TimeSpan.FromSeconds(10);
 
     private readonly object _lock = new();
-    private readonly Dictionary<string, (ChangeKind Kind, DateTime FirstSeenUtc)> _pending = new(StringComparer.OrdinalIgnoreCase);
-    private DateTime _lastEventUtc = DateTime.MinValue;
-    private DateTime _firstEventUtc = DateTime.MinValue;
+    private readonly Dictionary<string, Entry> _pending = new(StringComparer.OrdinalIgnoreCase);
+
+    private sealed record Entry(ChangeKind Kind, DateTime FirstSeenUtc, DateTime LastEventUtc, string LatestPath, bool PriorDelete);
 
     /// <summary>记录一次 Watcher 事件。路径必须已是相对路径（统一 '\\' 分隔，调用方负责 Exclusions 过滤）。</summary>
     public void Record(string relativePath, ChangeKind kind)
@@ -47,21 +47,23 @@ public sealed class ChangeAccumulator
         if (string.IsNullOrEmpty(relativePath)) return;
         lock (_lock)
         {
-            if (_pending.Count == 0) _firstEventUtc = DateTime.UtcNow;
-            // 同路径折叠：类型留最新；首见时间保留原值——它是 MergeWindow 折叠上限的计时起点
-            _pending[relativePath] = _pending.TryGetValue(relativePath, out var cur)
-                ? (kind, cur.FirstSeenUtc)
-                : (kind, DateTime.UtcNow);
-            _lastEventUtc = DateTime.UtcNow;
+            var now = DateTime.UtcNow;
+            if (_pending.TryGetValue(relativePath, out var cur))
+            {
+                // 同路径折叠：首见时间保留（它是热文件上限的计时起点），静默计时按本次事件重新起算
+                var priorDelete = cur.PriorDelete || (cur.Kind == ChangeKind.Delete && kind != ChangeKind.Delete);
+                _pending[relativePath] = new Entry(kind, cur.FirstSeenUtc, now, relativePath, priorDelete);
+            }
+            else
+            {
+                _pending[relativePath] = new Entry(kind, now, now, relativePath, false);
+            }
         }
     }
 
     /// <summary>
-    /// 静默吐批（非阻塞）：
-    ///  - 距最后一次事件超过 QuietWindow → 整批吐出；
-    ///  - 距最早事件超过 MaxPendingAge → 强制整批（防饿死）；
-    ///  - 单路径距其首见超过 MergeWindow → 该路径单独强制出队（折叠上限：热文件不被静默期无限扣住）；
-    ///  - 其余情况返回空列表。出队即清除，同批不会重复吐出。
+    /// 吐批（非阻塞）：已到期的路径——逐路径静默满 QuietWindow，或滞留满 MaxPendingAge。
+    /// 未到期的路径留在累积器里继续等，不会同批重复吐出。
     /// </summary>
     public List<PendingChange> FlushIfQuiet()
     {
@@ -69,32 +71,35 @@ public sealed class ChangeAccumulator
         {
             if (_pending.Count == 0) return new List<PendingChange>();
             var now = DateTime.UtcNow;
-            var sinceLast = now - _lastEventUtc;
-            var sinceFirst = now - _firstEventUtc;
-            if (sinceLast >= QuietWindow || sinceFirst >= MaxPendingAge)
-                return Drain();
-
-            var expired = new List<PendingChange>();
+            List<string>? due = null;
             foreach (var kv in _pending)
-                if (now - kv.Value.FirstSeenUtc >= MergeWindow)
-                    expired.Add(new PendingChange(kv.Key, kv.Value.Kind));
-            foreach (var p in expired) _pending.Remove(p.RelativePath);
-            return expired;
+            {
+                if (now - kv.Value.LastEventUtc >= QuietWindow || now - kv.Value.FirstSeenUtc >= MaxPendingAge)
+                    (due ??= new List<string>()).Add(kv.Key);
+            }
+            if (due is null) return new List<PendingChange>();
+            var result = new List<PendingChange>(due.Count);
+            foreach (var key in due)
+            {
+                result.Add(ToChange(_pending[key]));
+                _pending.Remove(key);
+            }
+            return result;
         }
     }
 
     /// <summary>强制吐出全部待同步项（不等静默窗口）。</summary>
     public List<PendingChange> ForceFlush()
     {
-        lock (_lock) return Drain();
+        lock (_lock)
+        {
+            var result = _pending.Values.Select(ToChange).ToList();
+            _pending.Clear();
+            return result;
+        }
     }
 
-    private List<PendingChange> Drain()
-    {
-        var result = _pending.Select(kv => new PendingChange(kv.Key, kv.Value.Kind)).ToList();
-        _pending.Clear();
-        return result;
-    }
+    private static PendingChange ToChange(Entry e) => new(e.LatestPath, e.Kind, e.PriorDelete);
 
     /// <summary>当前待同步条目数（状态「待同步 N 个文件」用）。</summary>
     public int PendingCount

@@ -14,13 +14,24 @@ public sealed class SqlServerError : Exception
     /// <summary>底层 SqlException 的错误号（如 4305 乱序 / 4326 已应用 / 4214 缺日志基准）；非 SQL 错误为 null。</summary>
     public int? SqlErrorNumber { get; }
 
-    public SqlServerError(string target, string message, Exception? inner = null, int? sqlErrorNumber = null)
+    /// <summary>
+    /// 同一次失败里引擎给出的全部错误号（一条语句常带多个，如 4305 + 3013「RESTORE LOG is terminating abnormally」）。
+    /// 分类时按整个集合判定；测试注入只给一个号时就是单元素集合。
+    /// </summary>
+    public IReadOnlyList<int> Numbers { get; }
+
+    public SqlServerError(string target, string message, Exception? inner = null, int? sqlErrorNumber = null,
+        IReadOnlyList<int>? numbers = null)
         : base($"[{target}] {message}", inner)
     {
         // sqlErrorNumber：单测注入假 SQL 错误（4305/4326 等）时直传错误号（构造真实 SqlException 无公开途径）；
         // 生产路径不传，仍从 inner SqlException 取号
         Target = target;
         SqlErrorNumber = sqlErrorNumber ?? (inner as SqlException)?.Number;
+        Numbers = numbers
+                  ?? (inner is SqlException sql
+                          ? (IReadOnlyList<int>)sql.Errors.Cast<SqlError>().Select(e => e.Number).Distinct().ToList()
+                          : SqlErrorNumber is int n ? new List<int> { n } : new List<int>());
     }
 }
 

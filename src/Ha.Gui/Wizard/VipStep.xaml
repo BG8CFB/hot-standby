@@ -1,0 +1,59 @@
+<w:WizardPage x:Class="Ha.Gui.Wizard.VipStep"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:Ha.Gui.Controls"
+             xmlns:w="clr-namespace:Ha.Gui.Wizard">
+    <!-- 向导第 ④ 步（创建支）：虚拟 IP。默认建议同网段的 .250（避开本机地址与网关）；
+         输入框失去焦点或点「检查占用」时自动检查，结论写在输入框下方（规格 1/2 §4.1 ④）。
+         虚拟 IP 的错误文案较长（带当前心跳地址），所以地址输入框独占一整行，提示才能整齐折行。 -->
+    <w:WizardPage.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Wizard/WizardStyles.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Icons.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </w:WizardPage.Resources>
+
+    <StackPanel>
+        <w:PageHeader Title="指定对外服务的虚拟 IP"
+                      Description="客户端以后访问这个地址。节点故障时它会自动漂移到另一台服务器，客户端不需要改任何配置。" />
+
+        <TextBlock Text="虚拟 IP" Style="{StaticResource FieldLabel}" Margin="0,16,0,0" />
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="8" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBox x:Name="TbVip" Style="{StaticResource InputBox}" MaxLength="15"
+                     TextChanged="TbVip_Changed" LostFocus="TbVip_LostFocus" />
+            <ctl:CommandButton x:Name="BtnCheckVip" Grid.Column="2" Style="{StaticResource BtnInline}" Content="检查占用" Click="BtnCheckVip_Click" />
+        </Grid>
+        <w:FieldHint x:Name="VipError" Target="{Binding ElementName=TbVip}" Margin="0,4,0,0" />
+        <w:InlineResult x:Name="VipResult" />
+
+        <Grid Margin="0,12,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="180" />
+                <ColumnDefinition Width="24" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0">
+                <TextBlock Text="子网前缀" Style="{StaticResource FieldLabel}" />
+                <TextBox x:Name="TbVipPrefix" Style="{StaticResource InputBox}" MaxLength="2" Text="24"
+                         TextChanged="TbVipPrefix_Changed" LostFocus="TbVipPrefix_LostFocus" />
+                <w:FieldHint x:Name="PrefixError" Target="{Binding ElementName=TbVipPrefix}" />
+            </StackPanel>
+            <StackPanel Grid.Column="2">
+                <TextBlock Text="绑定网卡" Style="{StaticResource FieldLabel}" />
+                <ComboBox x:Name="CbVipAdapter" Style="{StaticResource CbFlat}" SelectionChanged="CbVipAdapter_Changed" />
+                <TextBlock x:Name="AdapterStatus" Style="{StaticResource FieldHelp}" />
+                <w:FieldHint x:Name="AdapterError" Target="{Binding ElementName=CbVipAdapter}" />
+            </StackPanel>
+        </Grid>
+
+        <TextBlock Style="{StaticResource FieldHelp}" Margin="0,16,0,0"
+                   Text="两台服务器使用同一个虚拟 IP，对端加入时会自动继承。" />
+    </StackPanel>
+</w:WizardPage>

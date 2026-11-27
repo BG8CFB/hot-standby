@@ -31,16 +31,26 @@ public sealed class ControlServer : IAsyncDisposable
     private readonly object _verifyLock = new();
     private CancellationTokenSource? _verifyCts;
 
-    // stats op 数据源（构造即起 2s 采样循环，随 Dispose 停止）
-    private readonly ResourceSampler _sampler = new();
+    // stats op 数据源（构造即起 2s 采样循环）。生产与引擎心跳共用同一实例；
+    // 测试未传入时自建，Dispose 时释放（共享实例的 Dispose 幂等，宿主再释放一次无害）
+    private readonly ResourceSampler _sampler;
 
-    public ControlServer(ClusterEngineHolder holder, RingEventLog log, PairingService? pairing = null)
+    /// <summary>传输端口是否退化成只听回环（强通配前缀注册失败时的降级形态：对端节点将无法连接本机）。
+    /// null=未知（宿主未注入或传输服务尚未启动）。由宿主在传输服务启动后注入；status 应答带回，界面与 hotha doctor 据此告警。</summary>
+    public Func<bool?>? TransferLoopbackOnlyProbe { get; set; }
+
+    public ControlServer(ClusterEngineHolder holder, RingEventLog log, PairingService? pairing = null,
+        ResourceSampler? sampler = null, Engine.ConfigSyncService? configSync = null)
     {
         _holder = holder;
         _log = log;
         // 允许 null（旧测试构造与「无配对」形态）：null 时 pair.code 拒绝而不是崩
         _pairing = pairing ?? new PairingService();
+        _sampler = sampler ?? new ResourceSampler();
+        _configSync = configSync;
     }
+
+    private readonly Engine.ConfigSyncService? _configSync;
 
     public void Start()
     {
@@ -167,8 +177,15 @@ public sealed class ControlServer : IAsyncDisposable
                 case "status":
                 {
                     var engine = _holder.Engine;
-                    if (engine is null) return new ControlResponse { Ok = true, Status = new ClusterStatusSnapshot { EngineRunning = false, EngineState = "Stopped" } };
-                    return new ControlResponse { Ok = true, Status = engine.Snapshot() };
+                    var snap = engine?.Snapshot()
+                        ?? new ClusterStatusSnapshot { EngineRunning = false, EngineState = "Stopped" };
+                    var os = _sampler.Current();
+                    snap.CpuPercent = os.Cpu;
+                    snap.MemPercent = os.Mem;
+                    snap.DiskPercent = os.DiskUsed;
+                    snap.DiskFreeGb = os.DiskFreeGb;
+                    snap.TransferLoopbackOnly = TransferLoopbackOnlyProbe?.Invoke();
+                    return new ControlResponse { Ok = true, Status = snap };
                 }
 
                 case "logs":
@@ -194,10 +211,15 @@ public sealed class ControlServer : IAsyncDisposable
                     // 基本校验
                     var verr = ValidateConfig(req.Config);
                     if (verr is not null) return ControlResponse.Fail(verr);
+                    // 修订号推进（P1#8 配置跨节点同步）：以本机落盘文件为权威基准，不信任管道来值——
+                    // 防止旧 GUI/回放帧把修订号拉回去触发对端旧配置覆盖新配置
+                    req.Config.ConfigRevision = Engine.ConfigSyncService.NextRevision(ConfigStore.TryLoad(), req.Config.ConfigRevision);
                     ConfigStore.Save(req.Config);
-                    _log.Info("配置已保存并热加载");
+                    _log.Info($"配置已保存并热加载（revision {req.Config.ConfigRevision}）");
                     // 热重载引擎
                     await _holder.ReloadAsync();
+                    // 推送到对端（fire-and-forget：对端离线由周期重推兜底）
+                    _configSync?.NotifyLocalSaved();
                     return ControlResponse.OkObj();
                 }
 
@@ -388,16 +410,24 @@ public sealed class ControlServer : IAsyncDisposable
                 case "config.clear":
                 {
                     // 清除本机集群配置（GUI「清除配置」R3 级两段确认后到达）：停引擎 + 删配置与节点状态。
-                    // token.txt 保留——清配置不应顺带废掉管道鉴权（GUI 立即失联）；重跑向导可复用 Token
+                    // token.txt 保留——清配置不应顺带废掉管道鉴权（GUI 立即失联）；重跑向导可复用 Token。
+                    // 配置与状态的落盘残留必须一并清掉：写入中断遗留的临时文件会被下次读取当成「最后一次保存」
+                    // 恢复出来，等于把刚清掉的配置和节点状态复活；损坏备份、未完成的切换日志同理。
                     await _holder.StopEngineAsync();
                     var cfgDir = Path.GetDirectoryName(ConfigStore.DefaultPath)
                         ?? throw new InvalidOperationException("无法解析配置目录");
                     var removed = new List<string>();
-                    foreach (var f in new[] { "cluster.json", "node-state.json" })
+                    foreach (var stem in new[] { "cluster.json", "node-state.json", TransitionJournal.FileName })
                     {
-                        var p = Path.Combine(cfgDir, f);
-                        if (File.Exists(p)) { File.Delete(p); removed.Add(f); }
+                        foreach (var p in Directory.GetFiles(cfgDir, stem + "*"))
+                        {
+                            if (!IsStateArtifact(Path.GetFileName(p), stem)) continue;
+                            File.Delete(p);
+                            removed.Add(Path.GetFileName(p));
+                        }
                     }
+                    // 此后不再被对端的配置同步自动拉回集群，直到本机重新有了配置
+                    Engine.ConfigSyncService.MarkCleared();
                     _log.Warn(removed.Count == 0
                         ? "集群配置已清除（无配置文件可删）；Token 保留，重跑配置向导可重新配置"
                         : $"集群配置已清除（{string.Join("、", removed)}）；Token 保留，重跑配置向导可重新配置");
@@ -505,6 +535,21 @@ public sealed class ControlServer : IAsyncDisposable
             return null;
         }
         catch { return null; }
+    }
+
+    /// <summary>
+    /// 清除配置时随主文件一并删除的落盘残留：主文件本身、写入中断遗留的临时文件
+    /// （&lt;主文件&gt;.&lt;pid&gt;.&lt;随机&gt;.tmp 与早期的 &lt;主文件&gt;.tmp）、保存前留下的损坏备份（.corrupt-&lt;时间戳&gt;）。
+    /// 临时文件留着会被下次读取当成「最后一次保存」恢复出来；安装器的升级备份（.bak-prev / .bak-oldN）不在此列——
+    /// 没有任何代码会自动读它们，留作误清除后的找回途径。
+    /// </summary>
+    internal static bool IsStateArtifact(string fileName, string stem)
+    {
+        if (fileName.Equals(stem, StringComparison.OrdinalIgnoreCase)) return true;
+        if (fileName.Equals(stem + ".tmp", StringComparison.OrdinalIgnoreCase)) return true;
+        if (!fileName.StartsWith(stem + ".", StringComparison.OrdinalIgnoreCase)) return false;
+        return fileName.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)
+            || fileName.Contains(".corrupt-", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string? ValidateConfig(ClusterConfig cfg)

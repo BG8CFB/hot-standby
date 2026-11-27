@@ -18,11 +18,19 @@ namespace Ha.Tests;
 public class SwitchDivergenceTests : IAsyncLifetime
 {
     private readonly string _cfgDir = Path.Combine(Path.GetTempPath(), $"hotha-dv-{Guid.NewGuid():N}");
+    private readonly string? _oldCfgDir = Environment.GetEnvironmentVariable("HOTHA_CONFIG_DIR"); // Dispose 时原样恢复，不得置 null（见 TestEnv）
 
-    public Task InitializeAsync() { Directory.CreateDirectory(_cfgDir); return Task.CompletedTask; }
+    // 每个用例独占一份 node-state / token：引擎经 HOTHA_CONFIG_DIR 解析它们，LastEpoch 从 0 起、不与其它类共享
+    public Task InitializeAsync()
+    {
+        Directory.CreateDirectory(_cfgDir);
+        Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", _cfgDir);
+        return Task.CompletedTask;
+    }
 
     public async Task DisposeAsync()
     {
+        Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", _oldCfgDir);
         try { Directory.Delete(_cfgDir, true); } catch { /* 尽力清理 */ }
         await Task.CompletedTask;
     }
@@ -164,7 +172,7 @@ public class SwitchDivergenceTests : IAsyncLifetime
         t.Put(Path.Combine(peerRoot, "orphan.txt"), 3, now);                     // 对端多余 → 计
         t.Put(Path.Combine(peerRoot, "tampered.txt"), 3, now.AddSeconds(30));    // 对端更新 → 计
 
-        var provider = new FileSyncProvider();
+        var provider = new FileSyncProvider(src.StateDir);
         SyncRuntime.Configure(t, "10.0.0.2", "node-a");
         try
         {
@@ -201,7 +209,7 @@ public class SwitchDivergenceTests : IAsyncLifetime
         t.Put(Path.Combine(srcRoot, "same.txt"), 5, now);                          // 一致
         t.Put(Path.Combine(srcRoot, "pending-push.txt"), 5, now.AddSeconds(20));   // 对端更新=待拉取 → 不计
 
-        var provider = new FileSyncProvider();
+        var provider = new FileSyncProvider(dst.StateDir);
         SyncRuntime.Configure(t, "10.0.0.1", "node-b");
         try
         {
@@ -224,7 +232,7 @@ public class SwitchDivergenceTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task 校验日志_主推全量比对后落盘verify文件()
+    public async Task 校验日志_主推全量比对后落盘verify文件_来历不明未删与镜像删除分别计数()
     {
         using var src = new TempDir("vl-src");
         var baseDir = Path.Combine(Path.GetTempPath(), "hotstandby-vl-base-" + Guid.NewGuid().ToString("N")[..8]);
@@ -234,7 +242,8 @@ public class SwitchDivergenceTests : IAsyncLifetime
 
         File.WriteAllText(Path.Combine(src.Path, "a.txt"), "A");
         File.WriteAllText(Path.Combine(src.Path, "b.txt"), "B");
-        t.Put(Path.Combine(peerRoot, "orphan.txt"), 3, DateTime.UtcNow); // 对端孤儿 → 删除处置统计
+        // 对端孤儿：目标端有、源端没有、台账里也没有 = 来历不明，比对只计数不删（FIL-07）
+        t.Put(Path.Combine(peerRoot, "orphan.txt"), 3, DateTime.UtcNow);
 
         var provider = new FileSyncProvider(baseDir);
         SyncRuntime.Configure(t, "10.0.0.2", "node-a");
@@ -250,27 +259,51 @@ public class SwitchDivergenceTests : IAsyncLifetime
             Assert.Contains("模式=主推", content);
             Assert.Contains("结果=成功", content);
             Assert.Contains("推送=2/2", content);
-            Assert.Contains("删除对端=1", content);
             Assert.Contains("本地=2文件", content);
+            // 来历不明的对端文件没被删：计入「来历不明未删」，「删除对端」为 0
+            // （旧实现把它当多余项删掉并计入「删除对端=1」）
+            Assert.Contains("来历不明未删=1", content);
+            Assert.Contains("删除对端=0", content);
+            Assert.DoesNotContain("删除对端=1", content);
+            Assert.NotNull(await t.StatOnPeerAsync(Path.Combine(peerRoot, "orphan.txt"), CancellationToken.None));
+
+            // 真正的镜像删除（本任务同步过、源端已删的文件）才计入「删除对端」。
+            // 真实 HTTP 通道的 PUT 保留源 mtime（台账基线即对端版本）；本假件的基础推送记的是快照临时文件的时间，这里按真实语义对齐
+            var a = Path.Combine(src.Path, "a.txt");
+            t.Put(Path.Combine(peerRoot, "a.txt"), new FileInfo(a).Length, File.GetLastWriteTimeUtc(a));
+            File.Delete(a);
+            Assert.Null(await provider.InitialSyncAsync(job, NodeRole.Primary, CancellationToken.None));
+            Assert.Null(await t.StatOnPeerAsync(Path.Combine(peerRoot, "a.txt"), CancellationToken.None));
+            content = File.ReadAllText(verifyPath);
+            Assert.Contains(content.Split('\n'), line => line.Contains("删除对端=1") && line.Contains("冲突隔离=0") && line.Contains("来历不明未删=1"));
+            Assert.NotNull(await t.StatOnPeerAsync(Path.Combine(peerRoot, "orphan.txt"), CancellationToken.None)); // 镜像删除只删台账里有记录的路径
         }
         finally
         {
             await provider.StopAsync(job);
             SyncRuntime.Configure(null, null, null);
+            try { Directory.Delete(baseDir, true); } catch { /* 状态目录尚未建或被占用，同样忽略 */ }
         }
     }
 
+    /// <summary>临时目录（Path.GetTempPath 下，构造即创建），Dispose 时递归删除。
+    /// StateDir 是与它同级的独立状态目录：FileSyncProvider 的指纹（filesync\）与校验日志（logs\）以它为基目录。
+    /// 不传则 Provider 落到进程级默认配置目录；也不能放进被同步的目录本身，否则状态文件会被当成业务文件扫描推送。</summary>
     private sealed class TempDir : IDisposable
     {
         public string Path { get; }
+        /// <summary>Provider 状态目录（首次写入时由 Provider 自建），Dispose 时一并删除。</summary>
+        public string StateDir { get; }
         public TempDir(string name)
         {
             Path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "hotstandby-" + name + "-" + Guid.NewGuid().ToString("N")[..8]);
+            StateDir = Path + "-state";
             Directory.CreateDirectory(Path);
         }
         public void Dispose()
         {
             try { Directory.Delete(Path, recursive: true); } catch { /* 尽力清理 */ }
+            try { Directory.Delete(StateDir, recursive: true); } catch { /* 状态目录尚未建或被占用，同样忽略 */ }
         }
     }
 
@@ -290,7 +323,7 @@ public class SwitchDivergenceTests : IAsyncLifetime
         public IReadOnlyList<ReplicaLagState> GetReplicaLags() => Array.Empty<ReplicaLagState>();
         public Task PauseAllAsync() => Task.CompletedTask;
         public Task ResumeAllAsync(NodeRole role) => Task.CompletedTask;
-        public Task ReconcileAsync(ClusterConfig cfg, NodeRole role) => Task.CompletedTask;
+        public Task ReconcileAsync(ClusterConfig cfg, NodeRole role, bool peerOnline) => Task.CompletedTask;
         public bool IsBuilt => true;
         public Task<bool> WaitBuiltAsync(TimeSpan timeout) => Task.FromResult(true);
         public Task StopAllAsync() => Task.CompletedTask;

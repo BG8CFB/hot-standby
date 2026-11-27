@@ -21,6 +21,7 @@
     <ProjectReference Include="..\..\src\Ha.Core\Ha.Core.csproj" />
     <ProjectReference Include="..\..\src\Ha.Net\Ha.Net.csproj" />
     <ProjectReference Include="..\..\src\Ha.Agent\Ha.Agent.csproj" />
+    <ProjectReference Include="..\..\src\Ha.Cli\Ha.Cli.csproj" />
     <ProjectReference Include="..\..\src\Ha.Sync.Files\Ha.Sync.Files.csproj" />
     <ProjectReference Include="..\..\src\Ha.Sync.SqlServer\Ha.Sync.SqlServer.csproj" />
     <ProjectReference Include="..\..\src\Ha.Sync.MySql\Ha.Sync.MySql.csproj" />

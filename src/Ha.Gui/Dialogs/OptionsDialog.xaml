@@ -30,6 +30,9 @@
             <ComboBoxItem Content="不限制"/>
         </ComboBox>
 
+        <CheckBox x:Name="ChkAutoStart" Content="开机自动运行控制台（最小化到托盘，对当前登录的管理员账户生效）"
+                  Margin="0,14,0,0" ToolTip="通过计划任务以完整令牌启动（不弹 UAC、不保存密码）；随卸载一并移除"/>
+
         <TextBlock x:Name="TbError" Text="" Foreground="{StaticResource BrushDanger}" FontSize="11" Margin="0,8,0,0"/>
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
             <Button Content="确定(O)" Width="84" Padding="0,4" Click="BtnOk_Click"/>

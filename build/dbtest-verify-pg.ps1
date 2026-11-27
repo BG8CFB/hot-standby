@@ -88,8 +88,25 @@ $aStopped = -not (Get-Process postgres -ErrorAction SilentlyContinue | Where-Obj
 # 只有 A 真正停了才做 rewind（避免半死状态破坏数据目录）
 $aPid5432 = (netstat -ano | Select-String ':5432.*LISTENING')
 if ($aPid5432) {
-    # 兜底强杀 A 进程树
-    Get-Process postgres -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    # 兜底强杀 A 实例的进程树，只动本脚本自己的实例：PID 取 pg-a 数据目录的 postmaster.pid（没有则取 5432 监听者），
+    # 且必须是命令行指向 pg-a 的 postgres 进程才杀。不得按进程名全杀 postgres——宿主机上其它 PostgreSQL
+    # （开发库 / 演示库）会被一并杀掉（同目录 pg2 / pg3 已按 PID 处理，此处对齐）
+    $aPid = 0
+    $pmPid = "$root\pg-a\postmaster.pid"
+    if (Test-Path $pmPid) {
+        [int]::TryParse(([System.IO.File]::ReadAllText($pmPid) -split "`n")[0].Trim(), [ref]$aPid) | Out-Null
+    }
+    if ($aPid -le 0) { [int]::TryParse(($aPid5432[0].ToString().Trim() -split '\s+')[-1], [ref]$aPid) | Out-Null }
+    $aProc = if ($aPid -gt 0) { Get-CimInstance Win32_Process -Filter "ProcessId = $aPid" -ErrorAction SilentlyContinue } else { $null }
+    $aCmd = if ($aProc) { [string]$aProc.CommandLine } else { '' }
+    if ($aProc -and $aProc.Name -ieq 'postgres.exe' -and $aCmd.Replace('/', '\').ToLowerInvariant().Contains("$root\pg-a".ToLowerInvariant())) {
+        Write-Host "pg_ctl stop 未停干净，强杀 A 实例进程树 PID $aPid"
+        # 先子进程后 postmaster：Windows 上 postgres 子进程不会因父进程消失而自行退出，顺序反过来会留下占着数据目录的孤儿
+        Get-Process postgres -ErrorAction SilentlyContinue | Where-Object { $_.Parent.Id -eq $aPid } | Stop-Process -Force -ErrorAction SilentlyContinue
+        Stop-Process -Id $aPid -Force -ErrorAction SilentlyContinue
+    } else {
+        Write-Host "5432 仍被监听（PID $aPid），但不是 pg-a 的 postgres 进程，不杀——请人工确认后重跑" -f Yellow
+    }
     Start-Sleep 2
 }
 # 清掉 A 可能残留的 standby 标识（上轮脚本可能留下）

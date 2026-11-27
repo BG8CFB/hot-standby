@@ -2,9 +2,12 @@
 # 覆盖：引擎协商 → Provider 初始种子（pg_basebackup→Transfer→B 恢复命令文件→standby 起库）→
 #       实时写入传播 → 杀主机 → 备机接管（Provider Promote：pg_promote）→ 接管后可写
 # 前置：build\publish-all.cmd 已发布；本脚本自动准备/重置 dbtest-native 环境
-# 用法：powershell -File build\e2e-db-pg.ps1
+# 用法：powershell -File build\e2e-db-pg.ps1 [-Force]（-Force：本机装有真实 HotHA 产品/配置时仍然运行，默认拒跑）
+param([switch]$Force)
 $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'host-guard.ps1')   # 宿主机保护：本机装有真实 HotHA 产品/配置时默认拒跑（-Force 才继续）
+Assert-HotHaE2EHost -Force:$Force
 $binDirAgent = Join-Path $root 'dist\agent'
 $dbRoot = 'E:\hotstandby-dbtest'
 $bin = Join-Path $dbRoot 'pgsql\bin'
@@ -22,6 +25,9 @@ function Pg([int]$port, [string]$sql) { & $psql -h 127.0.0.1 -p $port -U postgre
 function PgX([int]$port, [string]$sql) { & $psql -h 127.0.0.1 -p $port -U postgres -d postgres -c $sql 2>$null }
 
 # --- 环境准备/重置（幂等）：上一轮结束时任一侧都可能是 standby 克隆（接管/让位后消费过种子），双侧全重置 ---
+$e2e = Join-Path $env:TEMP ("hotha-dbpg-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$dirA = Join-Path $e2e 'A'; $dirB = Join-Path $e2e 'B'
+New-Item -ItemType Directory -Force -Path "$dirA\HotHA", "$dirB\HotHA" | Out-Null
 WStep '准备本机 PG 双实例'
 $pgA = Join-Path $dbRoot 'pg-a'
 $pgB = Join-Path $dbRoot 'pg-b'
@@ -33,8 +39,8 @@ if ((Test-Path (Join-Path $pgA 'PG_VERSION')) -or (Test-Path (Join-Path $pgB 'PG
     if (Test-Path $pgB) { throw "pg-b 数据目录删除失败（postgres.exe 仍占用？），请手工处理：$pgB" }
     # 恢复流程改名留存的旧目录也会堆积，一并清理（双侧：让位竞态曾让 A 也消费过种子）
     Get-ChildItem "$dbRoot\pg-*.hotha-bak-*" -Directory -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-    # 共享种子约定路径与主侧 %TEMP% 暂存的残留：cmdFile 残留会被本轮备侧立即消费到旧数据
-    Remove-Item -Recurse -Force (Join-Path $env:ProgramData 'HotHA\pg-seed') -ErrorAction SilentlyContinue
+    # 种子残留会被本轮备侧立即消费到旧数据：清本次运行配置目录下的种子与主侧 %TEMP% 暂存；%ProgramData%\HotHA 的真实种子不碰（见 host-guard.ps1）
+    Remove-HotHaSeedDirs "$dirA\HotHA", "$dirB\HotHA"
     Remove-Item -Recurse -Force (Join-Path $env:TEMP 'hotha-pg-seed') -ErrorAction SilentlyContinue
     & "$PSScriptRoot\dbtest-native.ps1" -Engine pg | Out-Null
 }
@@ -44,10 +50,6 @@ if ((Pg 5432 'SELECT 1') -ne '1' -or (Pg 5433 'SELECT 1') -ne '1') { throw 'PG �
 PgX 5432 "SELECT pg_drop_replication_slot('hotha_slot') FROM pg_replication_slots WHERE slot_name='hotha_slot';" 2>$null
 PgX 5432 "TRUNCATE hotha_demo;"
 PgX 5432 "INSERT INTO hotha_demo(item) VALUES('种子-e2e-A');"
-
-$e2e = Join-Path $env:TEMP ("hotha-dbpg-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
-$dirA = Join-Path $e2e 'A'; $dirB = Join-Path $e2e 'B'
-New-Item -ItemType Directory -Force -Path "$dirA\HotHA", "$dirB\HotHA" | Out-Null
 
 $hbA = 27500; $hbB = 27501; $tpA = 27510; $tpB = 27511
 $mk = {

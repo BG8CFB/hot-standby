@@ -2,13 +2,15 @@
 # 覆盖：引擎协商 → Provider 初始种子（mysqldump→Transfer→导入→GTID 复制）→ 实时写入传播 →
 #       杀主机 → 备机接管（Provider Promote：STOP REPLICA + read_only=0）→ 接管后可写
 # 前置：powershell -File build\dbtest-native.ps1 -Engine mysql8（或 mysql57）；build\publish-all.cmd 已发布
-# 用法：powershell -File build\e2e-db-mysql.ps1 [-BasePort 3306] [-BinDir …]
+# 用法：powershell -File build\e2e-db-mysql.ps1 [-BasePort 3306] [-BinDir …] [-Force]（-Force：本机装有真实 HotHA 产品/配置时仍然运行，默认拒跑）
 param([int]$BasePort = 3306, [string]$BinDir = 'E:\hotstandby-dbtest\mysql-8.0.46-winx64\bin',
-      [string]$ReplSrcHostA = 'hotha-mysql8-a', [string]$ReplSrcHostB = 'hotha-mysql8-b')
+      [string]$ReplSrcHostA = 'hotha-mysql8-a', [string]$ReplSrcHostB = 'hotha-mysql8-b', [switch]$Force)
 # ReplSrcHost*：复制源地址（备库容器视角）。CHANGE ... SOURCE_HOST 在备库容器内执行，
 # 127.0.0.1 在容器内指向自身（IO 线程连到自己 → server_id 相同被拒），必须用 docker 网络名。
 $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'host-guard.ps1')   # 宿主机保护：本机装有真实 HotHA 产品/配置时默认拒跑（-Force 才继续）
+Assert-HotHaE2EHost -Force:$Force
 $binDirAgent = Join-Path $root 'dist\agent'
 $mysql = Join-Path $BinDir 'mysql.exe'
 if (-not (Test-Path $mysql)) { throw "mysql.exe 不存在：$mysql（先跑 dbtest-native.ps1）" }

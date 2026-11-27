@@ -15,9 +15,7 @@ internal static class VerifyLog
     {
         try
         {
-            var root = baseDir
-                ?? Environment.GetEnvironmentVariable("HOTHA_CONFIG_DIR")
-                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "HotHA");
+            var root = baseDir ?? Ha.Core.Support.ConfigStore.ConfigDirectory;
             var dir = Path.Combine(root, "logs");
             Directory.CreateDirectory(dir);
             var path = Path.Combine(dir, $"verify-{Sanitize(jobId)}.log");

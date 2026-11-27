@@ -29,6 +29,16 @@ public partial class TaskEditorDialog : Window
     private string? _editingId;      // 修改/查看：保留原任务 Id（调用方按 Id 原位替换）
     private string _originalName = ""; // 重名校验排除自身原名
     private IReadOnlyCollection<string> _existingNames = Array.Empty<string>();
+    private Dictionary<string, string>? _origSettings; // 修改态原 Settings：确定时在其上合并，保留对话框未暴露的调优键
+
+    // 引擎侧 Settings 键契约（GUI 不引用 Ha.Sync.* 模块，按键名硬编码；权威定义在
+    // MySqlSettingKeys / SqlServer SettingsKeys）。2026-10-24 修复：1.3.20 及更早 GUI 写
+    // host/port/... 小写键，MySQL/SQL 引擎大小写敏感读取导致 DB 任务丢密码/binDir 全部失效——
+    // 本对话框改写引擎规范键，引擎侧另加了大小写不敏感兼容读取救活存量配置。
+    private const string KHost = "Host", KPort = "Port", KUser = "User", KPassword = "Password",
+        KRootPassword = "RootPassword", KBinDir = "BinDir",
+        KInstance = "Instance", KDatabase = "Database", KSaPassword = "SaPassword",
+        KIntegratedSecurity = "IntegratedSecurity";
 
     /// <summary>确定/关闭后的产物；取消为 null。</summary>
     public SyncJobDefinition? Result { get; private set; }
@@ -106,25 +116,31 @@ public partial class TaskEditorDialog : Window
         ChkWaitCatchUp.IsChecked = edit.WaitForCatchUpOnFailover;
 
         var s = edit.Settings;
-        string Get(string key) => s.TryGetValue(key, out var v) ? v : "";
+        _origSettings = edit.Settings; // 确定时原样合并（见 BtnOk_Click）
+        // 大小写不敏感读：规范键（PascalCase/camelCase）与 1.3.20 前小写旧键都能回填
+        string Get(string key) =>
+            s.TryGetValue(key, out var v) ? v
+            : s.FirstOrDefault(kv => string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase)).Value ?? "";
         switch (edit.Kind)
         {
             case SyncKind.MySql:
-                MyHost.Text = Get("host"); MyPort.Text = Get("port");
-                MyUser.Text = Get("user"); MyPassword.Password = Get("password");
-                MyRootPassword.Password = Get("rootPassword"); MyBinDir.Text = Get("binDir");
+                MyHost.Text = Get(KHost); MyPort.Text = Get(KPort);
+                MyUser.Text = Get(KUser); MyPassword.Password = Get(KPassword);
+                MyRootPassword.Password = Get(KRootPassword); MyBinDir.Text = Get(KBinDir);
                 break;
             case SyncKind.SqlServer:
-                SqlInstance.Text = Get("instance"); SqlDatabase.Text = Get("database");
-                SqlAuth.SelectedIndex = Get("authMode") == "Sql" ? 1 : 0;
-                SqlUser.Text = Get("user"); SqlPassword.Password = Get("password");
-                SqlBackupDir.Text = Get("backupDir");
+                SqlInstance.Text = Get(KInstance); SqlDatabase.Text = Get(KDatabase);
+                SqlBackupDir.Text = Get("BackupDir");
+                // 认证：规范键 IntegratedSecurity；旧 GUI 的 authMode 键兜底；缺省=SQL 认证（XAML 默认）
+                SqlAuth.SelectedIndex = Get(KIntegratedSecurity).Equals("true", StringComparison.OrdinalIgnoreCase)
+                    || Get("authMode") == "Windows" ? 0 : 1;
+                SqlPassword.Password = Get(KSaPassword) is { Length: > 0 } pw ? pw : Get("password");
                 break;
             case SyncKind.Files:
                 FileSource.Text = Get("sourceDir"); FileTarget.Text = Get("targetDir");
                 FileExclude.Text = Get("exclude"); FileRate.Text = Get("rateLimitMbps");
                 FileScanInterval.Text = Get("ScanIntervalSec");
-                ChkVerifyChecksum.IsChecked = Get("verifyChecksum") == "true";
+                ChkVerifyChecksum.IsChecked = Get("verifyChecksum").Equals("true", StringComparison.OrdinalIgnoreCase);
                 break;
             case SyncKind.PostgreSql:
                 PgHost.Text = Get("host"); PgPort.Text = Get("port");
@@ -223,9 +239,11 @@ public partial class TaskEditorDialog : Window
         if (overwriteDefaultName)
             TbName.Text = kind switch
             {
-                SyncKind.MySql => "MySQL 数据同步",
-                SyncKind.SqlServer => "SQL Server 数据同步",
-                SyncKind.PostgreSql => "PostgreSQL 数据同步",
+                // 默认名必须通过名称校验（不含空格）——曾用「MySQL 数据同步」等含空格文案，
+                // 切完类型即被自家「名称不能包含空格」拦死，用户不改名的下一步永远点不动
+                SyncKind.MySql => "MySQL数据同步",
+                SyncKind.SqlServer => "SQLServer数据同步",
+                SyncKind.PostgreSql => "PostgreSQL数据同步",
                 _ => "文件目录同步"
             };
         Validate();
@@ -268,12 +286,12 @@ public partial class TaskEditorDialog : Window
                         err = "MySQL 主机格式不正确";
                     else if (!int.TryParse(MyPort.Text, out var p) || p is < 1 or > 65535) err = "端口必须是 1~65535";
                     else if (string.IsNullOrWhiteSpace(MyUser.Text)) err = "请填写 MySQL 用户名";
-                    else if (!Directory.Exists(MyBinDir.Text)) err = "MySQL bin 目录不存在，请核对安装路径";
+                    else if (MyBinDir.Text.Trim().Length > 0 && !Directory.Exists(MyBinDir.Text.Trim()))
+                        err = "MySQL bin 目录不存在，请核对安装路径（留空表示按 PATH 自动探测）";
                     break;
                 case SyncKind.SqlServer:
                     if (string.IsNullOrWhiteSpace(SqlInstance.Text)) err = "请填写实例名";
                     else if (string.IsNullOrWhiteSpace(SqlDatabase.Text)) err = "请填写数据库名";
-                    else if (SqlAuth.SelectedIndex == 1 && string.IsNullOrWhiteSpace(SqlUser.Text)) err = "请填写 SQL Server 用户名";
                     else if (!IsValidSyncWindow(TbSyncWindow.Text.Trim())) err = SyncWindowFormatHint;
                     break;
                 case SyncKind.Files:
@@ -326,7 +344,19 @@ public partial class TaskEditorDialog : Window
             && start != end;
     }
 
-    // ============ Files 表单辅助（浏览 / 数值步进） ============
+    // ============ 目录类字段浏览（Files 源/目标 + 各引擎 bin/备份目录共用） ============
+
+    /// <summary>选 MySQL bin 目录（mysqldump/mysql 客户端工具所在；留空=按 PATH 自动探测）。</summary>
+    private void BtnBrowseMyBin_Click(object sender, RoutedEventArgs e) =>
+        BrowseFolder("选择 MySQL bin 目录（含 mysqldump/mysql 客户端工具）", MyBinDir);
+
+    /// <summary>选 SQL Server 备份目录（备份/还原工作目录，两节点同路径约定）。</summary>
+    private void BtnBrowseSqlBackup_Click(object sender, RoutedEventArgs e) =>
+        BrowseFolder("选择备份目录（须允许 SQL Server 服务账户写入）", SqlBackupDir);
+
+    /// <summary>选 PostgreSQL bin 目录（pg_basebackup/pg_ctl 所在；留空=自动探测）。</summary>
+    private void BtnBrowsePgBin_Click(object sender, RoutedEventArgs e) =>
+        BrowseFolder("选择 PostgreSQL bin 目录（含 pg_basebackup/pg_ctl）", PgBinDir);
 
     /// <summary>选源目录（.NET 8+ WPF 原生 OpenFolderDialog；带当前填写值作初始目录）。</summary>
     private void BtnBrowseSource_Click(object sender, RoutedEventArgs e) =>
@@ -393,25 +423,49 @@ public partial class TaskEditorDialog : Window
 
         Validate();
         if (!_formValid) return;
+        Result = BuildResult();
+        DialogResult = true;
+        Close();
+    }
 
-        var settings = new Dictionary<string, string>();
+    /// <summary>从当前表单构造 SyncJobDefinition（抽出以供冒烟测试：DialogResult 只能在
+    /// ShowDialog 后设置，测试无法走完整 BtnOk 路径）。修改态合并原 Settings 保留调优键，
+    /// 键名契约见类顶 K* 常量注释。</summary>
+    private SyncJobDefinition BuildResult()
+    {
+        // 修改态在原 Settings 上合并（大小写不敏感字典自动归一旧小写键的拼写）：
+        // 对话框没暴露的引擎调优键（PeerHost/Databases/StripeCount/RetentionHours 等）原样保留，
+        // 对话框管理的键按当前值覆盖
+        var settings = _mode == EditorMode.Modify && _origSettings is not null
+            ? new Dictionary<string, string>(_origSettings, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         switch (_kind)
         {
             case SyncKind.MySql:
-                settings["host"] = MyHost.Text.Trim();
-                settings["port"] = MyPort.Text.Trim();
-                settings["user"] = MyUser.Text.Trim();
-                settings["password"] = MyPassword.Password;
-                settings["rootPassword"] = MyRootPassword.Password;
-                settings["binDir"] = MyBinDir.Text.Trim();
+                settings[KHost] = MyHost.Text.Trim();
+                settings[KPort] = MyPort.Text.Trim();
+                settings[KUser] = MyUser.Text.Trim();
+                settings[KPassword] = MyPassword.Password;
+                settings[KRootPassword] = MyRootPassword.Password;
+                settings[KBinDir] = MyBinDir.Text.Trim();
                 break;
             case SyncKind.SqlServer:
-                settings["instance"] = SqlInstance.Text.Trim();
-                settings["database"] = SqlDatabase.Text.Trim();
-                settings["authMode"] = SqlAuth.SelectedIndex == 1 ? "Sql" : "Windows";
-                settings["user"] = SqlUser.Text.Trim();
-                settings["password"] = SqlPassword.Password;
-                settings["backupDir"] = SqlBackupDir.Text.Trim();
+                settings[KInstance] = SqlInstance.Text.Trim();
+                settings[KDatabase] = SqlDatabase.Text.Trim();
+                if (SqlAuth.SelectedIndex == 1)
+                {
+                    settings[KSaPassword] = SqlPassword.Password;
+                    settings.Remove(KIntegratedSecurity);
+                }
+                else
+                {
+                    settings[KIntegratedSecurity] = "true";
+                    settings.Remove(KSaPassword);
+                }
+                settings["BackupDir"] = SqlBackupDir.Text.Trim();
+                // 1.3.20 及更早 GUI 写过引擎不认识的 authMode/user 键——修改时顺手清掉
+                settings.Remove("authMode");
+                settings.Remove("user");
                 break;
             case SyncKind.Files:
                 settings["sourceDir"] = FileSource.Text.Trim();
@@ -431,10 +485,11 @@ public partial class TaskEditorDialog : Window
                 settings["binDir"] = PgBinDir.Text.Trim();
                 break;
         }
-        // 低峰窗口（策略页）：留空不写键——引擎侧「无键=不限时间/立即执行」；编辑时清空=移除旧键
+        // 低峰窗口（策略页）：留空=移除键——引擎侧「无键=不限时间/立即执行」；修改时清空也要删旧键
         if (TbSyncWindow.Text.Trim().Length > 0) settings["InitialSyncWindow"] = TbSyncWindow.Text.Trim();
+        else settings.Remove("InitialSyncWindow");
 
-        Result = new SyncJobDefinition
+        var result = new SyncJobDefinition
         {
             Kind = _kind,
             Name = TbName.Text.Trim(),
@@ -442,9 +497,8 @@ public partial class TaskEditorDialog : Window
             WaitForCatchUpOnFailover = ChkWaitCatchUp.IsChecked == true,
             Settings = settings
         };
-        if (_editingId is not null) Result.Id = _editingId; // 修改保留 Id：调用方按 Id 原位替换
-        DialogResult = true;
-        Close();
+        if (_editingId is not null) result.Id = _editingId; // 修改保留 Id：调用方按 Id 原位替换
+        return result;
     }
 
     private void BtnCancel_Click(object sender, RoutedEventArgs e)

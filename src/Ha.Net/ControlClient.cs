@@ -9,7 +9,8 @@ namespace Ha.Net;
 /// <summary>
 /// GUI/CLI 侧控制管道客户端：连接 Agent 服务的 hotha-control 命名管道，JSON 行协议。
 /// 用法：var resp = await ControlClient.CallAsync(new ControlRequest{ Op="status" });
-/// 失败条件：服务未安装/未运行时抛 IOException/TimeoutException，调用方捕获后提示「服务未运行」。
+/// 失败条件：服务未安装/未运行时抛 IOException；超出 timeoutMs 预算抛 TimeoutException（调用方传入的
+/// CancellationToken 被取消则抛 OperationCanceledException）。调用方捕获后提示「服务未运行 / 响应超时」。
 /// </summary>
 public static class ControlClient
 {
@@ -28,13 +29,27 @@ public static class ControlClient
         // 线程栈证实在 ConnectAsync 内）。连接经 PipeCompat 传超时（与外层总限同值），
         // 并保留外层 WhenAny 硬超时兜底：超时后放弃底层任务，pipe 句柄由其 using + GC 终结器延迟回收。
         var io = CoreAsync(req, timeoutMs, cts.Token);
-        var winner = await Task.WhenAny(io, Task.Delay(timeoutMs, CancellationToken.None)).ConfigureAwait(false);
+        var budget = Task.Delay(timeoutMs, CancellationToken.None);
+        // 调用方取消单独参与竞赛：net4x 的管道读不响应取消令牌，否则要等满超时预算才把「调用方取消」报成「超时」
+        var callerCancel = Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        var winner = await Task.WhenAny(io, budget, callerCancel).ConfigureAwait(false);
         if (winner != io)
         {
             cts.Cancel();
+            // 调用方取消优先于超时：由调用方的令牌决定异常类型
+            ct.ThrowIfCancellationRequested();
             throw new TimeoutException($"控制管道调用 {timeoutMs}ms 超时");
         }
-        return await io.ConfigureAwait(false);
+        try
+        {
+            return await io.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            // 底层操作及时响应了 CancelAfter：先完成的仍是 io，直接 await 抛出的是取消异常。
+            // 这次取消来自本方法的超时预算而非调用方——超时路径对外统一为 TimeoutException
+            throw new TimeoutException($"控制管道调用 {timeoutMs}ms 超时", ex);
+        }
     }
 
     private static async Task<ControlResponse> CoreAsync(ControlRequest req, int connectTimeoutMs, CancellationToken ct)

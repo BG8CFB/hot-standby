@@ -1,7 +1,11 @@
 ﻿# HotHA M4 运维能力端到端实测（最终版）：真实 Agent 进程 + CLI rawop（@文件中转）
 # 验证：probe.ports / maintenance / pause+resume / diag.collect / job.status
+# 用法：powershell -ExecutionPolicy Bypass -File build\e2e-ops-test.ps1 [-Force]（-Force：本机装有真实 HotHA 产品/配置时仍然运行，默认拒跑）
+param([switch]$Force)
 $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'host-guard.ps1')   # 宿主机保护：本机装有真实 HotHA 产品/配置时默认拒跑（-Force 才继续）
+Assert-HotHaE2EHost -Force:$Force
 $binDir = Join-Path $root 'dist\agent'
 $cliExe = Join-Path $root 'dist\cli\Ha.Cli.exe'
 $e2e = Join-Path $env:TEMP ("hotha-ops-" + [guid]::NewGuid().ToString('N').Substring(0,8))

@@ -7,9 +7,12 @@
 # 兼容 Windows PowerShell 5.1；单机端口错开模拟双机（同 e2e-test.ps1 约定）。
 # 参数：-BinDir 指定 Ha.Agent.exe 目录（默认 dist\agent，需先 build\publish-all.cmd；
 #   本轮首次验证用 src\Ha.Agent\bin\Debug\net10.0-windows 产物）。
-param([string]$BinDir)
+#   -Force：本机装有真实 HotHA 产品/配置时仍然运行（默认拒跑，见 host-guard.ps1）。
+param([string]$BinDir, [switch]$Force)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path | Split-Path -Parent
+. (Join-Path $PSScriptRoot 'host-guard.ps1')   # 宿主机保护：本机装有真实 HotHA 产品/配置时默认拒跑（-Force 才继续）
+Assert-HotHaE2EHost -Force:$Force
 if (-not $BinDir) { $BinDir = Join-Path $root 'dist\agent' }
 if (-not (Test-Path (Join-Path $BinDir 'Ha.Agent.exe'))) {
     Write-Host "未找到 $BinDir\Ha.Agent.exe——先运行 build\publish-all.cmd，或用 -BinDir 指定产物目录" -ForegroundColor Red

@@ -150,6 +150,7 @@ public sealed class PairSourceIpTests
 public sealed class PendingPairEngineTests : IDisposable
 {
     private readonly string _cfgDir = Path.Combine(Path.GetTempPath(), "hotha-pending-" + Guid.NewGuid().ToString("N")[..8]);
+    private readonly string? _oldDir = Environment.GetEnvironmentVariable("HOTHA_CONFIG_DIR"); // Dispose 时原样恢复，不得置 null（见 TestEnv）
 
     public PendingPairEngineTests()
     {
@@ -159,7 +160,7 @@ public sealed class PendingPairEngineTests : IDisposable
 
     public void Dispose()
     {
-        Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", null);
+        Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", _oldDir);
         try { Directory.Delete(_cfgDir, true); } catch { /* 尽力清理 */ }
     }
 
@@ -173,7 +174,7 @@ public sealed class PendingPairEngineTests : IDisposable
         public IReadOnlyList<ReplicaLagState> GetReplicaLags() => Array.Empty<ReplicaLagState>();
         public Task PauseAllAsync() => Task.CompletedTask;
         public Task ResumeAllAsync(NodeRole role) => Task.CompletedTask;
-        public Task ReconcileAsync(ClusterConfig cfg, NodeRole role) => Task.CompletedTask;
+        public Task ReconcileAsync(ClusterConfig cfg, NodeRole role, bool peerOnline) => Task.CompletedTask;
         public bool IsBuilt => true;
         public Task<bool> WaitBuiltAsync(TimeSpan timeout) => Task.FromResult(true);
         public Task StopAllAsync() => Task.CompletedTask;

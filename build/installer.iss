@@ -30,6 +30,12 @@ SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=admin
 ArchitecturesInstallIn64BitMode=x64compatible
+; 2026-10-24 P3 交互升级实测：默认 CloseApplications=yes 让重启管理器在「正在准备安装」页
+; 拦下整个向导——它检测到 HotHA 服务自身锁着待更新文件，弹「文件正在使用」页等用户选
+; 「自动关闭应用程序」。服务停启本就由下方 CurStepChanged(ssInstall) 的 net stop +
+; [Run] 的 CLI install 幂等接管，RM 对话框对服务毫无意义还打断升级（静默安装不受影响，
+; 所以此前 e2e 一直没暴露）。关掉它：文件锁在 ssInstall 阶段已释放。
+CloseApplications=no
 LanguageDetectionMethod=locale
 ShowLanguageDialog=no
 
@@ -46,6 +52,9 @@ chinesesimp.ViewReadme=查看快速上手文档(&R)
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "附加任务:"
+; 开机自启（2026-10-24 需求：托盘常驻）：默认不勾 opt-in；静默安装用 /TASKS="guiautostart" 显式开启。
+; 计划任务 ONLOGON + /RL HIGHEST + /IT 免密免 UAC（GUI 为 requireAdministrator，Run 键方案每次登录弹 UAC 不可用）
+Name: "guiautostart"; Description: "开机自动运行管理控制台（最小化到托盘）(&A)"; GroupDescription: "附加任务:"; Flags: unchecked
 ; C20 修复：不再设 installservice 可选任务。服务安装经 [Run] 无条件执行（CLI install 已幂等：
 ; 覆盖升级时停服→刷新 binPath→重启），避免 checkedonce 在升级时默认不勾导致新文件装完服务不重启。
 
@@ -70,6 +79,9 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 ; C20 修复：服务安装/升级无条件执行（全新安装=创建服务；覆盖升级=CLI install 幂等：停服→sc config 刷新
 ; binPath→重设看门狗/防火墙→重启，确保服务总是以本次安装的新二进制运行）。不再挂 Tasks 条件。
 Filename: "{app}\Ha.Cli.exe"; Parameters: "install ""{app}\Ha.Agent.exe"""; Description: "{cm:InstallService}"; Flags: runhidden
+; 开机自启任务（挂在 guiautostart 可选任务下；非 postinstall，静默+勾选任务时同样生效）。
+; /TR 内层引号包路径+--tray 参数（启动即最小化到托盘）；对安装时所用的管理员账户生效
+Filename: "{sys}\schtasks.exe"; Parameters: "/Create /F /TN HotHA.GuiAutostart /TR """"""{app}\{#MyAppExeName}"""" --tray"" /SC ONLOGON /RL HIGHEST /IT"; Flags: runhidden; Tasks: guiautostart
 ; C28 修复：postinstall 条目默认 runasoriginaluser——以安装器提权前的「原始用户」非提升令牌
 ; 走 CreateProcess，对 requireAdministrator 的 GUI 必然报 740「请求的操作需要提升」。
 ; 改用 runascurrentuser：以安装器自身的提升令牌启动，点完「完成」直接出控制台，无需二次 UAC。
@@ -79,9 +91,15 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchGui}"; Flags: nowait 
 Filename: "{app}\README.txt"; Description: "{cm:ViewReadme}"; Flags: shellexec nowait postinstall skipifsilent unchecked
 
 [UninstallRun]
-; 先停服卸载。数据在 ProgramData，不在安装目录——默认保留（防误删用户集群配置）。
+; 先杀管理控制台 GUI（postinstall 默认勾选拉起，卸载时多半还开着——GUI 进程锁着自身 exe，
+; 2026-10-24 P3 实测：GUI 在跑时卸载静默留下 HotHA.Gui.exe 等大半文件。CloseApplications=no
+; 后 Inno 不再弹重启管理器对话，锁文件改为静默跳过，必须显式杀）。taskkill 对不存在的进程
+; 返回 128，无碍。然后再停服卸载。数据在 ProgramData，不在安装目录——默认保留（防误删用户集群配置）。
 ; 彻底清除：卸载前在命令行执行 "{app}\Ha.Cli.exe" purge-data --yes（已实现的真实命令，删 ProgramData\HotHA 配置与状态）。
 ; 不在卸载流程自动 purge：集群配置属用户数据，自动删除属不可逆破坏性操作。
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM HotHA.Gui.exe"; Flags: runhidden; RunOnceId: "KillGui"
+; 移除开机自启任务（无条件：任务不存在时 schtasks 返回非零无害，防勾过自启的机器卸载后 GUI 复活）
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /F /TN HotHA.GuiAutostart"; Flags: runhidden; RunOnceId: "DelAutoTask"
 Filename: "{app}\Ha.Cli.exe"; Parameters: "uninstall"; RunOnceId: "DelSvc"; Flags: runhidden
 
 [UninstallDelete]
@@ -207,6 +225,7 @@ begin
             MemoTasksInfo + NewLine + NewLine +
             '即将执行的系统变更:' + NewLine +
             '  · 创建 Windows 服务: HotHA（开机自启，运行 Ha.Agent.exe）' + NewLine +
+            '  · 可选: 计划任务 HotHA.GuiAutostart（勾选时创建，管理控制台开机驻留托盘）' + NewLine +
             '  · 监听端口: UDP 5390（心跳）/ TCP 5391（跨节点数据，Token 鉴权）' + NewLine +
             '  · 防火墙: 自动放行上述端口（幂等，已放行则跳过）' + NewLine +
             '  · 配置目录: ' + ExpandConstant('{commonappdata}') + '\HotHA（卸载默认保留）';
@@ -220,6 +239,12 @@ var
 begin
   if CurStep = ssInstall then
   begin
+    // GUI 锁 Ha.Core.dll：必须在拷文件前杀掉（[Run] 段的 taskkill 在拷贝之后，来不及——
+    // 2026-10-24 双机实测：GUI 开着时静默升级在 Ha.Core.dll 处 DeleteFile 拒绝访问 → Abort+回滚，
+    // 服务已被 net stop 停掉而文件未更新，节点裸奔）。/T 树杀（2026-10-25 A 机实测：不带 /T 时
+    // 对自启任务拉起的 GUI 偶发杀失败 → 文件锁静默跳过 → 版本混装半更新）。GUI 不存在时返回非零，无害
+    Exec(ExpandConstant('{sys}'), 'taskkill.exe /F /T /IM HotHA.Gui.exe', '', SW_HIDE, ewWaitUntilTerminated, resCode);
+    Log(Format('ssInstall: taskkill GUI resCode=%d', [resCode]));
     // 先停 HotHA 服务（服务未装/未跑时 net stop 返回非零，无害）
     Exec(ExpandConstant('{cmd}'), '/C net stop HotHA', '', SW_HIDE, ewWaitUntilTerminated, resCode);
     Sleep(1500);

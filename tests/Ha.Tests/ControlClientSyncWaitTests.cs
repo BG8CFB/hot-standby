@@ -19,6 +19,7 @@ namespace Ha.Tests;
 public class ControlClientSyncWaitTests : IDisposable
 {
     private readonly string _cfgDir = Path.Combine(Path.GetTempPath(), "hotha-syncwait-test-" + Guid.NewGuid().ToString("N")[..8]);
+    private readonly string? _oldDir = Environment.GetEnvironmentVariable("HOTHA_CONFIG_DIR"); // Dispose 时原样恢复，不得置 null（见 TestEnv）
 
     public ControlClientSyncWaitTests()
     {
@@ -27,7 +28,7 @@ public class ControlClientSyncWaitTests : IDisposable
 
     public void Dispose()
     {
-        Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", null);
+        Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", _oldDir);
         try { Directory.Delete(_cfgDir, true); } catch { /* 临时目录清理尽力而为 */ }
     }
 

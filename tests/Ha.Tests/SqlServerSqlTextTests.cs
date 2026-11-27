@@ -510,6 +510,7 @@ public sealed class SqlServerProviderApplyPendingTests : IDisposable
     private const string AppliedMarkerFile = "_hotah_last_applied.txt"; // 与 Provider 内常量同步
 
     private readonly string _cfgDir = Path.Combine(Path.GetTempPath(), "hotha-sqlapply-" + Guid.NewGuid().ToString("N"));
+    private readonly string? _oldDir = Environment.GetEnvironmentVariable("HOTHA_CONFIG_DIR"); // Dispose 时原样恢复，不得置 null（见 TestEnv）
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "hotha-sqlbak-" + Guid.NewGuid().ToString("N"));
     private readonly SqlServerSyncProvider _provider = new();
     private readonly SyncJobDefinition _job = new() { Kind = SyncKind.SqlServer, Name = "sql-test" };
@@ -543,7 +544,7 @@ public sealed class SqlServerProviderApplyPendingTests : IDisposable
     public void Dispose()
     {
         Sql.ExecOverride = null;
-        Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", null);
+        Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", _oldDir);
         try { Directory.Delete(_dir, true); } catch (IOException) { }
         try { Directory.Delete(_cfgDir, true); } catch (IOException) { }
     }
@@ -552,7 +553,10 @@ public sealed class SqlServerProviderApplyPendingTests : IDisposable
     private string CreateTrn(int secondsAgo)
     {
         var name = LogBackupFile.Name(DateTime.UtcNow.AddSeconds(-secondsAgo));
-        File.WriteAllText(Path.Combine(_dir, name), "x");
+        // 产物按任务子目录布局；该目录尚未建立时写平铺目录（覆盖「升级后首轮把旧布局归入任务目录」的场景）。
+        // 任务目录建立后再往平铺目录写，产品不会看到——真实部署里新文件总是由 Provider 直接写进任务目录
+        var taskDir = BackupLayout.TaskDir(_dir, _job.Settings[SettingsKeys.Database], _job.Id);
+        File.WriteAllText(Path.Combine(Directory.Exists(taskDir) ? taskDir : _dir, name), "x");
         lock (_rec) _createdFiles.Add(name);
         return name;
     }
@@ -573,8 +577,9 @@ public sealed class SqlServerProviderApplyPendingTests : IDisposable
                 .ToList();
     }
 
+    // 应用游标标记落在该任务自己的子目录（每个任务的备份互不混装，见 BackupLayout）
     private string ReadMarker() =>
-        File.ReadAllText(Path.Combine(_dir, AppliedMarkerFile)).Trim();
+        File.ReadAllText(Path.Combine(BackupLayout.TaskDir(_dir, _job.Settings[SettingsKeys.Database], _job.Id), AppliedMarkerFile)).Trim();
 
     private static Task<int> SqlError(int number, string message) =>
         Task.FromException<int>(new SqlServerError("test", message, sqlErrorNumber: number));

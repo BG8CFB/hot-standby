@@ -18,11 +18,19 @@ namespace Ha.Tests;
 public class AppFailureVipHealTests : IAsyncLifetime
 {
     private readonly string _cfgDir = Path.Combine(Path.GetTempPath(), $"hotha-af-{Guid.NewGuid():N}");
+    private readonly string? _oldCfgDir = Environment.GetEnvironmentVariable("HOTHA_CONFIG_DIR"); // Dispose 时原样恢复，不得置 null（见 TestEnv）
 
-    public Task InitializeAsync() { Directory.CreateDirectory(_cfgDir); return Task.CompletedTask; }
+    // 每个用例独占一份 node-state / token：引擎经 HOTHA_CONFIG_DIR 解析它们，LastEpoch 从 0 起、不与其它类共享
+    public Task InitializeAsync()
+    {
+        Directory.CreateDirectory(_cfgDir);
+        Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", _cfgDir);
+        return Task.CompletedTask;
+    }
 
     public async Task DisposeAsync()
     {
+        Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", _oldCfgDir);
         try { Directory.Delete(_cfgDir, true); } catch { /* 尽力清理 */ }
         await Task.CompletedTask;
     }
@@ -36,7 +44,7 @@ public class AppFailureVipHealTests : IAsyncLifetime
         public IReadOnlyList<ReplicaLagState> GetReplicaLags() => Array.Empty<ReplicaLagState>();
         public Task PauseAllAsync() => Task.CompletedTask;
         public Task ResumeAllAsync(NodeRole role) => Task.CompletedTask;
-        public Task ReconcileAsync(ClusterConfig cfg, NodeRole role) => Task.CompletedTask;
+        public Task ReconcileAsync(ClusterConfig cfg, NodeRole role, bool peerOnline) => Task.CompletedTask;
         public bool IsBuilt => true;
         public Task<bool> WaitBuiltAsync(TimeSpan timeout) => Task.FromResult(true);
         public Task StopAllAsync() => Task.CompletedTask;

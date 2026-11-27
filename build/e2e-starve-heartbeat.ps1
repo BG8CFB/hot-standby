@@ -9,8 +9,12 @@
 #   3) B 进入 standby + streaming（种子真实送达，数据链路建立）
 #   4) A 全程 Primary（有「成为主节点」且无「成为备节点」）
 #   5) 种子后写入传播到 B（数据一致性证据）
+# 用法：powershell -ExecutionPolicy Bypass -File build\e2e-starve-heartbeat.ps1 [-Force]（-Force：本机装有真实 HotHA 产品/配置时仍然运行，默认拒跑）
+param([switch]$Force)
 $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'host-guard.ps1')   # 宿主机保护：本机装有真实 HotHA 产品/配置时默认拒跑（-Force 才继续）
+Assert-HotHaE2EHost -Force:$Force
 $binDirAgent = Join-Path $root 'dist\agent'
 $dbRoot = 'E:\hotstandby-dbtest'
 $pass = 'hotha-test-2026'
@@ -22,6 +26,9 @@ function Pass($m) { Write-Host "[PASS] $m" -f Green }
 function Bad($m) { Write-Host "[FAIL] $m" -f Red; $script:fail++ }
 
 WStep '环境清理与双实例初始化（dbtest-native）'
+$e2e = Join-Path $env:TEMP ("hotha-starve-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$dirA = Join-Path $e2e 'A'; $dirB = Join-Path $e2e 'B'
+New-Item -ItemType Directory -Force -Path "$dirA\HotHA", "$dirB\HotHA" | Out-Null
 foreach ($p in 27600, 27601, 27610, 27611) {
     Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue | ForEach-Object {
         $lp = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue
@@ -32,7 +39,7 @@ foreach ($d in $pgA, $pgB) { & (Join-Path $pgBin 'pg_ctl.exe') -D $d -m fast sto
 Remove-Item -Recurse -Force $pgA, $pgB -ErrorAction SilentlyContinue
 if ((Test-Path $pgA) -or (Test-Path $pgB)) { Write-Host '[FATAL] pg 数据目录清理失败'; exit 1 }
 Get-ChildItem "$dbRoot\pg-*.hotha-bak-*" -Directory -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -Recurse -Force (Join-Path $env:ProgramData 'HotHA\pg-seed') -ErrorAction SilentlyContinue
+Remove-HotHaSeedDirs "$dirA\HotHA", "$dirB\HotHA"   # 只清本次运行配置目录下的种子；%ProgramData%\HotHA 的真实种子不碰
 Remove-Item -Recurse -Force (Join-Path $env:TEMP 'hotha-pg-seed') -ErrorAction SilentlyContinue
 & (Join-Path $root 'build\dbtest-native.ps1') -Engine pg 2>$null | Out-Null
 $env:PGPASSWORD = $pass; $env:PGCLIENTENCODING = 'GBK'
@@ -44,9 +51,6 @@ if ($LASTEXITCODE -ne 0) { Write-Host '[FATAL] pgbench -i 失败'; exit 1 }
 Write-Host ("数据集规模: " + (Pg 5432 "SELECT pg_size_pretty(pg_database_size('postgres'))"))
 
 WStep '起双 Agent（紧凑判死：500ms×10=5s；failOnHeartbeatOnly=true）'
-$e2e = Join-Path $env:TEMP ("hotha-starve-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
-$dirA = Join-Path $e2e 'A'; $dirB = Join-Path $e2e 'B'
-New-Item -ItemType Directory -Force -Path "$dirA\HotHA", "$dirB\HotHA" | Out-Null
 $mk = {
     param($name, $selfPort, $peerPort, $tp, $peerTp, $prefer, $port, $peerPortDb, $dataDir)
     @{
@@ -119,7 +123,7 @@ try {
 finally {
     foreach ($p in $a, $b) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
     foreach ($d in $pgA, $pgB) { & (Join-Path $pgBin 'pg_ctl.exe') -D $d -m fast stop 2>$null | Out-Null }
+    # 种子目录在本次运行的 $dirA\HotHA / $dirB\HotHA 之下，已随 $e2e 删除；%ProgramData%\HotHA 不碰
     Remove-Item -Recurse -Force $e2e -ErrorAction SilentlyContinue
-    Remove-Item -Recurse -Force (Join-Path $env:ProgramData 'HotHA\pg-seed') -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force (Join-Path $env:TEMP 'hotha-pg-seed') -ErrorAction SilentlyContinue
 }

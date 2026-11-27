@@ -34,7 +34,7 @@ public class WitnessIsolationTests : IAsyncLifetime
         public IReadOnlyList<ReplicaLagState> GetReplicaLags() => Array.Empty<ReplicaLagState>();
         public Task PauseAllAsync() => Task.CompletedTask;
         public Task ResumeAllAsync(NodeRole role) => Task.CompletedTask;
-        public Task ReconcileAsync(ClusterConfig cfg, NodeRole role) => Task.CompletedTask;
+        public Task ReconcileAsync(ClusterConfig cfg, NodeRole role, bool peerOnline) => Task.CompletedTask;
         public bool IsBuilt => true;
         public Task<bool> WaitBuiltAsync(TimeSpan timeout) => Task.FromResult(true);
         public Task StopAllAsync() => Task.CompletedTask;

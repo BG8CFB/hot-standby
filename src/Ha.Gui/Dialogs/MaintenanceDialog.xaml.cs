@@ -15,12 +15,19 @@ public partial class MaintenanceDialog : Window
     public MaintenanceDialog()
     {
         InitializeComponent();
+        // Text="60" 在 InitializeComponent 内即触发 TextChanged（走下方 guard 直接返回），
+        // 合法初值不会点亮 BtnOk → 构造后补一次校验
+        BtnOk.IsEnabled = ParseMinutes(TbMinutes.Text) is not null;
     }
 
     private void TbMinutes_TextChanged(object sender, TextChangedEventArgs e)
     {
-        BtnOk.IsEnabled = int.TryParse(TbMinutes.Text.Trim(), out var m) && m is >= 1 and <= 1440;
+        if (!IsInitialized) return; // 加载期事件早于末段字段赋值，BtnOk 尚 null
+        BtnOk.IsEnabled = ParseMinutes(TbMinutes.Text) is not null;
     }
+
+    private static int? ParseMinutes(string s) =>
+        int.TryParse(s.Trim(), out var m) && m is >= 1 and <= 1440 ? m : null;
 
     private void BtnOk_Click(object sender, RoutedEventArgs e)
     {

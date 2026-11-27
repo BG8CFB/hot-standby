@@ -27,6 +27,10 @@ public sealed record PgVersion(int Major, int Minor)
     /// <summary>pg_createsubscriber 工具可用（17+，当前流程未启用）。</summary>
     public bool SupportsCreateSubscriber => Major >= 17;
 
+    /// <summary>max_slot_wal_keep_size 可用（13+，sighup 生效）：给复制槽保留的 WAL 设上限。
+    /// 10~12 没有对应参数——闲置复制槽保留的 WAL 只能靠外部清理（见 PostgreSqlSyncProvider 的槽保留监视）。</summary>
+    public bool HasMaxSlotWalKeepSize => Major >= 13;
+
     public override string ToString() => $"{Major}.{Minor}";
 
     /// <summary>
@@ -51,7 +55,7 @@ public static class Lsn
     {
         if (string.IsNullOrWhiteSpace(lsn)) return null;
         var parts = lsn.Trim().Split('/');
-        if (parts.Length != 2) return null;
+        if (parts is null || parts.Length != 2) return null;
         if (!ulong.TryParse(parts[0], System.Globalization.NumberStyles.HexNumber, null, out var hi)) return null;
         if (!ulong.TryParse(parts[1], System.Globalization.NumberStyles.HexNumber, null, out var lo)) return null;
         return (hi << 32) | lo;

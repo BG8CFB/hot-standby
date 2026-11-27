@@ -7,10 +7,12 @@
 #       → Stop-Process 全杀 → 重启进程 → 数据（文件同步落盘）完整 + 角色反转后反向同步
 #   S5' 双主强制：双方 FailOnHeartbeatOnly=true + 双方心跳端口互断 → 双方都接管（文档化预期）
 #       → 恢复链路（重启回正确端口）后启动协商收敛单主（B 让位回备）
-# 用法：powershell -ExecutionPolicy Bypass -File build\e2e-matrix-s245.ps1 [-Keep]（保留临时目录便于排查）
-param([switch]$Keep)
+# 用法：powershell -ExecutionPolicy Bypass -File build\e2e-matrix-s245.ps1 [-Keep]（保留临时目录便于排查） [-Force]（-Force：本机装有真实 HotHA 产品/配置时仍然运行，默认拒跑）
+param([switch]$Keep, [switch]$Force)
 $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'host-guard.ps1')   # 宿主机保护：本机装有真实 HotHA 产品/配置时默认拒跑（-Force 才继续）
+Assert-HotHaE2EHost -Force:$Force
 $binDir = Join-Path $root 'dist\agent'
 $e2e = Join-Path $env:TEMP ("hotha-matrix-" + [guid]::NewGuid().ToString('N').Substring(0,8))
 $dirA = Join-Path $e2e 'A'; $dirB = Join-Path $e2e 'B'

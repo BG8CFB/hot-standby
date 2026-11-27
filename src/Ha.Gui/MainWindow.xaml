@@ -2,184 +2,130 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ctl="clr-namespace:Ha.Gui.Controls"
-        Title="HotHA 控制中心" MinWidth="1100" MinHeight="720"
-        WindowStartupLocation="CenterScreen" UseLayoutRounding="True">
+        Title="HotHA 控制中心" Width="1280" Height="760" MinWidth="1024" MinHeight="640"
+        WindowStartupLocation="Manual" UseLayoutRounding="True" SnapsToDevicePixels="True">
     <!--
-      主窗口壳（主流双机集群软件的常见布局）：
-      A 菜单栏（9 顶级）/ B 工具栏（向导新建修改|带入带出|校验|资源监控|强制启动|关于）/
-      C 视图对象区（拓扑，含右键菜单族）/ G 对象属性区 / I 在线消息。
-      菜单子集=当前已具备真实后端的项（无后端的项不渲染）。
-      Icons.xaml 在此再合并一次：冒烟测试无 Application 宿主直接构造窗口，
-      StaticResource/FindResource 只能沿元素树走到 Window 级（同 URI 与 App.xaml 共享实例，无重复加载）。
+      主窗口（重设计规格 1/2 §2、§3）：命令栏（总状态徽标 + 一句话状态 + 命令）/ 告警条 / 长操作提示条 /
+      左侧导航（概览 · 同步任务 · 事件 · 设置 · 更多）+ 内容区 / 状态栏。主窗口内不允许出现横向滚动条：
+      页面都按可用空间布局，只有事件列表、任务列表、设置内容区、节点详情里出现纵向滚动条。
+      窗口宽度不到 1100 时导航收成 48 宽图标栏（NavRail.IsRail 由后台按断点设置），命令栏次按钮只留图标。
+      Styles / Icons 在此再合并一次：冒烟测试与截图工具没有 Application 宿主时，窗口自己就能解析资源。
     -->
     <Window.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
-                <ResourceDictionary Source="Themes/Icons.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Styles.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Icons.xaml" />
             </ResourceDictionary.MergedDictionaries>
+
+            <!-- 导航项底板：RadioButton 与「更多」下拉按钮（ToggleButton）共用；Tag 是图标。
+                 IsRail（附加、可继承）为 true 时只留图标；名称写在各项的工具提示里（代码里设置），两种宽度下都能看到。 -->
+            <ControlTemplate x:Key="NavItemTemplate" TargetType="ToggleButton">
+                <Border x:Name="bd" Background="Transparent" CornerRadius="6" Padding="12,0" Height="40" Margin="4,2" SnapsToDevicePixels="True">
+                    <StackPanel x:Name="row" Orientation="Horizontal" HorizontalAlignment="Left">
+                        <ctl:Icon x:Name="icon" Width="20" Height="20" Data="{TemplateBinding Tag}" VerticalAlignment="Center" />
+                        <ContentPresenter x:Name="label" Margin="12,0,0,0" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Border>
+                <ControlTemplate.Triggers>
+                    <Trigger Property="IsChecked" Value="True">
+                        <Setter TargetName="bd" Property="Background" Value="{StaticResource BrushPrimaryLight}" />
+                        <Setter Property="Foreground" Value="{StaticResource BrushPrimary}" />
+                        <Setter Property="FontWeight" Value="SemiBold" />
+                    </Trigger>
+                    <Trigger Property="IsMouseOver" Value="True">
+                        <Setter TargetName="bd" Property="Background" Value="{StaticResource BrushRowHover}" />
+                    </Trigger>
+                    <Trigger Property="ctl:NavRail.IsRail" Value="True">
+                        <Setter TargetName="label" Property="Visibility" Value="Collapsed" />
+                        <Setter TargetName="row" Property="HorizontalAlignment" Value="Center" />
+                    </Trigger>
+                    <Trigger Property="IsEnabled" Value="False">
+                        <Setter TargetName="bd" Property="Opacity" Value="0.45" />
+                    </Trigger>
+                </ControlTemplate.Triggers>
+            </ControlTemplate>
+            <Style x:Key="NavRadio" TargetType="RadioButton">
+                <Setter Property="Template" Value="{StaticResource NavItemTemplate}" />
+                <Setter Property="Cursor" Value="Hand" />
+                <Setter Property="Foreground" Value="{StaticResource BrushText}" />
+                <Setter Property="FontSize" Value="14" />
+                <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            </Style>
+            <!-- 「更多」下拉按钮：同一底板；弹出的菜单项在后台填好 -->
+            <Style x:Key="NavToggle" TargetType="ToggleButton">
+                <Setter Property="Template" Value="{StaticResource NavItemTemplate}" />
+                <Setter Property="Cursor" Value="Hand" />
+                <Setter Property="Foreground" Value="{StaticResource BrushText}" />
+                <Setter Property="FontSize" Value="14" />
+                <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            </Style>
         </ResourceDictionary>
     </Window.Resources>
-    <DockPanel>
-        <!-- ============ A 主菜单（九组） ============ -->
-        <Menu DockPanel.Dock="Top">
-            <MenuItem Header="系统(_E)">
-                <MenuItem Header="更新系统信息(_U)" Click="MenuRefresh_Click" InputGestureText="" />
-                <MenuItem Header="选项(_O)..." Click="MenuOptions_Click" />
-                <Separator />
-                <MenuItem Header="退出(_X)" Click="MenuExit_Click" />
-            </MenuItem>
-            <MenuItem Header="向导(_W)">
-                <MenuItem Header="配置向导(_C)" Click="MenuWizard_Click" InputGestureText="Ctrl+W" />
-            </MenuItem>
-            <MenuItem Header="主机(_S)">
-                <MenuItem Header="登录(_L)..." Click="MenuLogin_Click" ToolTip="连接自检：管道/引擎/端口/对端一次看清" />
-                <Separator />
-                <MenuItem x:Name="MiHostProps" Header="属性(_P)..." Click="MenuHostProps_Click" />
-                <MenuItem x:Name="MiClearCfg" Header="清除配置(_C)..." Click="MenuClearCfg_Click" />
-                <MenuItem Header="通信(_C)..." Click="MenuComm_Click" ToolTip="对端可达性：地址与端口" />
-            </MenuItem>
-            <MenuItem Header="私有网(_N)">
-                <MenuItem Header="创建(_C)">
-                    <MenuItem Header="Socket" Click="MenuPnetCreate_Click" />
-                </MenuItem>
-                <Separator />
-                <MenuItem Header="修改(_M)..." Click="MenuPnetModify_Click" />
-                <MenuItem Header="删除(_D)..." Click="MenuPnetDelete_Click" />
-            </MenuItem>
-            <MenuItem Header="数据(_D)">
-                <MenuItem Header="传输(_T)">
-                    <MenuItem x:Name="MiTransPause" Header="暂停(_P)" Click="MenuTransPause_Click" />
-                    <MenuItem x:Name="MiTransResume" Header="恢复(_R)" Click="MenuTransResume_Click" />
-                </MenuItem>
-                <Separator />
-                <MenuItem x:Name="MiResync" Header="完全镜像(_M)" Click="MenuResync_Click"
-                          ToolTip="对选中任务发起全量重推（job.resync）" />
-                <MenuItem Header="校验(_V)">
-                    <MenuItem x:Name="MiVerifyStart" Header="启动校验(_S)" Click="MenuVerifyStart_Click" />
-                    <MenuItem x:Name="MiVerifyStop" Header="停止校验(_T)" Click="MenuVerifyStop_Click" />
-                </MenuItem>
-            </MenuItem>
-            <MenuItem Header="应用服务(_A)">
-                <MenuItem x:Name="MiJobCreate" Header="创建(_C)" Click="MenuJobNew_Click" InputGestureText="Ctrl+N" />
-                <MenuItem x:Name="MiJobModify" Header="修改/查看(_M)" Click="MenuJobModify_Click" InputGestureText="Ctrl+M" />
-                <MenuItem x:Name="MiJobDelete" Header="删除(_D)" Click="MenuJobDelete_Click" />
-                <Separator />
-                <MenuItem x:Name="MiBringIn" Header="带入(_I)" Click="MenuBringIn_Click" InputGestureText="Ctrl+I" />
-                <MenuItem x:Name="MiBringOut" Header="带出(_O)" Click="MenuBringOut_Click" InputGestureText="Ctrl+O" />
-                <Separator />
-                <MenuItem x:Name="MiSwitch" Header="切换(_S)" Click="MenuSwitch_Click" InputGestureText="Ctrl+S" />
-                <MenuItem x:Name="MiForceStart" Header="强制启动(_F)" Click="MenuForceStart_Click" />
-                <Separator />
-                <MenuItem x:Name="MiElectSource" Header="选择数据源(_E)..." Click="MenuElectSource_Click"
-                          ToolTip="以本机数据为准全量重推覆盖对端（须对端离线）" />
-            </MenuItem>
-            <MenuItem Header="视图(_V)">
-                <MenuItem x:Name="MiViewMsg" Header="在线日志(_O)" IsCheckable="True" IsChecked="True" Click="MiViewMsg_Click" />
-                <MenuItem x:Name="MiViewDetail" Header="详细属性(_D)" IsCheckable="True" IsChecked="True" Click="MiViewDetail_Click" />
-                <Separator />
-                <MenuItem Header="交换主机位置(_P)" Click="MenuSwap_Click" />
-            </MenuItem>
-            <MenuItem Header="工具(_T)">
-                <MenuItem Header="主机日志(_L)..." Click="MenuHostLog_Click" ToolTip="服务器日志查看器（Agent 运行日志）" />
-                <MenuItem Header="资源监控(_R)..." Click="MenuResMon_Click" />
-                <Separator />
-                <MenuItem Header="备份配置(_B)..." Click="MenuBackup_Click" />
-                <MenuItem Header="恢复配置(_R)..." Click="MenuRestore_Click" />
-            </MenuItem>
-            <MenuItem Header="帮助(_H)">
-                <MenuItem Header="帮助(_H)" Click="MenuHelp_Click" />
-                <MenuItem Header="关于(_A)" Click="MenuAbout_Click" />
-            </MenuItem>
-        </Menu>
 
-        <!-- ============ B 工具栏（校验组与资源监控；移动到对端=切换，不设死按钮） ============ -->
-        <ToolBarTray DockPanel.Dock="Top" IsLocked="True">
-            <ToolBar Band="0" BandIndex="0">
-                <Button ToolTip="配置向导 (Ctrl+W)" Click="MenuWizard_Click"><Path Style="{StaticResource TbIcon}" Data="{StaticResource GeoTbWizard}" /></Button>
-                <Button x:Name="TbJobNew" ToolTip="新建应用服务 (Ctrl+N)" Click="MenuJobNew_Click"><Path Style="{StaticResource TbIcon}" Data="{StaticResource GeoTbNewJob}" /></Button>
-                <Button x:Name="TbModify" ToolTip="修改/查看 (Ctrl+M)" Click="MenuJobModify_Click"><Path Style="{StaticResource TbIcon}" Data="{StaticResource GeoTbModify}" /></Button>
-                <Separator />
-                <Button x:Name="TbBringIn" ToolTip="带入（退出维护） (Ctrl+I)" Click="MenuBringIn_Click"><Path Style="{StaticResource TbIcon}" Data="{StaticResource GeoTbBringIn}" /></Button>
-                <Button x:Name="TbBringOut" ToolTip="带出（进入维护） (Ctrl+O)" Click="MenuBringOut_Click"><Path Style="{StaticResource TbIcon}" Data="{StaticResource GeoTbBringOut}" /></Button>
-                <Separator />
-                <Button x:Name="TbVerifyStart" ToolTip="启动校验（选中任务）" Click="MenuVerifyStart_Click"><Path Style="{StaticResource TbIcon}" Data="{StaticResource GeoTbVerifyStart}" /></Button>
-                <Button x:Name="TbVerifyStop" ToolTip="停止校验" Click="MenuVerifyStop_Click"><Path Style="{StaticResource TbIcon}" Data="{StaticResource GeoTbVerifyStop}" /></Button>
-                <Separator />
-                <Button ToolTip="资源监控" Click="MenuResMon_Click"><Path Style="{StaticResource TbIcon}" Data="{StaticResource GeoTbResMon}" /></Button>
-                <Separator />
-                <Button x:Name="TbForceStart" ToolTip="强制启动" Click="MenuForceStart_Click"><Path Style="{StaticResource TbIcon}" Data="{StaticResource GeoTbForceStart}" /></Button>
-                <Separator />
-                <Button ToolTip="关于" Click="MenuAbout_Click"><Path Style="{StaticResource TbIcon}" Data="{StaticResource GeoTbAbout}" /></Button>
-            </ToolBar>
-        </ToolBarTray>
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
 
-        <!-- ============ 状态栏（连接状态摘要） ============ -->
-        <StatusBar DockPanel.Dock="Bottom">
-            <StatusBarItem>
-                <StackPanel Orientation="Horizontal">
-                    <Ellipse x:Name="SbConnDot" Width="8" Height="8" Fill="#F59E0B" Margin="0,0,6,0" />
-                    <TextBlock x:Name="SbConnText" Text="连接服务中…" />
-                </StackPanel>
-            </StatusBarItem>
-            <Separator />
-            <StatusBarItem>
-                <TextBlock x:Name="SbCluster" Text="集群：—" />
-            </StatusBarItem>
-            <Separator />
-            <StatusBarItem>
-                <TextBlock x:Name="SbEngine" Text="引擎：—" />
-            </StatusBarItem>
-            <StatusBarItem>
-                <TextBlock x:Name="SbVersion" Text="" Margin="12,0,0,0" HorizontalAlignment="Right" />
-            </StatusBarItem>
-        </StatusBar>
-
-        <!-- ============ I 在线消息（可收放） ============ -->
-        <Border x:Name="MsgHost" DockPanel.Dock="Bottom" Height="150" BorderBrush="#D5DCE4" BorderThickness="0,1,0,0">
-            <ctl:OnlineMessageBar x:Name="MsgBar" />
+        <!-- ============ 命令栏（56） ============ -->
+        <Border Grid.Row="0" Height="56" Background="{StaticResource BrushCard}" BorderBrush="{StaticResource BrushLine}"
+                BorderThickness="0,0,0,1" Padding="16,0" SnapsToDevicePixels="True">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="12" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <ctl:StatusBadge x:Name="CmdBadge" Large="True" VerticalAlignment="Center" />
+                <TextBlock x:Name="CmdSummary" Grid.Column="2" FontSize="14" VerticalAlignment="Center"
+                           Foreground="{StaticResource BrushText}" TextTrimming="CharacterEllipsis" Margin="0,0,16,0" />
+                <StackPanel x:Name="CommandsHost" Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center" />
+            </Grid>
         </Border>
 
-        <!-- ============ 主区：左树 | 拓扑 | 属性 ============ -->
-        <Grid>
+        <!-- ============ 告警条 / 长操作提示条 ============ -->
+        <ctl:AlertBar x:Name="AlertBar" Grid.Row="1" />
+        <ctl:BusyBar x:Name="BusyBar" Grid.Row="2" />
+
+        <!-- ============ 工作区：导航 + 内容 ============ -->
+        <Grid Grid.Row="3">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="230" MinWidth="160" MaxWidth="400" />
                 <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="*" MinWidth="380" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="320" MinWidth="220" MaxWidth="520" />
+                <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
-
-            <!-- 左侧作业树（群集→主机→应用服务） -->
-            <TreeView x:Name="NavTree" Grid.Column="0" BorderThickness="0,0,1,0" Background="#F7F9FB"
-                      SelectedItemChanged="NavTree_SelectedItemChanged">
-                <TreeView.ItemContainerStyle>
-                    <Style TargetType="TreeViewItem">
-                        <Setter Property="IsExpanded" Value="{Binding IsExpanded, UpdateSourceTrigger=PropertyChanged}" />
-                    </Style>
-                </TreeView.ItemContainerStyle>
-                <TreeView.ItemTemplate>
-                    <HierarchicalDataTemplate DataType="{x:Type ctl:NavNode}" ItemsSource="{Binding Children}">
-                        <StackPanel Orientation="Horizontal">
-                            <Ellipse Width="8" Height="8" Margin="0,0,6,0"
-                                     Fill="{Binding DotColor}" VerticalAlignment="Center" />
-                            <TextBlock Text="{Binding Label}" FontSize="12" />
-                        </StackPanel>
-                    </HierarchicalDataTemplate>
-                </TreeView.ItemTemplate>
-            </TreeView>
-            <GridSplitter Grid.Column="1" Width="4" HorizontalAlignment="Center" VerticalAlignment="Stretch"
-                          Background="#E4E9EF" ResizeBehavior="PreviousAndNext" />
-
-            <!-- C~F 视图对象区（拓扑；右键菜单族按命中对象分流） -->
-            <ScrollViewer Grid.Column="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto">
-                <ctl:TopologyView x:Name="Topology" MinWidth="604" Margin="10"
-                                  MouseRightButtonUp="Topology_RightUp" />
-            </ScrollViewer>
-            <GridSplitter Grid.Column="3" Width="4" HorizontalAlignment="Center" VerticalAlignment="Stretch"
-                          Background="#E4E9EF" ResizeBehavior="PreviousAndNext" />
-
-            <!-- G 对象属性区 -->
-            <ctl:PropertyTreePanel x:Name="PropTree" Grid.Column="4" />
+            <Border x:Name="NavHost" Background="{StaticResource BrushCard}" BorderBrush="{StaticResource BrushLine}"
+                    BorderThickness="0,0,1,0" Width="160" ctl:NavRail.IsRail="False" SnapsToDevicePixels="True">
+                <DockPanel>
+                    <ctl:DropDownButton x:Name="MoreButton" DockPanel.Dock="Bottom" Tag="{StaticResource GeoMore}" Content="更多"
+                                        Style="{StaticResource NavToggle}" Margin="0,4,0,12" ToolTip="更多" />
+                    <StackPanel x:Name="NavPanel" VerticalAlignment="Top" Margin="0,8,0,0" />
+                </DockPanel>
+            </Border>
+            <Grid x:Name="ContentHost" Grid.Column="1" Background="{StaticResource BrushBg}" />
         </Grid>
-    </DockPanel>
+
+        <!-- ============ 状态栏（28） ============ -->
+        <Border Grid.Row="4" Height="28" Background="{StaticResource BrushCard}" BorderBrush="{StaticResource BrushLine}"
+                BorderThickness="0,1,0,0" Padding="16,0" SnapsToDevicePixels="True">
+            <DockPanel>
+                <TextBlock x:Name="ToastText" DockPanel.Dock="Right" Style="{StaticResource TextCaption}"
+                           Foreground="{StaticResource BrushSuccessText}" Visibility="Collapsed" />
+                <TextBlock x:Name="SbVersion" DockPanel.Dock="Right" Style="{StaticResource TextCaption}" Margin="16,0,0,0" />
+                <TextBlock x:Name="OpsLink" DockPanel.Dock="Right" Style="{StaticResource TextLink}" Text="操作记录 ›" Margin="16,0,0,0"
+                           MouseLeftButtonUp="OpsLink_Click" />
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <ctl:StatusIcon x:Name="SbConnDot" Glyph="None" Diameter="8" VerticalAlignment="Center" />
+                    <TextBlock x:Name="SbConnText" Style="{StaticResource TextCaption}" Margin="6,0,16,0" />
+                    <TextBlock x:Name="SbEngine" Style="{StaticResource TextCaption}" />
+                    <TextBlock x:Name="SbUptime" Style="{StaticResource TextCaption}" Margin="16,0,0,0" />
+                </StackPanel>
+            </DockPanel>
+        </Border>
+    </Grid>
 </Window>

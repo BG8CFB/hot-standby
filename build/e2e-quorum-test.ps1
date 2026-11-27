@@ -2,9 +2,12 @@
 # 场景① 见证不可达 + 心跳丢失 → 备机必须拒绝接管（无仲裁防脑裂）
 # 场景② 无见证弱仲裁 + 仅 Agent 挂死（对端 IP 仍 ping 通）→ 不接管（防脑裂）
 # 场景③ 旧主复活（preferPrimary=true）→ 在任者优先，不抢新主的位
-# 用法：powershell -ExecutionPolicy Bypass -File build\e2e-quorum-test.ps1
+# 用法：powershell -ExecutionPolicy Bypass -File build\e2e-quorum-test.ps1 [-Force]（-Force：本机装有真实 HotHA 产品/配置时仍然运行，默认拒跑）
+param([switch]$Force)
 $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'host-guard.ps1')   # 宿主机保护：本机装有真实 HotHA 产品/配置时默认拒跑（-Force 才继续）
+Assert-HotHaE2EHost -Force:$Force
 $binDir = Join-Path $root 'dist/agent'
 $e2eDir = Join-Path $env:TEMP ("hotha-quorum-" + [guid]::NewGuid().ToString('N').Substring(0,8))
 New-Item -ItemType Directory -Force -Path "$e2eDir\A\HotHA","$e2eDir\B\HotHA" | Out-Null

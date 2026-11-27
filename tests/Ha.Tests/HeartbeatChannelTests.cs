@@ -205,7 +205,7 @@ public class HeartbeatChannelTests
             chB.StartSender("127.0.0.1", 15408, 150, () =>
             {
                 senderSampledOnPool.Enqueue(System.Threading.Thread.CurrentThread.IsThreadPoolThread);
-                return ((int)Ha.Core.Models.NodeRole.Primary, 0, true, Interlocked.Increment(ref seq));
+                return new HeartbeatSampleValue((int)Ha.Core.Models.NodeRole.Primary, 0, true, Interlocked.Increment(ref seq));
             });
 
             var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(3);
@@ -241,7 +241,7 @@ public class HeartbeatChannelTests
         try
         {
             var seq = 0L;
-            chB.StartSender("127.0.0.1", 15411, intervalMs, () => (1, 0, false, Interlocked.Increment(ref seq)));
+            chB.StartSender("127.0.0.1", 15411, intervalMs, () => new HeartbeatSampleValue(1, 0, false, Interlocked.Increment(ref seq)));
             // 基线：先确认链路正常送达
             var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(3);
             while (DateTime.UtcNow < deadline && arrivals.Count < 3)
@@ -278,5 +278,15 @@ public class HeartbeatChannelTests
             await chB.DisposeAsync();
             await chA.DisposeAsync();
         }
+    }
+
+    // ---------- NET-18：IPv6 ----------
+
+    /// <summary>IPv6 监听地址：当前版本仅支持 IPv4，明确拒绝（原实现会成功建一个 IPv6 socket，问题留到对端地址/传输/VIP 处才暴露）。</summary>
+    [Fact]
+    public void NET18_IPv6监听地址_明确提示仅支持IPv4()
+    {
+        var ex = Assert.Throws<NotSupportedException>(() => new HeartbeatChannel("NODE-A", "::1", 15413, "tok-v6"));
+        Assert.Contains("IPv6", ex.Message);
     }
 }

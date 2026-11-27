@@ -36,10 +36,11 @@ public static class MySqlSettingKeys
     /// <summary>MySQL 客户端工具目录（含 mysqldump.exe / mysql.exe），缺省从 PATH 查找。</summary>
     public const string BinDir = "BinDir";
 
-    /// <summary>本机 server_id（缺省用本机 IP 末段自动生成）。</summary>
+    /// <summary>本机 server_id（可选显式指定）。注意任务 Settings 两节点共用同一份：在这里填值会让两机
+    /// 得到同一个 server_id，常规部署请留空——留空时由本机实例的 server_uuid 自动生成，两机必不相同。</summary>
     public const string ServerId = "ServerId";
 
-    /// <summary>对端 server_id（缺省用对端 IP 末段自动生成；两机必须不同）。</summary>
+    /// <summary>对端 server_id（仅在任务校验连不上对端实例时用作比对兜底；留空则不做该项兜底比对）。</summary>
     public const string PeerServerId = "PeerServerId";
 
     /// <summary>要同步的数据库列表（逗号分隔，如 "appdb,userdb"）；缺省=全部数据库）。</summary>
@@ -107,11 +108,21 @@ internal sealed class MySqlJobSettings
             : null,
     };
 
+    /// <summary>大小写不敏感兜底读取（2026-10-24 修复：GUI 1.3.20 及更早写小写键 host/port/password/...，
+    /// 大小写敏感 TryGetValue 让 GUI 建的 MySQL 任务丢密码/binDir 等全部配置；权威拼法仍以本类常量为准）。</summary>
+    private static bool TryGet(IDictionary<string, string> s, string key, out string value)
+    {
+        if (s.TryGetValue(key, out value!)) return true;
+        foreach (var kv in s)
+            if (string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase)) { value = kv.Value; return true; }
+        return false;
+    }
+
     private static string Get(IDictionary<string, string> s, string key, string def) =>
-        s.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v) ? v.Trim() : def;
+        TryGet(s, key, out var v) && !string.IsNullOrWhiteSpace(v) ? v.Trim() : def;
 
     private static string? GetOrNull(IDictionary<string, string> s, string key) =>
-        s.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v) ? v.Trim() : null;
+        TryGet(s, key, out var v) && !string.IsNullOrWhiteSpace(v) ? v.Trim() : null;
 
     private static int GetInt(IDictionary<string, string> s, string key, int def) =>
         int.TryParse(Get(s, key, ""), out var n) && n > 0 && n <= 65535 ? n : def;

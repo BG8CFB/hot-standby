@@ -1,8 +1,12 @@
 ﻿# 场景③ 独立复现：B 接管后 A(preferPrimary=true) 复活 → 在任者优先，A 应归位为备
 # 与 e2e-quorum-test.ps1 场景③同配置，但：保留日志目录、每步全量转储、时间戳加长观察
+# 用法：powershell -ExecutionPolicy Bypass -File build\e2e-quorum3-repro.ps1 [-Force]（-Force：本机装有真实 HotHA 产品/配置时仍然运行，默认拒跑）
+param([switch]$Force)
 $ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $root = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'host-guard.ps1')   # 宿主机保护：本机装有真实 HotHA 产品/配置时默认拒跑（-Force 才继续）
+Assert-HotHaE2EHost -Force:$Force
 $binDir = Join-Path $root 'dist/agent'
 $e2eDir = Join-Path $env:TEMP ("hotha-q3-" + [guid]::NewGuid().ToString('N').Substring(0,8))
 New-Item -ItemType Directory -Force -Path "$e2eDir\A\HotHA","$e2eDir\B\HotHA" | Out-Null

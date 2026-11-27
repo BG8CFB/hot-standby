@@ -164,7 +164,7 @@ public sealed class FileSyncTests
     // ========================= 全量比对差集（纯逻辑） =========================
 
     [Fact]
-    public void 差集计算_缺失过旧推送_一致跳过_多余删除()
+    public void 差集计算_缺失过旧推送_一致跳过_亚秒差无台账必推有台账跳过_多余删除()
     {
         var t0 = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         var root = @"C:\Peer\Mirror";
@@ -172,7 +172,7 @@ public sealed class FileSyncTests
         var local = new List<LocalFileInfo>
         {
             new("same.bin", false, 100, t0),                    // 远端一致 → 跳过
-            new("subsecond.bin", false, 100, t0.AddTicks(9_000_000)), // 远端亚秒差 → 截秒相等 → 跳过
+            new("subsecond.bin", false, 100, t0.AddTicks(9_000_000)), // 与远端差 0.8 秒（同一秒内、等大小）
             new("changed.bin", false, 999, t0),                 // Size 变 → 推送
             new("fresh.bin", false, 10, t0),                    // 远端缺失 → 推送
             new("d1", true, 0, t0),                             // 远端缺失 → 建目录
@@ -185,12 +185,24 @@ public sealed class FileSyncTests
             new($@"{root}\orphan.bin", false, 5, t0),           // 本地无 → 删除
         };
 
-        var diff = MirrorScanner.ComputeDiff(local, remote, root, mirrorDeletes: true);
+        // 无台账：比对的是完整 ticks。同一秒内等大小的再次覆写（定长记录文件、状态文件）就是另一个版本，必须补推——
+        // 旧实现截到秒比较会把它当成一致，备机永久停在第一次的内容（FIL-09）
+        var noLedger = MirrorScanner.ComputeDiff(local, remote, root, mirrorDeletes: true);
+        Assert.Equal(new[] { "changed.bin", "fresh.bin", "subsecond.bin" }, noLedger.PushFiles.Select(f => f.RelativePath).OrderBy(x => x).ToArray());
+        Assert.Equal(new[] { "d1" }, noLedger.Mkdirs);
+        Assert.Equal(new[] { "orphan.bin" }, noLedger.DeleteRelPaths);
 
-        // 过旧（Size 变）与缺失都要推；一致与亚秒差跳过
-        Assert.Equal(new[] { "changed.bin", "fresh.bin" }, diff.PushFiles.Select(f => f.RelativePath).OrderBy(x => x).ToArray());
-        Assert.Equal(new[] { "d1" }, diff.Mkdirs);
-        Assert.Equal(new[] { "orphan.bin" }, diff.DeleteRelPaths);
+        // 跨文件系统的亚秒精度差（对端 FAT 2 秒 / exFAT 10ms 精度）：台账证明本地这一版已推成功 → 跳过，不重推
+        var ledger = new Dictionary<string, (long, DateTime)> { ["subsecond.bin"] = (100, t0.AddTicks(9_000_000)) };
+        var withLedger = MirrorScanner.ComputeDiff(local, remote, root, mirrorDeletes: true, pushedFingerprints: ledger);
+        Assert.Equal(new[] { "changed.bin", "fresh.bin" }, withLedger.PushFiles.Select(f => f.RelativePath).OrderBy(x => x).ToArray());
+        Assert.Equal(new[] { "d1" }, withLedger.Mkdirs);
+        Assert.Equal(new[] { "orphan.bin" }, withLedger.DeleteRelPaths);
+
+        // 台账里记的是上一版（同一秒内又覆写了一次）：本地这一版没推过 → 仍要推
+        var staleLedger = new Dictionary<string, (long, DateTime)> { ["subsecond.bin"] = (100, t0.AddTicks(5_000_000)) };
+        var rewritten = MirrorScanner.ComputeDiff(local, remote, root, mirrorDeletes: true, pushedFingerprints: staleLedger);
+        Assert.Equal(new[] { "changed.bin", "fresh.bin", "subsecond.bin" }, rewritten.PushFiles.Select(f => f.RelativePath).OrderBy(x => x).ToArray());
     }
 
     [Fact]
@@ -240,7 +252,7 @@ public sealed class FileSyncTests
         peer.PutFile(Path.Combine(peerRoot, "keep.txt"), "内容A",
             new FileInfo(Path.Combine(src.Path, "keep.txt")).LastWriteTimeUtc);
 
-        var provider = new FileSyncProvider();
+        var provider = new FileSyncProvider(src.StateDir);
         SyncRuntime.Configure(peer, "10.0.0.2", "node-a");
         try
         {
@@ -266,7 +278,7 @@ public sealed class FileSyncTests
     }
 
     [Fact]
-    public async Task 初始全量同步_删除对端多余文件_MirrorDeletes默认开()
+    public async Task 初始全量同步_来历不明文件不删只告警_仅完全镜像清除()
     {
         using var src = new TempDir("del-src");
         var peerRoot = Path.Combine(Path.GetTempPath(), "hotstandby-fakepeer-" + Guid.NewGuid().ToString("N")[..8]);
@@ -274,18 +286,41 @@ public sealed class FileSyncTests
         var job = Job(src.Path, peerRoot);
 
         File.WriteAllText(Path.Combine(src.Path, "a.txt"), "A");
+        // 对端预置：a.txt 的旧版本 + orphan.txt。orphan.txt 目标端有、源端没有、台账里也没有 = 来历不明
+        // （可能是备机自己的数据、别的任务放的），MirrorDeletes 默认开也不删（FIL-07）
         peer.PutFile(Path.Combine(peerRoot, "orphan.txt"), "多余");
         peer.PutFile(Path.Combine(peerRoot, "a.txt"), "旧A");
 
-        var provider = new FileSyncProvider();
+        var provider = new FileSyncProvider(src.StateDir);
         SyncRuntime.Configure(peer, "10.0.0.2", "node-a");
         try
         {
             var err = await provider.InitialSyncAsync(job, NodeRole.Primary, CancellationToken.None);
             Assert.Null(err);
+            Assert.Equal(1, peer.PushCalls); // 本任务的数据照常同步：对端的旧版本被本机版本覆盖
+            Assert.Contains(peer.PeerPaths, k => k.EndsWith("a.txt", StringComparison.OrdinalIgnoreCase));
+            // 来历不明文件：比对不删（旧实现按「对端有而本地无」直接删），只在状态里告警并给出样例
+            Assert.Contains(peer.PeerPaths, k => k.EndsWith("orphan.txt", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(peer.Log, l => l.StartsWith("delete:"));
+            var st = provider.GetStatus(job.Id);
+            Assert.Equal("CaughtUp", st.State);
+            Assert.Contains("来历不明", st.Lag);
+            Assert.Contains("orphan.txt", st.Lag);
+
+            // 源端删除的是本任务同步过的文件：镜像删除照常执行，来历不明的仍然不动
+            File.Delete(Path.Combine(src.Path, "a.txt"));
+            Assert.Null(await provider.InitialSyncAsync(job, NodeRole.Primary, CancellationToken.None));
+            Assert.Contains(peer.Log, l => l == $"delete:{Path.Combine(peerRoot, "a.txt")}");
+            Assert.DoesNotContain(peer.PeerPaths, k => k.EndsWith("a.txt", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(peer.PeerPaths, k => k.EndsWith("orphan.txt", StringComparison.OrdinalIgnoreCase));
+
+            // 用户明确发起的完全镜像才清除外来文件
+            Assert.Null(await provider.FullMirrorAsync(job, CancellationToken.None));
             Assert.Contains(peer.Log, l => l == $"delete:{Path.Combine(peerRoot, "orphan.txt")}");
             Assert.DoesNotContain(peer.PeerPaths, k => k.EndsWith("orphan.txt", StringComparison.OrdinalIgnoreCase));
-            Assert.Contains(peer.PeerPaths, k => k.EndsWith("a.txt", StringComparison.OrdinalIgnoreCase));
+            var st2 = provider.GetStatus(job.Id);
+            Assert.Equal("CaughtUp", st2.State);
+            Assert.DoesNotContain("来历不明", st2.Lag);
         }
         finally
         {
@@ -308,7 +343,7 @@ public sealed class FileSyncTests
         var localPath = Path.Combine(src.Path, "f1.bin");
         File.WriteAllText(localPath, new string('x', 1024));
 
-        var provider = new FileSyncProvider();
+        var provider = new FileSyncProvider(src.StateDir);
         SyncRuntime.Configure(peer, "10.0.0.2", "node-a");
         try
         {
@@ -353,7 +388,7 @@ public sealed class FileSyncTests
         var peer = new FakeTransfer();
         var job = Job(src.Path, peerRoot);
 
-        var provider = new FileSyncProvider();
+        var provider = new FileSyncProvider(src.StateDir);
         SyncRuntime.Configure(peer, "10.0.0.2", "node-a");
         try
         {
@@ -396,7 +431,7 @@ public sealed class FileSyncTests
         var job = Job(src.Path, peerRoot);
         File.WriteAllText(Path.Combine(src.Path, "f.bin"), "DATA");
 
-        var provider = new FileSyncProvider();
+        var provider = new FileSyncProvider(src.StateDir);
         SyncRuntime.Configure(peer, "10.0.0.2", "node-a");
         try
         {
@@ -436,7 +471,7 @@ public sealed class FileSyncTests
 
         var job = Job(src.Path, peerRoot);
         job.Settings[FileSyncSettings.KeyVerifyChecksum] = "true";
-        var provider = new FileSyncProvider();
+        var provider = new FileSyncProvider(src.StateDir);
         SyncRuntime.Configure(peer, "10.0.0.2", "node-a");
         try
         {
@@ -460,7 +495,7 @@ public sealed class FileSyncTests
     // ========================= Standby 拉取追平（CatchUp） =========================
 
     [Fact]
-    public async Task Standby追平_从对端拉取_保留mtime_二次追平零重拉_删除本地多余()
+    public async Task Standby追平_首次对账如实报落后_拉取后追平并保留mtime_二次追平零重拉_只删本任务接收过的本地多余文件()
     {
         var srcRoot = @"C:\FakePrimary\AppFiles"; // 只存在于假对端字典中（备机磁盘上没有）
         using var dst = new TempDir("pull-dst");
@@ -469,24 +504,36 @@ public sealed class FileSyncTests
         peer.PutFile(Path.Combine(srcRoot, "主数据.db"), "DB-BYTES", t0);
         peer.PutDir(Path.Combine(srcRoot, "报表"));
         peer.PutFile(Path.Combine(srcRoot, @"报表\六月.xlsx"), "XLSX", t0.AddHours(1));
-        File.WriteAllText(Path.Combine(dst.Path, "本地多余.txt"), "应被镜像删除");
+        // 备机自己的数据：不是本任务接收来的（台账里没有）= 来历不明，镜像删除不碰它（FIL-07）
+        File.WriteAllText(Path.Combine(dst.Path, "本地多余.txt"), "备机自己的数据");
 
         var job = Job(srcRoot, dst.Path); // SourceDir=对端目录，DestDir=本机目录
-        var provider = new FileSyncProvider();
+        var provider = new FileSyncProvider(dst.StateDir);
         SyncRuntime.Configure(peer, "10.0.0.1", "node-b");
         try
         {
             await provider.StartAsync(job, NodeRole.Standby, CancellationToken.None);
-            Assert.Equal("CaughtUp", provider.GetStatus(job.Id).State); // 被动方直接标记追上
+            // 备节点不再「启动即已追平」：首次对账之前不宣称追平（FIL-08）
+            var st0 = provider.GetStatus(job.Id);
+            Assert.Equal("Syncing", st0.State);
+            Assert.False(st0.InitialSyncDone);
+            // 首次对账如实报告落后：主端有 2 个文件本机还没有。对账是异步的，轮询等待而非固定 sleep
+            Assert.True(await FileSyncRegress.UntilAsync(() => provider.GetStatus(job.Id).Lag.Contains("落后 2 项"), TimeSpan.FromSeconds(10)),
+                "首次对账应报告落后 2 项，实际：" + provider.GetStatus(job.Id).State + " / " + provider.GetStatus(job.Id).Lag + " / " + provider.GetStatus(job.Id).LastError);
+            Assert.Equal("Syncing", provider.GetStatus(job.Id).State);
 
             var ok = await provider.CatchUpAsync(job, TimeSpan.FromSeconds(30), CancellationToken.None);
             Assert.True(ok);
-            Assert.Equal(2, peer.ReadCalls); // 两个文件各拉一次
+            Assert.Equal(2, peer.ReadCalls); // 两个文件各拉一次（对账只比清单，不拉取）
             Assert.True(File.Exists(Path.Combine(dst.Path, "主数据.db")));
             Assert.True(File.Exists(Path.Combine(dst.Path, @"报表\六月.xlsx")));
-            Assert.False(File.Exists(Path.Combine(dst.Path, "本地多余.txt"))); // MirrorDeletes 默认开
+            // 来历不明的本地文件保留并告警（旧实现在这里按「本地有而对端无」把它删了）
+            Assert.True(File.Exists(Path.Combine(dst.Path, "本地多余.txt")), "不是本任务接收来的文件不得被镜像删除");
+            Assert.Contains("来历不明", provider.GetStatus(job.Id).Lag);
+            Assert.Contains("本地多余.txt", provider.GetStatus(job.Id).Lag);
             // mtime 保留：下次比对幂等的依据
             Assert.Equal(t0, new FileInfo(Path.Combine(dst.Path, "主数据.db")).LastWriteTimeUtc);
+            Assert.Equal(t0.AddHours(1), new FileInfo(Path.Combine(dst.Path, @"报表\六月.xlsx")).LastWriteTimeUtc);
 
             var readsBefore = peer.ReadCalls;
             var ok2 = await provider.CatchUpAsync(job, TimeSpan.FromSeconds(30), CancellationToken.None);
@@ -494,6 +541,15 @@ public sealed class FileSyncTests
             Assert.Equal(readsBefore, peer.ReadCalls); // 全部一致 → 零重拉
 
             Assert.Equal("CaughtUp", provider.GetStatus(job.Id).State);
+            Assert.True(File.Exists(Path.Combine(dst.Path, "本地多余.txt")));
+
+            // 主端删除了本任务接收过的文件：备拉比对照常镜像删除本地副本（台账有记录、没被动过），来历不明的仍然不动
+            peer.RemoveFile(Path.Combine(srcRoot, @"报表\六月.xlsx"));
+            var ok3 = await provider.CatchUpAsync(job, TimeSpan.FromSeconds(30), CancellationToken.None);
+            Assert.True(ok3);
+            Assert.False(File.Exists(Path.Combine(dst.Path, @"报表\六月.xlsx")), "本任务接收过的文件在主端删除后，本地副本应被镜像删除");
+            Assert.True(File.Exists(Path.Combine(dst.Path, "本地多余.txt")));
+            Assert.Equal(readsBefore, peer.ReadCalls); // 只删不拉
         }
         finally
         {
@@ -505,7 +561,7 @@ public sealed class FileSyncTests
     // ========================= 扫描不完整防误删（审计缺陷 C11/C12 回归） =========================
 
     [Fact]
-    public async Task Standby追平_对端单层列举失败_不镜像删除本地数据且不误报追平()
+    public async Task Standby追平_对端单层列举失败_不镜像删除本地数据且不误报追平_恢复后来历不明文件仍保留()
     {
         var srcRoot = @"C:\FakePrimary\AppFiles";
         using var dst = new TempDir("pull-scanfail");
@@ -523,7 +579,7 @@ public sealed class FileSyncTests
         peer.FailListDirs.Add(Path.GetFullPath(Path.Combine(srcRoot, "子目录A")));
 
         var job = Job(srcRoot, dst.Path);
-        var provider = new FileSyncProvider();
+        var provider = new FileSyncProvider(dst.StateDir);
         SyncRuntime.Configure(peer, "10.0.0.1", "node-b");
         try
         {
@@ -532,17 +588,29 @@ public sealed class FileSyncTests
 
             // 核心断言：残缺清单不得触发镜像删除——本地子树数据必须原地保留，且不误报追平成功
             Assert.False(ok, "扫描不完整时追平必须失败（否则误报成功）");
-            Assert.NotEqual("CaughtUp", provider.GetStatus(job.Id).State);
+            var st1 = provider.GetStatus(job.Id);
+            Assert.NotEqual("CaughtUp", st1.State);
+            Assert.Contains("不完整", st1.LastError);
             Assert.True(File.Exists(Path.Combine(dst.Path, @"子目录A\重要数据.db")), "对端列举失败时本地数据被误删——审计缺陷 C11 回归");
             Assert.True(File.Exists(Path.Combine(dst.Path, "本地多余.txt")), "删除阶段应整体跳过（保守），而非基于残缺清单部分执行");
             Assert.True(File.Exists(Path.Combine(dst.Path, "根文件.txt")), "可列举的根层文件仍正常拉取");
 
-            // 恢复后下一周期：正常镜像删除恢复（闸门不阻碍正常路径）
+            // 恢复后：追平成功，本地副本与主端一致。「本地多余.txt」不是本任务接收来的（来历不明），
+            // 扫描恢复后也不删——旧实现在这里把它当成镜像删除对象（FIL-07）
             peer.FailListDirs.Clear();
             var ok2 = await provider.CatchUpAsync(job, TimeSpan.FromSeconds(30), CancellationToken.None);
             Assert.True(ok2);
             Assert.Equal("CaughtUp", provider.GetStatus(job.Id).State);
-            Assert.False(File.Exists(Path.Combine(dst.Path, "本地多余.txt")), "扫描恢复后镜像删除应正常执行");
+            Assert.Equal(t0, new FileInfo(Path.Combine(dst.Path, "根文件.txt")).LastWriteTimeUtc);
+            Assert.Equal(t0, new FileInfo(Path.Combine(dst.Path, @"子目录A\重要数据.db")).LastWriteTimeUtc);
+            Assert.True(File.Exists(Path.Combine(dst.Path, "本地多余.txt")), "来历不明的文件在扫描恢复后也不得被镜像删除");
+
+            // 本任务接收过的文件在主端删除：恢复后的镜像删除照常执行（闸门不阻碍正常路径）
+            peer.RemoveFile(Path.Combine(srcRoot, "根文件.txt"));
+            var ok3 = await provider.CatchUpAsync(job, TimeSpan.FromSeconds(30), CancellationToken.None);
+            Assert.True(ok3);
+            Assert.False(File.Exists(Path.Combine(dst.Path, "根文件.txt")), "本任务接收过的文件在主端删除后，本地副本应被镜像删除");
+            Assert.True(File.Exists(Path.Combine(dst.Path, "本地多余.txt")));
         }
         finally
         {
@@ -565,7 +633,7 @@ public sealed class FileSyncTests
 
         var job = Job(srcRoot, dst.Path);
         job.Settings[FileSyncSettings.KeyMirrorDeletes] = "false";
-        var provider = new FileSyncProvider();
+        var provider = new FileSyncProvider(dst.StateDir);
         SyncRuntime.Configure(peer, "10.0.0.1", "node-b");
         try
         {
@@ -590,7 +658,7 @@ public sealed class FileSyncTests
     }
 
     [Fact]
-    public async Task 主侧全量比对_对端列举失败_跳过对端镜像删除_恢复后补删()
+    public async Task 主侧全量比对_对端根目录列举失败立即中止不推送_恢复后只删本任务同步过的文件()
     {
         using var src = new TempDir("push-scanfail");
         var t0 = new DateTime(2026, 6, 1, 9, 0, 0, DateTimeKind.Utc);
@@ -598,27 +666,48 @@ public sealed class FileSyncTests
         File.SetLastWriteTimeUtc(Path.Combine(src.Path, "a.txt"), t0);
 
         var peer = new FakeTransfer();
-        peer.PutDir(@"C:\FakePeer\Dest");
-        peer.PutFile(@"C:\FakePeer\Dest\a.txt", "A", t0);
-        peer.PutFile(@"C:\FakePeer\Dest\对端多余.txt", "STALE", t0); // 对端存在、本地没有 → 正常应被镜像删除
-        peer.FailListDirs.Add(Path.GetFullPath(@"C:\FakePeer\Dest")); // 根层列举失败 → 远端清单为空且不完整
+        var dest = @"C:\FakePeer\Dest";
+        peer.PutDir(dest);
+        peer.PutFile(Path.Combine(dest, "a.txt"), "A", t0);
+        // 对端有、本地没有、台账里也没有 = 来历不明；根层列举失败时更不能据残缺清单动它（审计缺陷 C12）
+        peer.PutFile(Path.Combine(dest, "对端多余.txt"), "STALE", t0);
+        peer.FailListDirs.Add(Path.GetFullPath(dest)); // 根层列举失败：对端不可达/目录不可读
 
-        var job = Job(src.Path, @"C:\FakePeer\Dest");
-        var provider = new FileSyncProvider();
+        var job = Job(src.Path, dest);
+        var provider = new FileSyncProvider(src.StateDir);
         SyncRuntime.Configure(peer, "10.0.0.2", "node-a");
         try
         {
             var err = await provider.InitialSyncAsync(job, NodeRole.Primary, CancellationToken.None);
-            Assert.Null(err); // 推送本身成功（缺失重推幂等无害），不算失败
-            // 核心断言：远端清单残缺时，不得据「对端有而本地无」删除——审计缺陷 C12 回归
-            Assert.True(peer.PeerPaths.Any(p => p.EndsWith("对端多余.txt", StringComparison.OrdinalIgnoreCase)),
-                "对端列举失败时对端文件被误删——审计缺陷 C12 回归");
+            // 根目录都列不出来：本轮立即中止并如实报错。旧实现把整棵本地树当成缺失去补推，
+            // 对端断电时每个请求都要等 TCP 连接超时（FIL-03）
+            Assert.NotNull(err);
+            Assert.Contains("无法列举", err);
+            Assert.Equal(0, peer.PushCalls); // a.txt 明明在对端：没有被当成缺失重推
+            Assert.DoesNotContain(peer.Log, l => l.StartsWith("push:") || l.StartsWith("mkdir:") || l.StartsWith("delete:"));
+            var st = provider.GetStatus(job.Id);
+            Assert.Equal("Error", st.State);
+            Assert.Contains("自动重试", st.LastError);
+            Assert.False(NodeStateStore.GetInitialSyncDone(job.Id)); // 这一轮没执行完：不得落「初始同步已完成」
+            // 核心断言：对端文件一个没动（审计缺陷 C12）
+            Assert.True(peer.Has(Path.Combine(dest, "对端多余.txt")), "对端列举失败时对端文件被误删——审计缺陷 C12 回归");
+            Assert.True(peer.Has(Path.Combine(dest, "a.txt")));
 
-            // 恢复后：主侧全量比对（InitialSync 对 Primary 即全量比对推路径）正常执行镜像删除
+            // 恢复后：比对正常完成，已一致的文件不重推。「对端多余.txt」来历不明，恢复后也不删，只告警
+            // （旧实现在这里按「对端有而本地无」把它删了——FIL-07）
             peer.FailListDirs.Clear();
-            await provider.InitialSyncAsync(job, NodeRole.Primary, CancellationToken.None);
-            Assert.False(peer.PeerPaths.Any(p => p.EndsWith("对端多余.txt", StringComparison.OrdinalIgnoreCase)),
-                "扫描恢复后镜像删除应正常执行");
+            Assert.Null(await provider.InitialSyncAsync(job, NodeRole.Primary, CancellationToken.None));
+            Assert.Equal(0, peer.PushCalls);
+            Assert.True(peer.Has(Path.Combine(dest, "对端多余.txt")), "来历不明的文件不得被镜像删除");
+            Assert.Contains("来历不明", provider.GetStatus(job.Id).Lag);
+            Assert.Equal("CaughtUp", provider.GetStatus(job.Id).State);
+
+            // 本任务同步过的文件在源端删除：恢复后的镜像删除照常执行（闸门不阻碍正常路径）
+            File.Delete(Path.Combine(src.Path, "a.txt"));
+            Assert.Null(await provider.InitialSyncAsync(job, NodeRole.Primary, CancellationToken.None));
+            Assert.Contains(peer.Log, l => l == $"delete:{Path.Combine(dest, "a.txt")}");
+            Assert.False(peer.Has(Path.Combine(dest, "a.txt")));
+            Assert.True(peer.Has(Path.Combine(dest, "对端多余.txt")));
         }
         finally
         {
@@ -628,7 +717,7 @@ public sealed class FileSyncTests
     }
 
     [Fact]
-    public async Task 主侧全量比对_本地子目录枚举失败_跳过镜像删除并告警_恢复后补删()
+    public async Task 主侧全量比对_本地子目录枚举失败_暂停镜像删除并告警_恢复后只删本任务同步过的文件()
     {
         // C12 的本地侧场景：真实权限注入（拒当前用户列举子目录）制造 ScanLocal 部分失败，
         // 而非仅靠对端列举失败旁证。只拒 ListDirectory/ReadData：目录自身属性仍可读（父层枚举不中断），
@@ -649,10 +738,11 @@ public sealed class FileSyncTests
         peer.PutFile(Path.Combine(dest, "a.txt"), "A", t0);
         peer.PutDir(Path.Combine(dest, "受保护子目录"));
         peer.PutFile(Path.Combine(dest, @"受保护子目录\机密数据.db"), "DATA", t0);
+        // 对端有、本地没有、台账里也没有 = 来历不明（FIL-07：周期比对不删，只告警）
         peer.PutFile(Path.Combine(dest, "对端多余.txt"), "STALE", t0);
 
         var job = Job(src.Path, dest);
-        var provider = new FileSyncProvider();
+        var provider = new FileSyncProvider(src.StateDir);
         SyncRuntime.Configure(peer, "10.0.0.2", "node-a");
         var subDi = new DirectoryInfo(sub);
         var deny = new FileSystemAccessRule(WindowsIdentity.GetCurrent().Name,
@@ -671,11 +761,12 @@ public sealed class FileSyncTests
                 Assert.Null(err); // 推送本身成功（幂等无害），只有删除被暂停
 
                 // 核心断言（审计缺陷 C12）：本地扫描不完整 → 不得据「本地没有」删除对端整棵子树
-                Assert.True(peer.PeerPaths.Any(p => p.EndsWith("对端多余.txt", StringComparison.OrdinalIgnoreCase)),
+                Assert.True(peer.Has(Path.Combine(dest, "对端多余.txt")),
                     "本地扫描不完整时对端文件被误删——审计缺陷 C12 回归");
-                Assert.True(peer.PeerPaths.Any(p => p.EndsWith(@"受保护子目录\机密数据.db", StringComparison.OrdinalIgnoreCase)),
+                Assert.True(peer.Has(Path.Combine(dest, @"受保护子目录\机密数据.db")),
                     "本地不可见的子树也不得被当作对端多余项删除");
-                Assert.Contains(peer.PeerPaths, p => p.EndsWith("根新增.txt", StringComparison.OrdinalIgnoreCase)); // 推送不受影响
+                Assert.True(peer.Has(Path.Combine(dest, "根新增.txt"))); // 推送不受影响
+                Assert.DoesNotContain(peer.Log, l => l.StartsWith("delete:"));
                 var st = provider.GetStatus(job.Id);
                 Assert.Equal("CaughtUp", st.State);
                 Assert.Contains("已暂停删除传播", st.Lag); // 告警必须落在最终状态里（持久可见，非中间态闪现）
@@ -688,10 +779,20 @@ public sealed class FileSyncTests
                 subDi.SetAccessControl(acl2);
             }
 
-            // 权限恢复后：镜像删除正常执行
-            await provider.InitialSyncAsync(job, NodeRole.Primary, CancellationToken.None);
-            Assert.False(peer.PeerPaths.Any(p => p.EndsWith("对端多余.txt", StringComparison.OrdinalIgnoreCase)),
-                "本地扫描恢复后镜像删除应正常执行");
+            // 权限恢复后：比对完整执行，删除传播不再暂停。「对端多余.txt」来历不明，不删只告警
+            // （旧实现在这里按「对端有而本地无」把它删了——FIL-07）；两侧一致的子树不受影响
+            Assert.Null(await provider.InitialSyncAsync(job, NodeRole.Primary, CancellationToken.None));
+            Assert.True(peer.Has(Path.Combine(dest, "对端多余.txt")), "来历不明的文件不得被镜像删除");
+            Assert.Contains("来历不明", provider.GetStatus(job.Id).Lag);
+            Assert.DoesNotContain("已暂停删除传播", provider.GetStatus(job.Id).Lag);
+            Assert.True(peer.Has(Path.Combine(dest, @"受保护子目录\机密数据.db")));
+
+            // 本任务同步过的文件在源端删除：恢复后的镜像删除正常执行（闸门不阻碍正常路径）
+            File.Delete(Path.Combine(src.Path, "根新增.txt"));
+            Assert.Null(await provider.InitialSyncAsync(job, NodeRole.Primary, CancellationToken.None));
+            Assert.Contains(peer.Log, l => l == $"delete:{Path.Combine(dest, "根新增.txt")}");
+            Assert.False(peer.Has(Path.Combine(dest, "根新增.txt")));
+            Assert.True(peer.Has(Path.Combine(dest, "对端多余.txt")));
         }
         finally
         {
@@ -703,7 +804,7 @@ public sealed class FileSyncTests
     // ========================= 初始全量低峰窗口（审计缺陷 C13） =========================
 
     [Fact]
-    public async Task 初始全量同步_低峰窗口外推迟_窗口开启后自动执行()
+    public async Task 初始全量同步_低峰窗口外立即返回已排期_窗口开启后自动执行()
     {
         using var src = new TempDir("win-src");
         var peerRoot = Path.Combine(Path.GetTempPath(), "hotstandby-fakepeer-" + Guid.NewGuid().ToString("N")[..8]);
@@ -719,34 +820,35 @@ public sealed class FileSyncTests
             start.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + "-" +
             end.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
 
-        var provider = new FileSyncProvider();
+        var provider = new FileSyncProvider(src.StateDir);
         SyncRuntime.Configure(peer, "10.0.0.2", "node-a");
-        using var testCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var syncTask = provider.InitialSyncAsync(job, NodeRole.Primary, testCts.Token);
         try
         {
-            // 窗口外：推迟执行且状态可见「等待业务低峰窗口」，期间零推送
-            var sawWaiting = false;
-            while (!syncTask.IsCompleted)
-            {
-                if (provider.GetStatus(job.Id).Lag.Contains("业务低峰窗口")) { sawWaiting = true; break; }
-                await Task.Delay(100);
-            }
-            Assert.True(sawWaiting, "窗口外必须处于「等待业务低峰窗口」状态而非立即开始同步");
-            Assert.Equal(0, peer.PushCalls);
+            // 窗口外：不阻塞调用方（旧实现在调用线程上一直等到窗口开启，引擎主循环随之冻结——FIL-02）。
+            // 立即返回「已排期」的说明而不是冒充成功，也不落「初始同步已完成」标记
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var err = await provider.InitialSyncAsync(job, NodeRole.Primary, CancellationToken.None);
+            sw.Stop();
+            Assert.NotNull(err);
+            Assert.Contains("尚未执行", err);
+            Assert.Contains("低峰窗口", err);
+            Assert.True(sw.ElapsedMilliseconds < 1500, $"窗口外不应阻塞调用方（实际 {sw.ElapsedMilliseconds}ms）");
+            Assert.Equal(0, peer.PushCalls); // 窗口外零推送
+            var st0 = provider.GetStatus(job.Id);
+            Assert.Equal("Syncing", st0.State);
+            Assert.Contains("业务低峰窗口", st0.Lag); // 状态如实显示「等待业务低峰窗口」而非立即开始同步
+            Assert.False(NodeStateStore.GetInitialSyncDone(job.Id));
 
-            var done = await Task.WhenAny(syncTask, Task.Delay(TimeSpan.FromSeconds(20)));
-            Assert.Same(syncTask, done); // 窗口开启后自动执行并完成
-            Assert.Null(await syncTask);
-            Assert.Contains(peer.PeerPaths, p => p.EndsWith("f.txt", StringComparison.OrdinalIgnoreCase));
+            // 窗口开启后：运行时自动执行初始全量并落盘标记。执行是异步的，轮询等待（上限 20 秒）而非固定 sleep
+            Assert.True(await FileSyncRegress.UntilAsync(
+                    () => peer.Has(Path.Combine(peerRoot, "f.txt")) && NodeStateStore.GetInitialSyncDone(job.Id),
+                    TimeSpan.FromSeconds(20)),
+                "窗口开启后应自动执行初始全量：推送次数 " + peer.PushCalls + "，状态 " + provider.GetStatus(job.Id).State + " / " + provider.GetStatus(job.Id).Lag);
+            Assert.Equal(1, peer.PushCalls);
             Assert.Equal("CaughtUp", provider.GetStatus(job.Id).State);
         }
         finally
         {
-            testCts.Cancel(); // 已完成则无效果；失败路径取消等待中的任务避免悬挂
-            try { await syncTask; }
-            catch (OperationCanceledException) { }
-            catch { /* 断言已失败，此处只做收尾，不再抛出掩盖原始断言 */ }
             await provider.StopAsync(job);
             SyncRuntime.Configure(null, null, null);
         }
@@ -759,7 +861,7 @@ public sealed class FileSyncTests
     {
         using var src = new TempDir("sm-src");
         var job = Job(src.Path);
-        var provider = new FileSyncProvider();
+        var provider = new FileSyncProvider(src.StateDir);
 
         Assert.Equal("Idle", provider.GetStatus(job.Id).State); // 未知 job → Idle
 
@@ -791,19 +893,30 @@ public sealed class FileSyncTests
     }
 
     [Fact]
-    public async Task 状态机_Standby启动即CaughtUp_未知角色InitialSync直接成功()
+    public async Task 状态机_Standby启动为Syncing_首次对账后才CaughtUp_未知角色InitialSync直接成功()
     {
         using var src = new TempDir("sb-src");
         var job = Job(src.Path);
-        var provider = new FileSyncProvider();
+        var provider = new FileSyncProvider(src.StateDir);
         SyncRuntime.Configure(new FakeTransfer(), "10.0.0.1", "node-b");
         try
         {
             Assert.Null(await provider.InitialSyncAsync(job, NodeRole.Standby, CancellationToken.None)); // 被动方直接成功
             Assert.Null(await provider.InitialSyncAsync(job, NodeRole.Unknown, CancellationToken.None));
             await provider.StartAsync(job, NodeRole.Standby, CancellationToken.None);
-            Assert.Equal("CaughtUp", provider.GetStatus(job.Id).State);
-            Assert.True(provider.GetStatus(job.Id).InitialSyncDone);
+            // 备节点不再「启动即已追平」：首次对账之前是 Syncing，不冒充追平（FIL-08）
+            var st0 = provider.GetStatus(job.Id);
+            Assert.Equal("Syncing", st0.State);
+            Assert.False(st0.InitialSyncDone);
+            Assert.Contains("等待首次对账", st0.Lag);
+            // 空目录对账一致之后才 CaughtUp。对账是异步的：轮询等待（上限 10 秒）而非固定 sleep
+            Assert.True(await FileSyncRegress.UntilAsync(() => provider.GetStatus(job.Id).State == "CaughtUp", TimeSpan.FromSeconds(10)),
+                "首次对账后应追平，实际：" + provider.GetStatus(job.Id).State + " / " + provider.GetStatus(job.Id).Lag + " / " + provider.GetStatus(job.Id).LastError);
+            var st1 = provider.GetStatus(job.Id);
+            Assert.True(st1.InitialSyncDone);
+            Assert.Contains("与主端一致", st1.Lag);
+            Assert.True(st1.LagSeconds is null or 0);
+            Assert.DoesNotContain("告警阈值", st1.Lag); // 被动方的延迟不再按启动时间累加出假告警
         }
         finally
         {
@@ -817,7 +930,8 @@ public sealed class FileSyncTests
     [Fact]
     public void 校验_缺SourceDir_相对路径_非法数值_主节点目录不存在()
     {
-        var p = new FileSyncProvider();
+        using var tmp = new TempDir("validate");
+        var p = new FileSyncProvider(tmp.StateDir);
 
         var noSrc = Job("");
         noSrc.Settings.Remove(FileSyncSettings.KeySourceDir);
@@ -859,7 +973,7 @@ public sealed class FileSyncTests
         var peer = new FakeTransfer();
         var job = Job(src.Path, peerRoot, excl: "*.tmp");
 
-        var provider = new FileSyncProvider();
+        var provider = new FileSyncProvider(src.StateDir);
         SyncRuntime.Configure(peer, "10.0.0.2", "node-a");
         try
         {
@@ -937,19 +1051,25 @@ public sealed class FileSyncTests
     private static DateTime At(int hour, int minute, int second = 0) =>
         new(2026, 6, 1, hour, minute, second);
 
-    /// <summary>临时目录（Path.GetTempPath 下，构造即创建），Dispose 时递归删除。</summary>
+    /// <summary>临时目录（Path.GetTempPath 下，构造即创建），Dispose 时递归删除。
+    /// StateDir 是与它同级的独立状态目录：FileSyncProvider 的指纹（filesync\）与校验日志（logs\）以它为基目录。
+    /// 不传则 Provider 落到进程级默认配置目录；也不能放进被同步的目录本身，否则状态文件会被当成业务文件扫描推送。</summary>
     private sealed class TempDir : IDisposable
     {
         public string Path { get; }
+        /// <summary>Provider 状态目录（首次写入时由 Provider 自建），Dispose 时一并删除。</summary>
+        public string StateDir { get; }
         public TempDir(string name)
         {
             Path = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
                 "hotstandby-" + name + "-" + Guid.NewGuid().ToString("N")[..8]);
+            StateDir = Path + "-state";
             Directory.CreateDirectory(Path);
         }
         public void Dispose()
         {
             try { Directory.Delete(Path, recursive: true); } catch { /* 测试清理尽力而为 */ }
+            try { Directory.Delete(StateDir, recursive: true); } catch { /* 状态目录尚未建或被占用，同样忽略 */ }
         }
     }
 
@@ -999,6 +1119,9 @@ public sealed class FileSyncTests
         public void PutFile(string path, string content, DateTime? mtimeUtc = null) =>
             _peer[Canon(path)] = new Node { Data = System.Text.Encoding.UTF8.GetBytes(content), MtimeUtc = mtimeUtc ?? FakeNow };
         public void PutDir(string path) => _peer[Canon(path)] = new Node { IsDir = true, MtimeUtc = FakeNow };
+        public bool Has(string path) => _peer.ContainsKey(Canon(path));
+        /// <summary>主端删除了一个文件：对端字典里移除，是备拉镜像删除的输入。</summary>
+        public void RemoveFile(string path) => _peer.Remove(Canon(path));
 
         private static string Canon(string p) => System.IO.Path.GetFullPath(p);
 

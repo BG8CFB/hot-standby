@@ -12,9 +12,7 @@ AppDomain.CurrentDomain.UnhandledException += (_, e) =>
 {
     try
     {
-        var logDir = Path.Combine(
-            Environment.GetEnvironmentVariable("HOTHA_CONFIG_DIR")
-                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "HotHA"), "logs");
+        var logDir = Path.Combine(ConfigStore.ConfigDirectory, "logs");
         Directory.CreateDirectory(logDir);
         File.AppendAllText(Path.Combine(logDir, $"hotha-{DateTime.Now:yyyyMMdd}.log"),
             $"{DateTime.Now:HH:mm:ss.fff} [FATAL] 未处理异常，进程将退出由服务控制器拉起: {e.ExceptionObject}\r\n");
@@ -24,8 +22,23 @@ AppDomain.CurrentDomain.UnhandledException += (_, e) =>
 };
 TaskScheduler.UnobservedTaskException += (_, e) =>
 {
-    // 观察不到的 Task 异常默认不再崩进程（.NET 45+ 行为），此处仅记录防静默吞错
+    // 观察不到的 Task 异常默认不再崩进程（.NET 45+ 行为）。服务态没有控制台，只写 Console 等于没有留痕——
+    // 落盘到服务日志（10s 内同一种异常只记一次，防终结器循环刷屏）
     try { Console.Error.WriteLine($"[HotHA] 未观察 Task 异常: {e.Exception}"); } catch { /* 输出失败忽略 */ }
+    try
+    {
+        var lastTicks = Interlocked.Read(ref Ha.Agent.UnobservedTaskLog.LastUtcTicks);
+        var nowTicks = DateTime.UtcNow.Ticks;
+        if (nowTicks - lastTicks >= TimeSpan.FromSeconds(10).Ticks
+            && Interlocked.CompareExchange(ref Ha.Agent.UnobservedTaskLog.LastUtcTicks, nowTicks, lastTicks) == lastTicks)
+        {
+            var logDir = Path.Combine(ConfigStore.ConfigDirectory, "logs");
+            Directory.CreateDirectory(logDir);
+            File.AppendAllText(Path.Combine(logDir, $"hotha-{DateTime.Now:yyyyMMdd}.log"),
+                $"{DateTime.Now:HH:mm:ss.fff} [ERROR] 未观察的 Task 异常（某段 fire-and-forget 代码抛出后无人接住，已隔离）: {e.Exception}\r\n");
+        }
+    }
+    catch { /* 落盘失败也不能让它影响进程 */ }
     e.SetObserved();
 };
 
@@ -37,12 +50,16 @@ builder.Services.AddWindowsService(o => o.ServiceName = "HotHA");
 // 组合根注册
 var eventLog = new RingEventLog(capacity: 5000);
 builder.Services.AddSingleton(eventLog);
+builder.Services.AddSingleton<ResourceSampler>();
 builder.Services.AddSingleton(new Ha.Core.Support.EventHookRunner(eventLog));
 builder.Services.AddSingleton<ISyncProviderFactory>(new CompositeProviderFactory());
 builder.Services.AddSingleton<ISyncProviderHost>(sp =>
     new SyncProviderHost(sp.GetRequiredService<ISyncProviderFactory>(),
         msg => sp.GetRequiredService<RingEventLog>().Info(msg)));
-builder.Services.AddSingleton<ClusterEngineHolder>(sp => new ClusterEngineHolder(
+builder.Services.AddSingleton<ClusterEngineHolder>(sp =>
+{
+    var sampler = sp.GetRequiredService<ResourceSampler>();
+    return new ClusterEngineHolder(
     sp.GetRequiredService<RingEventLog>(),
     () =>
     {
@@ -51,7 +68,7 @@ builder.Services.AddSingleton<ClusterEngineHolder>(sp => new ClusterEngineHolder
         // 持久化 Token（详见其 GetOrCreateToken 注释）
         var token = NodeStateStore.GetOrCreateToken().Token;
         var peerPort = cfg.PeerTransferPort ?? cfg.TransferPort;
-        return new ClusterEngine(cfg,
+        var engine = new ClusterEngine(cfg,
             sp.GetRequiredService<RingEventLog>(),
             sp.GetRequiredService<ISyncProviderHost>(),
             hooks: sp.GetRequiredService<Ha.Core.Support.EventHookRunner>(),
@@ -66,15 +83,58 @@ builder.Services.AddSingleton<ClusterEngineHolder>(sp => new ClusterEngineHolder
             },
             peerDemote: (peer, timeoutMs) =>
             {
-                // 自动回切的组合指令（本机升主后命令对端降级）；服务端处理=TransferServer POST /peer/demote
+                // 旧式指令通道（对端为旧版本时使用）：服务端处理=TransferServer POST /peer/demote
                 var client = Ha.Agent.HaAgentService.BuildTransferClientOrNull(cfg, token);
                 if (client is null) return Task.FromResult<string?>("对端地址未配置（待配对态无法发送协调指令）");
                 using var cts = new CancellationTokenSource(timeoutMs);
                 return client.PeerDemoteAsync(cts.Token);
+            },
+            // 计划内切换的带会话通道：POST /peer/switchover、/peer/promote；对端为旧版本（404）时客户端自行回退到旧端点
+            peerSwitchover: (peer, sessionId, timeoutMs) =>
+            {
+                var client = Ha.Agent.HaAgentService.BuildTransferClientOrNull(cfg, token);
+                if (client is null) return Task.FromResult<string?>("对端地址未配置（待配对态无法发送协调指令）");
+                using var cts = new CancellationTokenSource(timeoutMs);
+                return client.PeerSwitchoverAsync(sessionId, (int)ClusterEngine.SwitchoverDrainBudget.TotalMilliseconds, cts.Token);
+            },
+            peerPromote: (peer, sessionId, timeoutMs) =>
+            {
+                var client = Ha.Agent.HaAgentService.BuildTransferClientOrNull(cfg, token);
+                if (client is null) return Task.FromResult<string?>("对端地址未配置（待配对态无法发送协调指令）");
+                using var cts = new CancellationTokenSource(timeoutMs);
+                return client.PeerPromoteAsync(sessionId, cts.Token);
             });
+        engine.OsSample = () =>
+        {
+            var s = sampler.Current();
+            return (s.Cpu, s.Mem, s.DiskUsed);
+        };
+        return engine;
     },
-    onReloaded: Ha.Agent.HaAgentService.ReconfigureSyncRuntime));
+    onReloaded: Ha.Agent.HaAgentService.ReconfigureSyncRuntime);
+});
 builder.Services.AddSingleton<Ha.Core.Support.PairingService>();
+builder.Services.AddSingleton(sp => new Ha.Agent.Engine.ConfigSyncService(
+    sp.GetRequiredService<RingEventLog>(),
+    () => sp.GetRequiredService<ClusterEngineHolder>().ReloadAsync(),
+    // 采纳对端配置后按分级生效：只改了任务 / 集群级字段时由运行中的引擎原地或热应用，VIP 与心跳不受影响；
+    // 需要重建引擎（地址 / VIP / 端口）或本机没有可热应用的引擎时才走整份重载
+    async cfg =>
+    {
+        var holder = sp.GetRequiredService<ClusterEngineHolder>();
+        var engine = holder.Engine;
+        if (engine is null || !engine.IsRunning || engine.IsPendingPair
+            || ClusterEngine.PlanConfigReload(engine.CurrentConfig, cfg).NeedsEngineRestart)
+        {
+            await holder.ReloadAsync();
+            return null;
+        }
+        return await engine.ApplyConfigAsync(cfg);
+    },
+    // 文件任务之间的目标目录冲突等跨任务规则（单任务的 ValidateSettings 看不到）
+    cfg => sp.GetRequiredService<ISyncProviderHost>() is Ha.Agent.Engine.ISyncProviderHostEx ex
+        ? ex.ValidateJobSet(cfg)
+        : (IReadOnlyList<string>)Array.Empty<string>()));
 builder.Services.AddSingleton<ControlServer>();
 builder.Services.AddHostedService<Ha.Agent.HaAgentService>();
 
@@ -83,6 +143,12 @@ host.Run();
 
 namespace Ha.Agent
 {
+    /// <summary>未观察 Task 异常的落盘限频状态（10s 内至多一条）。顶级语句里不能声明字段，放在这里。</summary>
+    internal static class UnobservedTaskLog
+    {
+        internal static long LastUtcTicks;
+    }
+
     /// <summary>结构化事件流的单条记录（events-YYYYMMDD.jsonl 的 JSON 行形态；字段名稳定供外部工具消费）。</summary>
     internal sealed record EventRecord(string Ts, string Level, string Message);
 
@@ -93,24 +159,53 @@ namespace Ha.Agent
         RingEventLog log,
         ClusterEngineHolder holder,
         ControlServer control,
-        Ha.Core.Support.PairingService pairing) : IHostedService
+        Ha.Core.Support.PairingService pairing,
+        Ha.Agent.Engine.ConfigSyncService? configSync) : IHostedService
     {
         private TransferServer? _transfer;
         private static readonly object LogLock = new();
         /// <summary>按天日志/events 的保留天数（LogJanitor 用）。常量防配置膨胀，需求出现再提升为配置项。</summary>
         private const int RetainDays = 14;
 
+        private static readonly object StateFailureLogGate = new();
+        private static readonly Dictionary<string, DateTime> _stateFailureLogUtc = new(StringComparer.Ordinal);
+
         public Task StartAsync(CancellationToken cancellationToken)
         {
             // 日志目录跟随配置目录（HOTHA_CONFIG_DIR 测试隔离；缺省 %ProgramData%\HotHA）
-            var cfgDir = Environment.GetEnvironmentVariable("HOTHA_CONFIG_DIR")
-                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "HotHA");
+            var cfgDir = ConfigStore.ConfigDirectory;
             var logDir = Path.Combine(cfgDir, "logs");
             Directory.CreateDirectory(logDir);
+
+            // 配置目录权限加固：升级上来的旧安装（目录对 Users 开放）在此自动收紧为仅 SYSTEM 与管理员可访问；失败只留痕，不阻断启动
+            var hardened = Ha.Core.Support.SecureDirectory.Ensure(cfgDir);
+            if (!hardened.IsClean) (hardened.HasWarnings ? (Action<string>)log.Warn : log.Info)($"配置目录权限加固：{hardened.Summary}");
+            // 加固前所有者不受信的凭据文件，内容不能照单采纳（须在上面这次读取配置之前处置）
+            foreach (var note in Ha.Core.Support.SecureDirectory.NeutralizeUntrustedContent(cfgDir, hardened.UntrustedContent, log.Error))
+                log.Error("配置目录里有不受信的凭据文件：" + note);
 
             // 日志保留期清理：按天双写此前无上限累积，慢性磁盘泄漏
             var removed = Ha.Core.Support.LogJanitor.Cleanup(logDir, RetainDays);
             if (removed > 0) log.Info($"已清理 {removed} 个超过 {RetainDays} 天的历史日志文件");
+
+            // 节点状态文件写入失败（磁盘满、配置目录只读、文件被占用）在运行期没有返回值——不落日志就完全不可见：
+            // 人工重新种子、维护模式、角色记录都会「设了没生效」。同一操作 60 秒内只留一条（磁盘满时每次保存都失败）
+            NodeStateStore.PersistenceFailure += (operation, ex) =>
+            {
+                try
+                {
+                    lock (StateFailureLogGate)
+                    {
+                        var now = DateTime.UtcNow;
+                        if (_stateFailureLogUtc.TryGetValue(operation, out var last) && now - last < TimeSpan.FromSeconds(60)) return;
+                        _stateFailureLogUtc[operation] = now;
+                    }
+                    log.Error($"节点状态文件写入失败（{operation}）：{ex.Message}——磁盘已满、配置目录只读或文件被占用。"
+                            + "这次修改在服务重启后会丢失（例如重新种子的请求、维护模式的到期时间、最新的节点角色）。"
+                            + "请检查配置目录所在磁盘的空间与权限");
+                }
+                catch { /* 日志失败不得反噬调用点 */ }
+            };
 
             log.OnAppended += (time, level, message) =>
             {
@@ -141,11 +236,16 @@ namespace Ha.Agent
                 cfg.PairingToken = null;
                 try { ConfigStore.Save(cfg); } catch { /* 回写失败不影响本次已采纳；下次启动重复采纳幂等 */ }
             }
-            // 缺陷修复（Token 击穿）：与引擎侧同源解析；新生成时给出提示（不回显 Token 本体，防日志泄密）
-            var (token, tokenCreated) = NodeStateStore.GetOrCreateToken();
+            // 缺陷修复（Token 击穿）：与引擎侧同源解析；新生成时给出提示（不回显 Token 本体，防日志泄密）。
+            // 落盘失败时只是进程内临时 Token（重启即换、双机随即失配），日志必须如实说
+            var (token, tokenCreated, tokenPersisted) = NodeStateStore.ResolveToken();
             if (tokenCreated)
-                log.Info("已生成本机集群通信 Token（随机 32 字节，持久化于配置目录 token.txt，重启保持稳定）。"
-                    + "两节点配对推荐用向导「导出对端配置」（文件自动携带 Token，对端导入即配对）；"
+                log.Info(tokenPersisted
+                    ? "已生成本机集群通信 Token（随机 32 字节，持久化于配置目录 token.txt，重启保持稳定）。"
+                    : "已生成本机集群通信 Token，但配置目录不可写、未能落盘——本 Token 只在本次运行期间有效，"
+                      + "服务重启后会换新，与另一台服务器的配对将失效；请检查配置目录的权限与磁盘空间。");
+            if (tokenCreated)
+                log.Info("两节点配对推荐用向导「导出对端配置」（文件自动携带 Token，对端导入即配对）；"
                     + "或复制 token.txt 到对端同路径 / 两节点设置相同的 HOTHA_TOKEN 环境变量");
             // Token 经 provider 按请求解析（Func 重载）：备节点向导在线加入（/pair）采纳主节点 Token 后，
             // config.save 热重载即令本服务端自然切换到新 Token，无需重启服务（引擎重启亦重读）
@@ -153,8 +253,19 @@ namespace Ha.Agent
                 () => NodeStateStore.GetOrCreateToken().Token,
                 onPeerTakeover: () => EngineCmd(holder, e => e.AcceptPeerDirectedTakeoverAsync()),
                 onPeerDemote: () => EngineCmd(holder, e => e.AcceptPeerDirectedDemoteAsync()),
-                onPair: (code, sourceIp) => GrantJoin(code, sourceIp));
+                onPair: (code, sourceIp) => GrantJoin(code, sourceIp),
+                onConfigSync: (payload, sourceIp) => configSync!.HandleIncomingAsync(payload, sourceIp),
+                // 传输服务的监听降级（强通配前缀注册失败 → 只听回环，对端将连不上本机）必须落日志，
+                // 否则此后所有跨节点功能静默失效而排障无据
+                log: log.Error,
+                // 计划内切换（DESIGN §4.3）：对端发起的让出请求在本机到达不可逆点即应答；升主请求的结果原样回传
+                onPeerSwitchover: (sessionId, budgetMs) => EngineCmd(holder, e => e.AcceptPeerSwitchoverAsync(sessionId, budgetMs)),
+                onPeerPromote: sessionId => EngineCmd(holder, e => e.AcceptPeerDirectedTakeoverAsync(sessionId)));
             _transfer.Start();
+            control.TransferLoopbackOnlyProbe = () => _transfer?.IsLoopbackOnly;
+
+            // 配置同步（P1#8）：周期自愈推送（对端离线期间的保存，对端就绪后自动收敛）
+            configSync?.Start();
 
             SyncRuntime.Configure(
                 BuildTransferClientOrNull(cfg, token),
@@ -198,8 +309,7 @@ namespace Ha.Agent
         {
             try
             {
-                var cfgDir = Environment.GetEnvironmentVariable("HOTHA_CONFIG_DIR")
-                    ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "HotHA");
+                var cfgDir = ConfigStore.ConfigDirectory;
                 var notifyPath = Path.Combine(cfgDir, "notify.json");
                 if (!File.Exists(notifyPath)) return new NotifyConfig();
                 return System.Text.Json.JsonSerializer.Deserialize<NotifyConfig>(File.ReadAllText(notifyPath),

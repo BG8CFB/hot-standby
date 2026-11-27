@@ -67,6 +67,18 @@ internal static partial class SeedBackup
         return result.Count > 0 ? result : null;
     }
 
+    /// <summary>清单记录的数据库名（db= 行）；没有清单或没有该行返回空串。平铺文件归属判定用它。</summary>
+    public static string ManifestDatabase(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        foreach (var rawLine in text!.Split('\n'))
+        {
+            var line = rawLine.Trim('\r', ' ');
+            if (line.StartsWith("db=", StringComparison.Ordinal)) return line[3..];
+        }
+        return "";
+    }
+
     /// <summary>本地分片与清单完全吻合（齐全且大小一致）才可复用续传；任一不符返回 false（走重新备份）。</summary>
     public static bool LocalStripesMatch(string dir, IReadOnlyList<StripeInfo> stripes)
     {

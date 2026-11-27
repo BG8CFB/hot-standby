@@ -1,359 +1,54 @@
 <Window x:Class="Ha.Gui.Dialogs.WizardWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="HotHA 集群配置向导" Height="660" Width="960" MinWidth="860" MinHeight="600"
+        xmlns:ctl="clr-namespace:Ha.Gui.Controls"
+        Title="配置集群" Width="880" Height="600" MinWidth="800" MinHeight="560"
         WindowStartupLocation="CenterOwner" ResizeMode="CanResize" ShowInTaskbar="False">
+    <!-- 配置集群向导的骨架（规格 1/2 §4.0）：左侧 200 宽步骤栏始终列出全部步骤，右侧内容区，底部 64 高按钮栏。
+         各步骤页在 Wizard/ 下，一步一个 UserControl，由本窗口导航。 -->
     <Grid>
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="216"/>
-            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="200" />
+            <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
-        <!-- 左步骤栏（只列到当前步，已完成打勾、当前高亮） -->
-        <Border Grid.Column="0" Background="{StaticResource BrushBg}" BorderBrush="{StaticResource BrushLine}" BorderThickness="0,0,1,0">
-            <StackPanel Margin="14,16,10,10">
-                <TextBlock Text="配置步骤" FontWeight="Bold" FontSize="13" Foreground="{StaticResource BrushText}" Margin="2,0,0,12"/>
-                <StackPanel x:Name="StepList"/>
+        <Border Grid.Column="0" BorderBrush="{StaticResource BrushLine}" BorderThickness="0,0,1,0">
+            <StackPanel Margin="16,20,12,12">
+                <TextBlock Text="配置步骤" FontSize="{StaticResource FsCaption}" Foreground="{StaticResource BrushTextSecondary}" Margin="4,0,0,12" />
+                <StackPanel x:Name="StepRail" />
             </StackPanel>
         </Border>
 
-        <!-- 右内容区 -->
-        <Grid Grid.Column="1" Margin="22,16,22,14">
+        <Grid Grid.Column="1" Background="{StaticResource BrushCard}">
             <Grid.RowDefinitions>
-                <RowDefinition Height="*"/>
-                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="64" />
             </Grid.RowDefinitions>
 
-            <Grid Grid.Row="0" x:Name="ContentHost">
-                <!-- ====== 1 欢迎 ====== -->
-                <StackPanel x:Name="PgWelcome" Visibility="Visible">
-                    <TextBlock Text="欢迎使用 HotHA 集群配置向导" Style="{StaticResource H1}" Margin="0,0,0,8"/>
-                    <TextBlock Style="{StaticResource TxtMuted}" TextWrapping="Wrap" Margin="0,0,0,18"
-                               Text="本向导将引导您完成双机热备集群的初始配置：环境检查、节点角色、心跳网络、虚拟 IP、数据同步任务、切换策略，最后自动保存配置并启动集群引擎。"/>
-                    <Border Style="{StaticResource Card}" Padding="16,12" Margin="0,0,0,14">
-                        <StackPanel>
-                            <TextBlock Style="{StaticResource H2}" Text="推荐流程（行业「一端创建、一端加入」范式）" Margin="0,0,0,8"/>
-                            <TextBlock Style="{StaticResource Txt}" TextWrapping="Wrap" Margin="0,0,0,4"
-                                       Text="① 先在业务正在运行的那台机器（主节点）完成本向导，最后会显示一次性配对码；"/>
-                            <TextBlock Style="{StaticResource Txt}" TextWrapping="Wrap" Margin="0,0,0,4"
-                                       Text="② 再到另一台机器打开本向导，角色一步选「加入现有集群」，填入主节点 IP 与配对码即可；"/>
-                            <TextBlock Style="{StaticResource Txt}" TextWrapping="Wrap"
-                                       Text="③ 心跳、虚拟 IP、同步任务、集群 Token 全部自动对齐，无需手工同步任何文件。"/>
-                        </StackPanel>
-                    </Border>
-                    <Border Background="{StaticResource BrushWarnLight}" CornerRadius="8" Padding="14,10">
-                        <TextBlock FontSize="12.5" Foreground="#8A5A00" TextWrapping="Wrap"
-                                   Text="💡 两台机器都要安装 HotHA（同一安装包）。本向导可随时取消，未保存前不会改动现有配置。"/>
-                    </Border>
-                </StackPanel>
+            <!-- 编辑模式提示条：已有配置时说明已带入当前值 -->
+            <Border x:Name="EditBanner" Background="{StaticResource BrushPrimaryLight}" Padding="24,0" MinHeight="32" Visibility="Collapsed">
+                <DockPanel VerticalAlignment="Center">
+                    <ctl:StatusIcon DockPanel.Dock="Left" Tone="Primary" Glyph="Info" Diameter="16" VerticalAlignment="Top" Margin="0,1,0,0" />
+                    <TextBlock x:Name="EditBannerText" FontSize="{StaticResource FsBody}" Foreground="{StaticResource BrushText}"
+                               TextWrapping="Wrap" Margin="8,0,0,0" />
+                </DockPanel>
+            </Border>
 
-                <!-- ====== 环境预检 ====== -->
-                <StackPanel x:Name="PgPreflight" Visibility="Collapsed">
-                    <TextBlock Text="环境预检" Style="{StaticResource H1}" Margin="0,0,0,6"/>
-                    <TextBlock Text="点击「开始检查」逐项核对本机是否满足双机热备运行条件；红叉项会阻断下一步。" Style="{StaticResource TxtMuted}" TextWrapping="Wrap" Margin="0,0,0,14"/>
-                    <Button x:Name="BtnPreflight" Content="开始检查(_C)" Click="BtnPreflight_Click" Style="{StaticResource BtnPrimary}" HorizontalAlignment="Left" Margin="0,0,0,14"/>
-                    <ListBox x:Name="PreflightList" MinHeight="220" FontSize="13"/>
-                    <TextBlock x:Name="PreflightSummary" Text="" FontSize="13" Margin="0,10,0,0" TextWrapping="Wrap"/>
-                </StackPanel>
+            <ContentPresenter x:Name="PageHost" Grid.Row="1" Margin="24,12,24,8" />
 
-                <!-- ====== 角色选择 ====== -->
-                <StackPanel x:Name="PgRole" Visibility="Collapsed">
-                    <TextBlock Text="这台机器在集群中扮演什么角色？" Style="{StaticResource H1}" Margin="0,0,0,6"/>
-                    <TextBlock Text="推荐流程：先在主节点（业务正在跑的那台）完成向导，拿到配对码；再回到本机选「加入现有集群」。" Style="{StaticResource TxtMuted}" TextWrapping="Wrap" Margin="0,0,0,20"/>
-                    <UniformGrid Columns="3">
-                        <Button x:Name="RolePrimary" Click="Role_Click" Tag="Primary" Cursor="Hand" Margin="0,0,10,0">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border x:Name="bd" Background="White" CornerRadius="12" BorderThickness="2"
-                                            BorderBrush="{StaticResource BrushLine}" Padding="18,20" Margin="0,0,10,0">
-                                        <StackPanel HorizontalAlignment="Center">
-                                            <TextBlock Text="👑" FontSize="40" HorizontalAlignment="Center"/>
-                                            <TextBlock Text="本机做主节点" FontSize="17" FontWeight="Bold" Foreground="{StaticResource BrushText}"
-                                                       HorizontalAlignment="Center" Margin="0,10,0,0"/>
-                                            <TextBlock Text="当前业务跑在本机，另一台做备" FontSize="12" Foreground="{StaticResource BrushMuted}"
-                                                       HorizontalAlignment="Center" Margin="0,6,0,0" TextWrapping="Wrap"/>
-                                        </StackPanel>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource BrushPrimary}"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                        </Button>
-                        <Button x:Name="RoleStandby" Click="Role_Click" Tag="Standby" Cursor="Hand" Margin="0,0,10,0">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border x:Name="bd" Background="White" CornerRadius="12" BorderThickness="2"
-                                            BorderBrush="{StaticResource BrushLine}" Padding="18,20" Margin="0,0,10,0">
-                                        <StackPanel HorizontalAlignment="Center">
-                                            <TextBlock Text="🛡" FontSize="40" HorizontalAlignment="Center"/>
-                                            <TextBlock Text="本机做备节点" FontSize="17" FontWeight="Bold" Foreground="{StaticResource BrushText}"
-                                                       HorizontalAlignment="Center" Margin="0,10,0,0"/>
-                                            <TextBlock Text="业务在对端，本机待命同步" FontSize="12" Foreground="{StaticResource BrushMuted}"
-                                                       HorizontalAlignment="Center" Margin="0,6,0,0" TextWrapping="Wrap"/>
-                                        </StackPanel>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource BrushPrimary}"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                        </Button>
-                        <Button x:Name="RoleJoin" Click="Role_Click" Tag="Join" Cursor="Hand">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border x:Name="bd" Background="White" CornerRadius="12" BorderThickness="2"
-                                            BorderBrush="{StaticResource BrushLine}" Padding="18,20">
-                                        <StackPanel HorizontalAlignment="Center">
-                                            <TextBlock Text="🔗" FontSize="40" HorizontalAlignment="Center"/>
-                                            <TextBlock Text="加入现有集群" FontSize="17" FontWeight="Bold" Foreground="{StaticResource BrushText}"
-                                                       HorizontalAlignment="Center" Margin="0,10,0,0"/>
-                                            <TextBlock Text="主节点已配置完成，本机凭配对码加入" FontSize="12" Foreground="{StaticResource BrushMuted}"
-                                                       HorizontalAlignment="Center" Margin="0,6,0,0" TextWrapping="Wrap"/>
-                                        </StackPanel>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource BrushPrimary}"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                        </Button>
-                    </UniformGrid>
-                    <Border Background="{StaticResource BrushWarnLight}" CornerRadius="8" Padding="14,10" Margin="0,22,0,0">
-                        <TextBlock Text="💡 提示：不确定选哪个？正在对外提供数据库/网站服务的那台 = 主节点；另一台直接选「加入现有集群」最省事。" FontSize="12.5"
-                                   Foreground="#8A5A00" TextWrapping="Wrap"/>
-                    </Border>
-                </StackPanel>
-
-                <!-- ====== 本机网络（创建模式） ====== -->
-                <StackPanel x:Name="PgNet" Visibility="Collapsed">
-                    <TextBlock Text="本机网络设置" Style="{StaticResource H1}" Margin="0,0,0,4"/>
-                    <TextBlock Text="已自动探测本机 IP 并填好默认值，通常直接点「下一步」即可。创建向导只配置本机——对端机器稍后凭配对码加入，其地址在加入时自动获取，本机无需填写。" Style="{StaticResource TxtMuted}" Margin="0,0,0,18" TextWrapping="Wrap"/>
-
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-
-                        <StackPanel Grid.Column="0" Margin="0,0,14,0">
-                            <TextBlock Text="本机心跳 IP（自动探测）" Style="{StaticResource Lbl}"/>
-                            <ComboBox x:Name="CbLocalIp" Style="{StaticResource CbIn}"
-                                      SelectionChanged="CbLocalIp_Changed"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="1" Margin="0,0,14,0">
-                            <TextBlock Text="心跳端口" Style="{StaticResource Lbl}"/>
-                            <TextBox x:Name="TbHeartbeatPort" Style="{StaticResource TbIn}" Text="5390"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="2">
-                            <TextBlock Text="见证地址（默认网关，防脑裂）" Style="{StaticResource Lbl}"/>
-                            <TextBox x:Name="TbWitness" Style="{StaticResource TbIn}"/>
-                        </StackPanel>
-                    </Grid>
-
-                    <Border Background="{StaticResource BrushWarnLight}" CornerRadius="8" Padding="14,10" Margin="0,20,0,0">
-                        <TextBlock Text="心跳端口两台机器必须一致（对端加入时沿用本值）；见证地址建议用默认网关，两台都能 ping 通才可靠。" FontSize="12.5"
-                                   Foreground="#8A5A00" TextWrapping="Wrap"/>
-                    </Border>
-                </StackPanel>
-
-                <!-- ====== 加入集群（Join 模式） ====== -->
-                <StackPanel x:Name="PgJoinNet" Visibility="Collapsed">
-                    <TextBlock Text="加入现有集群" Style="{StaticResource H1}" Margin="0,0,0,6"/>
-                    <TextBlock Text="填主节点（已跑完向导那台）的地址与它向导完成时显示的配对码，点「连接并获取配置」。心跳、VIP、同步任务等配置将自动从主节点同步过来。" Style="{StaticResource TxtMuted}" TextWrapping="Wrap" Margin="0,0,0,18"/>
-
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-
-                        <StackPanel Grid.Column="0" Margin="0,0,14,0">
-                            <TextBlock Text="主节点 IP" Style="{StaticResource Lbl}"/>
-                            <TextBox x:Name="TbJoinPeerIp" Style="{StaticResource TbIn}"
-                                     TextChanged="TbJoinCode_Changed"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="1" Margin="0,0,14,0">
-                            <TextBlock Text="传输端口" Style="{StaticResource Lbl}"/>
-                            <TextBox x:Name="TbJoinPort" Style="{StaticResource TbIn}" Text="5391"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="2">
-                            <TextBlock Text="配对码（主节点向导完成时显示）" Style="{StaticResource Lbl}"/>
-                            <TextBox x:Name="TbJoinCode" Style="{StaticResource TbIn}"
-                                     TextChanged="TbJoinCode_Changed"/>
-                        </StackPanel>
-                    </Grid>
-
-                    <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
-                        <Button x:Name="BtnJoin" Style="{StaticResource BtnPrimary}" Content="连接并获取配置(_N)" Click="BtnJoin_Click"/>
-                    </StackPanel>
-                    <TextBlock x:Name="JoinResult" Text="" FontSize="12.5" Foreground="{StaticResource BrushMuted}"
-                               Margin="0,10,0,0" TextWrapping="Wrap"/>
-
-                    <Border Background="{StaticResource BrushWarnLight}" CornerRadius="8" Padding="14,10" Margin="0,20,0,0">
-                        <TextBlock Text="配对码特性：一次性（用后即废）、30 分钟内有效、输错 5 次作废——过期请到主节点向导完成页重新生成。本机 Token 将自动与主节点对齐，无需手工拷贝。" FontSize="12.5"
-                                   Foreground="#8A5A00" TextWrapping="Wrap"/>
-                    </Border>
-                </StackPanel>
-
-                <!-- ====== 虚拟 IP ====== -->
-                <StackPanel x:Name="PgVip" Visibility="Collapsed">
-                    <TextBlock Text="虚拟 IP（VIP）设置" Style="{StaticResource H1}" Margin="0,0,0,4"/>
-                    <TextBlock Text="客户端以后统一访问这个 IP，切换时它自动漂移，业务无感。" Style="{StaticResource TxtMuted}" Margin="0,0,0,18"/>
-
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="2*"/>
-                            <ColumnDefinition Width="14"/>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="14"/>
-                            <ColumnDefinition Width="2*"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0">
-                            <TextBlock Text="虚拟 IP" Style="{StaticResource Lbl}"/>
-                            <TextBox x:Name="TbVip" Style="{StaticResource TbIn}" TextChanged="TbVip_Changed"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="2">
-                            <TextBlock Text="子网掩码位数" Style="{StaticResource Lbl}"/>
-                            <TextBox x:Name="TbVipPrefix" Style="{StaticResource TbIn}" Text="24"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="4">
-                            <TextBlock Text="绑定网卡（自动选择）" Style="{StaticResource Lbl}"/>
-                            <ComboBox x:Name="CbVipAdapter" Style="{StaticResource CbIn}"/>
-                        </StackPanel>
-                    </Grid>
-
-                    <StackPanel Orientation="Horizontal" Margin="0,18,0,0">
-                        <Button x:Name="BtnCheckVip" Style="{StaticResource BtnOutline}" Content="检查 VIP 未被占用(_K)"
-                                Click="BtnCheckVip_Click"/>
-                        <TextBlock x:Name="VipCheckResult" Text="" FontSize="12.5" VerticalAlignment="Center" Margin="10,0,0,0" TextWrapping="Wrap"/>
-                    </StackPanel>
-
-                    <Border Background="{StaticResource BrushWarnLight}" CornerRadius="8" Padding="14,10" Margin="0,20,0,0">
-                        <TextBlock Text="⚠ 要求：VIP 必须未被占用（ping 不通才说明没人用）。VIP 要与本机 IP 同网段，且两台机器用同一个 VIP。" FontSize="12.5"
-                                   Foreground="#8A5A00" TextWrapping="Wrap"/>
-                    </Border>
-                </StackPanel>
-
-                <!-- ====== 同步任务 ====== -->
-                <StackPanel x:Name="PgJobs" Visibility="Collapsed">
-                    <TextBlock Text="数据同步任务" Style="{StaticResource H1}" Margin="0,0,0,4"/>
-                    <TextBlock Text="需要保护的数据（数据库或目录）。可先跳过，稍后在「应用服务 ▸ 创建」中补充。" Style="{StaticResource TxtMuted}" Margin="0,0,0,14"/>
-
-                    <ListView x:Name="JobList" Style="{StaticResource LvPlain}" Height="200"
-                              ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                              SelectionMode="Single">
-                        <ListView.View>
-                            <GridView>
-                                <GridViewColumn Header="名称" Width="200" DisplayMemberBinding="{Binding Name}"/>
-                                <GridViewColumn Header="类型" Width="100" DisplayMemberBinding="{Binding KindText}"/>
-                                <GridViewColumn Header="明细" Width="360">
-                                    <GridViewColumn.CellTemplate>
-                                        <DataTemplate>
-                                            <TextBlock Text="{Binding Detail}" Foreground="{StaticResource BrushMuted}"
-                                                       TextTrimming="CharacterEllipsis"/>
-                                        </DataTemplate>
-                                    </GridViewColumn.CellTemplate>
-                                </GridViewColumn>
-                            </GridView>
-                        </ListView.View>
-                    </ListView>
-
-                    <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
-                        <Button Style="{StaticResource BtnPrimary}" Content="＋ 添加任务" Click="BtnAddJob_Click" Margin="0,0,8,0"/>
-                        <Button Style="{StaticResource BtnOutline}" Content="－ 移除所选" Click="BtnRemoveJob_Click"/>
-                        <Button x:Name="BtnScanDb" Style="{StaticResource BtnOutline}" Content="⟳ 自动扫描数据库实例" Click="BtnScanDb_Click" Margin="12,0,0,0"/>
-                    </StackPanel>
-                    <TextBlock x:Name="DbScanResult" Text="" FontSize="12" Foreground="{StaticResource BrushMuted}" Margin="0,8,0,0" TextWrapping="Wrap"/>
-
-                    <StackPanel x:Name="DbInstancePanel" Orientation="Horizontal" Margin="0,10,0,0" Visibility="Collapsed">
-                        <ComboBox x:Name="CbDbInstance" Style="{StaticResource CbIn}" Width="380" SelectedIndex="0"/>
-                        <Button x:Name="BtnAddScannedJob" Style="{StaticResource BtnPrimary}" Content="按所选实例添加任务"
-                                Click="BtnAddScannedJob_Click" Margin="12,0,0,0"/>
-                    </StackPanel>
-                </StackPanel>
-
-                <!-- ====== 策略与受控服务 ====== -->
-                <StackPanel x:Name="PgPolicy" Visibility="Collapsed">
-                    <TextBlock Text="受控服务与切换策略" Style="{StaticResource H1}" Margin="0,0,0,4"/>
-                    <TextBlock Text="受控服务 = 随主备切换自动启停的业务 Windows 服务（顺序 = 启动依赖顺序）；策略 = 主机恢复后是否自动切回。" Style="{StaticResource TxtMuted}" TextWrapping="Wrap" Margin="0,0,0,14"/>
-
-                    <TextBlock Text="受控服务（可留空，之后也可在「服务器属性 ▸ 资源监控」编辑）" Style="{StaticResource Lbl}"/>
-                    <TextBox x:Name="TbGuardedServices" Style="{StaticResource TbIn}"
-                             Text="" Margin="0,0,0,4"/>
-                    <TextBlock Text="多个服务用英文逗号分隔，按启动顺序排列。示例：MyApp.Web, MyApp.Worker" Style="{StaticResource TxtMuted}" FontSize="12" Margin="0,0,0,14"/>
-
-                    <TextBlock Text="回切策略（主机恢复后）" Style="{StaticResource Lbl}"/>
-                    <ComboBox x:Name="CbFailback" Style="{StaticResource CbIn}" SelectedIndex="0" Margin="0,0,0,4">
-                        <ComboBoxItem Content="手动回切（推荐）——原主机恢复后保持备机服务，人工确认后切换"/>
-                        <ComboBoxItem Content="自动回切——原主机恢复且数据追平后自动切回（业务会再中断一次）"/>
-                    </ComboBox>
-                    <TextBlock Text="默认手动：稳妥不折腾。自动模式要求数据完全追平并持续 5 分钟才切回。" Style="{StaticResource TxtMuted}" FontSize="12" Margin="0,0,0,0" TextWrapping="Wrap"/>
-                </StackPanel>
-
-                <!-- ====== 配置详细信息 + 执行流水（创建模式末页） ====== -->
-                <Grid x:Name="PgSummary" Visibility="Collapsed">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="*"/>
-                    </Grid.RowDefinitions>
-                    <StackPanel Grid.Row="0">
-                        <TextBlock Text="配置详细信息" Style="{StaticResource H1}" Margin="0,0,0,8"/>
-                        <Border Background="{StaticResource BrushBg}" CornerRadius="8" Padding="16,12">
-                            <TextBlock x:Name="SummaryText" FontSize="13" LineHeight="24"
-                                       Foreground="{StaticResource BrushText}" TextWrapping="Wrap"/>
-                        </Border>
-                        <TextBlock Text="点「完成」开始执行配置并启动集群引擎。" Style="{StaticResource TxtMuted}" FontSize="12" Margin="0,12,0,0"/>
-                    </StackPanel>
-                    <TextBlock Grid.Row="1" Text="执行进度" Style="{StaticResource Lbl}" Margin="0,12,0,4"/>
-                    <TextBox x:Name="ExecLog" Grid.Row="2" IsReadOnly="True" FontFamily="Consolas" FontSize="12.5"
-                             Background="{StaticResource BrushBg}" BorderBrush="{StaticResource BrushLine}"
-                             VerticalScrollBarVisibility="Auto" TextWrapping="NoWrap" Text=""/>
-                </Grid>
-
-                <!-- ====== 确认并完成（Join 模式末页，同样带执行流水） ====== -->
-                <Grid x:Name="PgJoinConfirm" Visibility="Collapsed">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="*"/>
-                    </Grid.RowDefinitions>
-                    <StackPanel Grid.Row="0">
-                        <TextBlock Text="确认并完成加入" Style="{StaticResource H1}" Margin="0,0,0,6"/>
-                        <TextBlock Text="以下配置从主节点自动同步（本机为镜像反演：主备互换）。点「完成」即保存、启动引擎并等待心跳互通。" Style="{StaticResource TxtMuted}" TextWrapping="Wrap" Margin="0,0,0,12"/>
-                        <Border Background="{StaticResource BrushBg}" CornerRadius="8" Padding="16,10" MaxHeight="240">
-                            <TextBlock x:Name="JoinConfirmText" FontSize="13" LineHeight="24"
-                                       Foreground="{StaticResource BrushText}" TextWrapping="Wrap"/>
-                        </Border>
-                    </StackPanel>
-                    <TextBox x:Name="JoinExecLog" Grid.Row="1" IsReadOnly="True" FontFamily="Consolas" FontSize="12.5"
-                             Background="{StaticResource BrushBg}" BorderBrush="{StaticResource BrushLine}"
-                             VerticalScrollBarVisibility="Auto" TextWrapping="NoWrap" Text="" Margin="0,12,0,0"/>
-                </Grid>
-            </Grid>
-
-            <!-- 底部按钮（上一步(P)/下一步(N)/完成(F)/取消(C)） -->
-            <Border Grid.Row="1" BorderBrush="{StaticResource BrushLine}" BorderThickness="0,1,0,0" Padding="0,12,0,0" Margin="0,14,0,0">
+            <Border Grid.Row="2" BorderBrush="{StaticResource BrushLine}" BorderThickness="0,1,0,0" Padding="20,0">
                 <Grid>
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <TextBlock x:Name="BottomHint" Grid.Column="0" Text="" FontSize="12.5" Foreground="{StaticResource BrushWarn}"
-                               VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,16,0"/>
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
-                        <Button x:Name="BtnPrev" Style="{StaticResource BtnOutline}" Content="上一步(_P)" Click="BtnPrev_Click" Margin="0,0,8,0" MinWidth="88"/>
-                        <Button x:Name="BtnNext" Style="{StaticResource BtnPrimary}" Content="下一步(_N)" Click="BtnNext_Click" Margin="0,0,8,0" MinWidth="88"/>
-                        <Button x:Name="BtnFinish" Style="{StaticResource BtnPrimary}" Content="完成(_F)" Click="BtnFinish_Click" Margin="0,0,8,0" MinWidth="88" Visibility="Collapsed"/>
-                        <Button x:Name="BtnCancel" Style="{StaticResource BtnGhost}" Content="取消(_C)" Click="BtnCancel_Click" MinWidth="88"/>
+                    <TextBlock x:Name="FooterHint" FontSize="{StaticResource FsBody}" Foreground="{StaticResource BrushTextSecondary}"
+                               VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,16,0" />
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <ctl:CommandButton x:Name="BtnPrev" Style="{StaticResource BtnSecondary}" Content="上一步" Click="BtnPrev_Click" Margin="0,0,8,0" />
+                        <Button x:Name="BtnCancel" Style="{StaticResource BtnGhost}" Content="取消" IsCancel="True" Click="BtnCancel_Click" Margin="0,0,8,0" />
+                        <Button x:Name="BtnPrimary" Style="{StaticResource BtnPrimary}" Content="下一步" IsDefault="True" Click="BtnPrimary_Click" MinWidth="100" />
                     </StackPanel>
                 </Grid>
             </Border>

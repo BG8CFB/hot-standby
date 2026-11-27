@@ -20,6 +20,7 @@ public class ManualOpsTests : IDisposable
     private const int PortA = 25470;
     private const int PortB = 25471;
     private readonly string _cfgDir = Path.Combine(Path.GetTempPath(), "hotha-manual-ops-" + Guid.NewGuid().ToString("N")[..8]);
+    private readonly string? _oldDir = Environment.GetEnvironmentVariable("HOTHA_CONFIG_DIR"); // Dispose 时原样恢复，不得置 null（见 TestEnv）
 
     public ManualOpsTests()
     {
@@ -29,7 +30,7 @@ public class ManualOpsTests : IDisposable
 
     public void Dispose()
     {
-        Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", null);
+        Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", _oldDir);
         try { Directory.Delete(_cfgDir, true); } catch { /* 清理尽力而为 */ }
     }
 
@@ -209,7 +210,7 @@ public class ManualOpsTests : IDisposable
         public IReadOnlyList<ReplicaLagState> GetReplicaLags() => Array.Empty<ReplicaLagState>();
         public Task PauseAllAsync() => Task.CompletedTask;
         public Task ResumeAllAsync(NodeRole role) => Task.CompletedTask;
-        public Task ReconcileAsync(ClusterConfig cfg, NodeRole role) { Calls.Enqueue($"Reconcile:{role}"); return Task.CompletedTask; }
+        public Task ReconcileAsync(ClusterConfig cfg, NodeRole role, bool peerOnline) { Calls.Enqueue($"Reconcile:{role}"); return Task.CompletedTask; }
         public bool IsBuilt => true;
         public Task<bool> WaitBuiltAsync(TimeSpan timeout) => Task.FromResult(true);
         public Task StopAllAsync() => Task.CompletedTask;

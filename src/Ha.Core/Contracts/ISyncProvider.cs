@@ -104,3 +104,61 @@ public interface IReplicaLagProbe
 {
     Task<(TimeSpan? Lag, string? BlockReason)> GetReplicaLagAsync(SyncJobDefinition job, CancellationToken ct);
 }
+
+/// <summary>
+/// 计划内切换钩子（引擎在「静默 → 排空」阶段调用，只在当前主机上执行）。
+/// 语义：让本机不再产生新的业务变更，并把截至当前的全部变更送到对端、确认对端已应用，
+/// 使切换时刻不存在「旧主有、新主没有」的数据（RPO=0）。
+/// 三个方法都必须幂等、可被 CancellationToken 打断，且在 .NET Framework 4.8 上可用。
+/// 未实现本接口的 Provider 视为「无需静默」——引擎会在事件日志里注明该任务不支持排空。
+/// </summary>
+public interface IPlannedSwitchoverHook
+{
+    /// <summary>冻结本机写入（如数据库置只读、文件任务进入只记录不发送态）。返回 null=成功；否则为人可读的失败原因。</summary>
+    Task<string?> FreezeWritesAsync(SyncJobDefinition job, CancellationToken ct);
+
+    /// <summary>排空：把截至当前的本机变更全部送达对端并确认已应用。budget 内完成返回 null；
+    /// 超预算或失败返回未排空原因（中文，含还差多少）。</summary>
+    Task<string?> DrainToPeerAsync(SyncJobDefinition job, TimeSpan budget, CancellationToken ct);
+
+    /// <summary>解除冻结（切换中止回滚、或排空后被要求恢复时调用）。返回 null=成功；否则为人可读的失败原因。</summary>
+    Task<string?> UnfreezeWritesAsync(SyncJobDefinition job, CancellationToken ct);
+}
+
+/// <summary>
+/// 可选能力：人工「完全镜像」（job.resync）。与 InitialSyncAsync 的区别在于它会清除目标端
+/// 来历不明的条目（周期比对按保护规则不动它们）——只有用户明确发起完全镜像时才这样做。
+/// 返回 null=已执行；否则为原因。引擎的 ResyncJobAsync 优先调用本能力，未实现者回退到「置待重种子 + reconcile」。
+/// </summary>
+public interface IManualResync
+{
+    Task<string?> FullMirrorAsync(SyncJobDefinition job, CancellationToken ct);
+}
+
+/// <summary>
+/// 可选能力：人工「校验」用的双向差异报告（只读不动数据）——权威侧缺失 / 被动侧多余或更新 / 其余待同步。
+/// 返回 null=检测不可用（通道未就绪 / 任务未运行 / 任一侧清单不完整）；空清单=无差异。
+/// 与 ISwitchDivergenceProbe（回切门控用的单向「被动侧多余/更新」）不同：备机缺文件时后者会显示通过。
+/// </summary>
+public interface IVerifyDifferences
+{
+    Task<IReadOnlyList<string>?> GetVerifyDifferencesAsync(SyncJobDefinition job, CancellationToken ct);
+}
+
+/// <summary>
+/// 可选能力：Provider 级的跨任务联合校验——单任务的 ValidateSettings 看不到任务之间的冲突
+/// （如两个文件任务目标目录重叠而源目录不同，会互相删掉对方推送的文件）。配置保存与对端配置采纳时调用。
+/// </summary>
+public interface IJobSetValidator
+{
+    IReadOnlyList<string> ValidateJobSet(IEnumerable<SyncJobDefinition> jobs);
+}
+
+/// <summary>
+/// 可选能力：备机侧的安全收敛。配置校验不过的任务不会被启动（契约禁止 ValidateSettings 写状态），其数据库
+/// 实例可能仍是可写的——引擎在「备机角色 ∧ 校验失败」时调用本入口，由 Provider 把实例收敛为只读等安全态。
+/// </summary>
+public interface IStandbySafeState
+{
+    Task EnterStandbySafeStateAsync(SyncJobDefinition job, CancellationToken ct);
+}

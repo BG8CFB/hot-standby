@@ -1,10 +1,13 @@
 ﻿# HotHA 回切策略 E2E（M3 验收件）
 # 场景链：A 主 → 杀 A → B 接管 → A 复活（在任者优先=备）→ Manual 不自动回切
 #         → 改 Auto 策略+短门控 → config.save 热加载 → B 自动倒换回 A → A 重新为主
-# 用法：powershell -ExecutionPolicy Bypass -File build\e2e-failback-test.ps1
+# 用法：powershell -ExecutionPolicy Bypass -File build\e2e-failback-test.ps1 [-Force]（-Force：本机装有真实 HotHA 产品/配置时仍然运行，默认拒跑）
 
+param([switch]$Force)
 $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'host-guard.ps1')   # 宿主机保护：本机装有真实 HotHA 产品/配置时默认拒跑（-Force 才继续）
+Assert-HotHaE2EHost -Force:$Force
 $binDir = Join-Path $root 'dist\agent'
 $e2e = Join-Path $env:TEMP ("hotha-fb-" + [guid]::NewGuid().ToString('N').Substring(0,8))
 $dirA = Join-Path $e2e 'A'; $dirB = Join-Path $e2e 'B'

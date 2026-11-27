@@ -1,0 +1,90 @@
+<w:WizardPage x:Class="Ha.Gui.Wizard.HeartbeatStep"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:Ha.Gui.Controls"
+             xmlns:w="clr-namespace:Ha.Gui.Wizard">
+    <!-- 向导第 ③ 步（创建支）：心跳网络。心跳地址只列已连接的网卡；见证地址默认取所选网卡的网关；
+         对端心跳地址选填，填了可以「测试连通」（GUI-DECISIONS §2.2）。错误贴着字段显示，文字在字段宽度内折行。 -->
+    <w:WizardPage.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Wizard/WizardStyles.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Icons.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </w:WizardPage.Resources>
+
+    <StackPanel>
+        <w:PageHeader Title="选择用来做心跳的网卡"
+                      Description="两台服务器通过这个地址互相探测是否在线。请选插着网线、能和对端互通的那块网卡。" />
+
+        <Grid Margin="0,16,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="1.5*" />
+                <ColumnDefinition Width="24" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Grid.Column="0">
+                <TextBlock Text="心跳地址" Style="{StaticResource FieldLabel}" />
+                <ComboBox x:Name="CbHeartbeat" Style="{StaticResource CbFlat}" SelectionChanged="CbHeartbeat_Changed" />
+                <TextBlock x:Name="HeartbeatStatus" Style="{StaticResource FieldHelp}" />
+                <w:FieldHint x:Name="HeartbeatError" Target="{Binding ElementName=CbHeartbeat}" />
+            </StackPanel>
+            <StackPanel Grid.Column="2">
+                <TextBlock Text="心跳端口" Style="{StaticResource FieldLabel}" />
+                <TextBox x:Name="TbHeartbeatPort" Style="{StaticResource InputBox}" Text="5390" MaxLength="5"
+                         TextChanged="TbHeartbeatPort_Changed" LostFocus="Field_LostFocus" />
+                <TextBlock Style="{StaticResource FieldHelp}" Text="两台服务器必须相同" />
+                <w:FieldHint x:Name="PortError" Target="{Binding ElementName=TbHeartbeatPort}" />
+            </StackPanel>
+        </Grid>
+
+        <Grid Margin="0,8,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="1.5*" />
+                <ColumnDefinition Width="24" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0">
+                <TextBlock Text="见证地址（可选）" Style="{StaticResource FieldLabel}" />
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="8" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBox x:Name="TbWitness" Style="{StaticResource InputBox}" TextChanged="TbWitness_Changed" LostFocus="Field_LostFocus" />
+                    <ctl:CommandButton x:Name="BtnTestWitness" Grid.Column="2" Style="{StaticResource BtnInline}" Content="测试" Click="BtnTestWitness_Click" />
+                </Grid>
+                <w:FieldHint x:Name="WitnessError" Target="{Binding ElementName=TbWitness}" Margin="0,4,0,0" />
+                <w:InlineResult x:Name="WitnessResult" />
+            </StackPanel>
+        </Grid>
+
+        <Grid Margin="0,8,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="1.5*" />
+                <ColumnDefinition Width="24" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0">
+                <TextBlock Text="对端心跳地址（可选）" Style="{StaticResource FieldLabel}" />
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="8" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBox x:Name="TbPeer" Style="{StaticResource InputBox}" TextChanged="TbPeer_Changed" LostFocus="Field_LostFocus" />
+                    <ctl:CommandButton x:Name="BtnTestPeer" Grid.Column="2" Style="{StaticResource BtnInline}" Content="测试连通" Click="BtnTestPeer_Click" />
+                </Grid>
+                <w:FieldHint x:Name="PeerError" Target="{Binding ElementName=TbPeer}" Margin="0,4,0,0" />
+                <w:InlineResult x:Name="PeerResult" />
+            </StackPanel>
+        </Grid>
+
+        <TextBlock Style="{StaticResource FieldHelp}" Margin="0,16,0,0"
+                   Text="需要第二条心跳链路时，配置完成后到「设置 › 心跳与网络」里添加。" />
+    </StackPanel>
+</w:WizardPage>

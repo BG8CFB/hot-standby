@@ -95,6 +95,23 @@ public class EventHookRunnerTests : IDisposable
         Assert.True(File.Exists(Marker), "首个命令应在重入保护下正常完成");
     }
 
+    /// <summary>TimeoutSec 超过 Task.Delay 的合法上限（net48 约 24.8 天、net10 约 49.7 天）时钩子不得失管：
+    /// 超时须截断到合法范围，进程照常被等待到退出并留痕（AGT-26）。ping -n 3 约 2 秒后自然退出。</summary>
+    [Fact]
+    public async Task 超大超时秒数_截断后钩子仍被等待到结束()
+    {
+        var log = new RingEventLog();
+        var runner = new EventHookRunner(log);
+        runner.Fire(new[] { Hook(EventTriggers.Takeover, "ping -n 3 127.0.0.1", timeoutSec: int.MaxValue) },
+            EventTriggers.Takeover, "NODE-A", "Standby", "测试");
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(20);
+        while (DateTime.UtcNow < deadline
+               && !log.Snapshot().Any(e => e.Message.Contains("已执行") || e.Message.Contains("异常")))
+            await Task.Delay(100);
+        Assert.Contains(log.Snapshot(), e => e.Message.Contains("事件钩子 [Takeover] 已执行"));
+        Assert.DoesNotContain(log.Snapshot(), e => e.Message.Contains("执行异常"));
+    }
+
     [Fact]
     public void 触发器不匹配或空命令_不执行()
     {

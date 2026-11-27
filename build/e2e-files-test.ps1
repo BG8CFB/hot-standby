@@ -1,10 +1,13 @@
 ﻿# HotHA E2E 文件同步方向翻转验证（专抓 P0 断链②）
 # 场景：A 主写文件 → 同步到 B → 杀 A → B 接管 → B 写新文件（验证 B 侧以主角色推送——断链②修复前 B 永不推送）
 # 本机单机双进程模拟（心跳端口隔离）；文件任务指向各自隔离目录
-# 用法：powershell -ExecutionPolicy Bypass -File build\e2e-files-test.ps1
+# 用法：powershell -ExecutionPolicy Bypass -File build\e2e-files-test.ps1 [-Force]（-Force：本机装有真实 HotHA 产品/配置时仍然运行，默认拒跑）
 
+param([switch]$Force)
 $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'host-guard.ps1')   # 宿主机保护：本机装有真实 HotHA 产品/配置时默认拒跑（-Force 才继续）
+Assert-HotHaE2EHost -Force:$Force
 $binDir = Join-Path $root 'dist\agent'
 if (-not (Test-Path "$binDir\Ha.Agent.exe")) { $binDir = Join-Path $root 'src\Ha.Agent\bin\Debug\net10.0' }
 $e2e = Join-Path $env:TEMP ("hotha-files-" + [guid]::NewGuid().ToString('N').Substring(0,8))

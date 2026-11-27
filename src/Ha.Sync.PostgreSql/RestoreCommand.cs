@@ -25,6 +25,10 @@ public sealed record RestoreCommand
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ServiceName { get; init; }
 
+    /// <summary>强制恢复：人工「完全镜像」要求覆盖对端——即使对端此刻是健康流备也要推倒重灌
+    /// （缺省 false：旧版主侧推送的命令文件没有该字段，备侧按「对端健康则忽略」处理）。</summary>
+    public bool Force { get; init; }
+
     /// <summary>生成时间（UTC ISO-8601，排查用）。</summary>
     public DateTime CreatedUtc { get; init; } = DateTime.UtcNow;
 

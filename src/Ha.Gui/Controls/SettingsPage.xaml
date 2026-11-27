@@ -1,0 +1,54 @@
+<UserControl x:Class="Ha.Gui.Controls.SettingsPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:Ha.Gui.Controls">
+    <!--
+      设置页外壳（规格 1/2 §2.2；本批只做外壳）：左边分组列表（200 宽），右边该分组的说明、当前取值摘要，
+      以及打开对应对话框的入口。真正的表单由对话框批次填进来；纵向滚动条只出现在右侧内容区。
+    -->
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Styles.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Icons.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </UserControl.Resources>
+
+    <Grid Margin="16,16,16,0">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="200" />
+            <ColumnDefinition Width="16" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="12" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <TextBlock Grid.Row="0" Grid.ColumnSpan="3" Text="设置" Style="{StaticResource TextPageTitle}" />
+
+        <Border Grid.Row="2" Grid.Column="0" Background="{StaticResource BrushCard}" BorderBrush="{StaticResource BrushLine}"
+                BorderThickness="1" CornerRadius="8" Padding="4" ClipToBounds="True" SnapsToDevicePixels="True">
+            <ListBox x:Name="GroupList" Style="{StaticResource ListPlain}" ItemContainerStyle="{StaticResource RowNav}"
+                     SelectionChanged="GroupList_SelectionChanged">
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <StackPanel Orientation="Horizontal">
+                            <ctl:Icon Data="{Binding Icon}" Width="16" Height="16" VerticalAlignment="Center" />
+                            <TextBlock Text="{Binding Name}" FontSize="13" VerticalAlignment="Center" Margin="8,0,0,0" />
+                        </StackPanel>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+        </Border>
+
+        <Border Grid.Row="2" Grid.Column="2" Background="{StaticResource BrushCard}" BorderBrush="{StaticResource BrushLine}"
+                BorderThickness="1" CornerRadius="8" SnapsToDevicePixels="True">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel x:Name="ContentHost" Margin="20" />
+            </ScrollViewer>
+        </Border>
+    </Grid>
+</UserControl>

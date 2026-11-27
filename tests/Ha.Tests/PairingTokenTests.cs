@@ -9,6 +9,7 @@ namespace Ha.Tests;
 public class PairingTokenTests : IDisposable
 {
     private readonly string _cfgDir = Path.Combine(Path.GetTempPath(), "hotha-pair-" + Guid.NewGuid().ToString("N")[..8]);
+    private readonly string? _oldDir = Environment.GetEnvironmentVariable("HOTHA_CONFIG_DIR"); // Dispose 时原样恢复，不得置 null（见 TestEnv）
 
     public PairingTokenTests()
     {
@@ -18,7 +19,7 @@ public class PairingTokenTests : IDisposable
 
     public void Dispose()
     {
-        Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", null);
+        Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", _oldDir);
         Environment.SetEnvironmentVariable("HOTHA_TOKEN", null);
         try { Directory.Delete(_cfgDir, true); } catch { /* 尽力清理 */ }
     }

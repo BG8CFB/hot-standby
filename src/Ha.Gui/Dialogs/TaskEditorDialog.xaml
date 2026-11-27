@@ -152,9 +152,16 @@
                         <PasswordBox x:Name="MyPassword" Style="{StaticResource PbIn}" Margin="0,0,0,10"/>
                         <TextBlock Text="root 密码（备节点接管时重置复制用）" Style="{StaticResource Lbl}"/>
                         <PasswordBox x:Name="MyRootPassword" Style="{StaticResource PbIn}" Margin="0,0,0,10"/>
-                        <TextBlock Text="MySQL 安装 bin 目录（主备机相同）" Style="{StaticResource Lbl}"/>
-                        <TextBox x:Name="MyBinDir" Style="{StaticResource TbIn}"
-                                 Text="C:\Program Files\MySQL\MySQL Server 8.0\bin" Margin="0,0,0,10" TextChanged="Field_Changed"/>
+                        <TextBlock Text="MySQL bin 目录（主备机相同；留空自动按 PATH 探测，仅首次全量同步需要客户端工具）" Style="{StaticResource Lbl}"/>
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="MyBinDir" Style="{StaticResource TbIn}" TextChanged="Field_Changed"/>
+                            <Button x:Name="BtnBrowseMyBin" Grid.Column="1" Style="{StaticResource BtnOutline}" Content="浏览(_B)…"
+                                    Click="BtnBrowseMyBin_Click" Margin="8,0,0,0" Padding="10,4"/>
+                        </Grid>
                     </StackPanel>
 
                     <!-- SQL Server -->
@@ -166,29 +173,24 @@
                         <TextBlock Text="认证方式" Style="{StaticResource Lbl}"/>
                         <ComboBox x:Name="SqlAuth" Style="{StaticResource CbIn}" Margin="0,0,0,10"
                                   SelectedIndex="1" SelectionChanged="SqlAuth_Changed">
-                            <ComboBoxItem Content="Windows 集成认证（推荐）"/>
-                            <ComboBoxItem Content="SQL Server 账号密码"/>
+                            <ComboBoxItem Content="Windows 集成认证（服务运行账号须有 SQL 登录权限）"/>
+                            <ComboBoxItem Content="SQL Server sa 账号密码"/>
                         </ComboBox>
                         <StackPanel x:Name="SqlAccountPanel" Visibility="Visible">
-                            <Grid Margin="0,0,0,10">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="12"/>
-                                    <ColumnDefinition Width="*"/>
-                                </Grid.ColumnDefinitions>
-                                <StackPanel Grid.Column="0">
-                                    <TextBlock Text="用户名" Style="{StaticResource Lbl}"/>
-                                    <TextBox x:Name="SqlUser" Style="{StaticResource TbIn}" Text="sa" TextChanged="Field_Changed"/>
-                                </StackPanel>
-                                <StackPanel Grid.Column="2">
-                                    <TextBlock Text="密码" Style="{StaticResource Lbl}"/>
-                                    <PasswordBox x:Name="SqlPassword" Style="{StaticResource PbIn}"/>
-                                </StackPanel>
-                            </Grid>
+                            <TextBlock Text="sa 密码" Style="{StaticResource Lbl}"/>
+                            <PasswordBox x:Name="SqlPassword" Style="{StaticResource PbIn}" Margin="0,0,0,10"/>
                         </StackPanel>
-                        <TextBlock Text="备份目录（主节点生成备份，备节点还原）" Style="{StaticResource Lbl}"/>
-                        <TextBox x:Name="SqlBackupDir" Style="{StaticResource TbIn}"
-                                 Text="C:\HotHA\sqlbackup" Margin="0,0,0,10" TextChanged="Field_Changed"/>
+                        <TextBlock Text="备份目录（主节点生成备份，备节点还原；须允许 SQL Server 服务账户写入）" Style="{StaticResource Lbl}"/>
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="SqlBackupDir" Style="{StaticResource TbIn}"
+                                     Text="C:\HotHA\sqlbackup" TextChanged="Field_Changed"/>
+                            <Button x:Name="BtnBrowseSqlBackup" Grid.Column="1" Style="{StaticResource BtnOutline}" Content="浏览(_B)…"
+                                    Click="BtnBrowseSqlBackup_Click" Margin="8,0,0,0" Padding="10,4"/>
+                        </Grid>
                     </StackPanel>
 
                     <!-- 文件目录 -->
@@ -275,8 +277,16 @@
                         <PasswordBox x:Name="PgPassword" Style="{StaticResource PbIn}" Margin="0,0,0,10"/>
                         <TextBlock Text="复制槽名称（主备机一致）" Style="{StaticResource Lbl}"/>
                         <TextBox x:Name="PgSlot" Style="{StaticResource TbIn}" Text="hotha_slot" Margin="0,0,0,10" TextChanged="Field_Changed"/>
-                        <TextBlock Text="PostgreSQL bin 目录（含 pg_basebackup/pg_ctl，主备机相同；留空自动探测）" Style="{StaticResource Lbl}"/>
-                        <TextBox x:Name="PgBinDir" Style="{StaticResource TbIn}" Margin="0,0,0,10" TextChanged="Field_Changed"/>
+                        <TextBlock Text="PostgreSQL bin 目录（含 pg_basebackup/pg_ctl，主备机相同；留空自动探测 PATH 与 Program Files）" Style="{StaticResource Lbl}"/>
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="PgBinDir" Style="{StaticResource TbIn}" TextChanged="Field_Changed"/>
+                            <Button x:Name="BtnBrowsePgBin" Grid.Column="1" Style="{StaticResource BtnOutline}" Content="浏览(_B)…"
+                                    Click="BtnBrowsePgBin_Click" Margin="8,0,0,0" Padding="10,4"/>
+                        </Grid>
                     </StackPanel>
                 </StackPanel>
             </ScrollViewer>
