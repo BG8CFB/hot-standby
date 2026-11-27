@@ -93,14 +93,6 @@ public sealed class WizardState
         }
     }
 
-    /// <summary>按现有配置建一份向导状态（编辑模式的起点）。</summary>
-    public static WizardState FromConfig(ClusterConfig cfg)
-    {
-        var state = new WizardState();
-        state.LoadFrom(cfg);
-        return state;
-    }
-
     /// <summary>对照已连接的网卡清单核对心跳地址：找到了返回对应的网卡，找不到登记 MissingHeartbeatAddress。</summary>
     public WizardNic? ResolveHeartbeat(IReadOnlyList<WizardNic> nics)
     {

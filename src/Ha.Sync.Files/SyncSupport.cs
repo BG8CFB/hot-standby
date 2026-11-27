@@ -173,7 +173,6 @@ internal static class FileIo
 
     // ---- 线程后台模式（低 IO 优先级） ----
     private const int ThreadModeBackgroundBegin = 0x10000;
-    private const int ThreadBackgroundEnd = 0x20000;
     private const int ThreadIoPriority = 33;
 
     [DllImport("kernel32.dll")]

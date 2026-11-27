@@ -1,6 +1,6 @@
 ﻿# HotHA e2e / 基准脚本的「宿主机保护」前置片段（被各脚本 dot-source；Windows PowerShell 5.1 兼容）。
 #
-# 为什么需要：build\ 下起 dist\agent\Ha.Agent.exe 的脚本都用 HOTHA_CONFIG_DIR 把配置落盘指到了临时目录，
+# 为什么需要：build\e2e\ 下起 dist\agent\Ha.Agent.exe 的脚本都用 HOTHA_CONFIG_DIR 把配置落盘指到了临时目录，
 # 但有两样东西全机唯一、不受配置目录约束——
 #   ① 控制管道名 hotha-control：本机装有真实 HotHA 服务时，CLI / 脚本的管道调用会被真实服务抢走，
 #      测试命令（维护模式、暂停、倒换……）可能落到真实集群上；
@@ -10,8 +10,9 @@
 # 数据库种子同理不得碰 %ProgramData%\HotHA 下的真实种子（真实集群正在同步时被清掉即断种子）：
 # 清残留一律用下面的 Remove-HotHaSeedDirs，它只作用于本次运行给 Agent 用的临时配置目录。
 #
-# 用法（放在参数块之后、任何改动系统状态的动作之前）：
-#   . (Join-Path $PSScriptRoot 'host-guard.ps1')
+# 用法（放在参数块之后、任何改动系统状态的动作之前；本文件在 build\ 根，调用它的脚本在 build\<子目录>\，
+# 所以要到上一级目录取；仓库根同理是 $PSScriptRoot 再上两级）：
+#   . (Join-Path (Split-Path $PSScriptRoot -Parent) 'host-guard.ps1')
 #   Assert-HotHaE2EHost -Force:$Force                   # 干净宿主机返回 $true；否则打印原因，无 -Force 时 exit 2
 #   Remove-HotHaSeedDirs "$dirA\HotHA", "$dirB\HotHA"   # 只清本次运行所用配置目录下的种子目录，不碰 %ProgramData%
 # 退出码约定：2 = 被宿主机保护拒绝（脚本未做任何改动）。

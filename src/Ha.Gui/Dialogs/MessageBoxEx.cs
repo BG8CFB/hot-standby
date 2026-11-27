@@ -164,7 +164,7 @@ public sealed class DangerConfirm
 }
 
 /// <summary>
-/// 消息框。旧入口（Show / Ask / Confirm + MsgBoxKind）保持给未重整的对话框使用；
+/// 消息框。旧入口（Show / Confirm + MsgBoxKind）保持给未重整的对话框使用；
 /// 新界面用 Show(owner, MsgBoxOptions) 与 ConfirmDanger(owner, DangerConfirm)。
 /// 纯代码构建，不依赖应用资源字典：测试宿主与截图工具里同样可用。
 /// </summary>
@@ -176,22 +176,6 @@ public static class MessageBoxEx
         var (tone, lines) = Split(kind, message);
         Show(owner, MsgBoxOptions.Notice(title, lines.Instruction, lines.Supplement, null, tone,
             kind is MsgBoxKind.Error or MsgBoxKind.Sorry ? "关闭" : "知道了"));
-    }
-
-    /// <summary>「是 / 否」按钮，返回是否点了「是」；初始焦点在「否」（破坏性确认不把回车交给肯定一侧）。</summary>
-    public static bool Ask(Window? owner, string message, string title, MsgBoxKind kind = MsgBoxKind.Query)
-    {
-        var (tone, lines) = Split(kind, message);
-        return Show(owner, new MsgBoxOptions(title, lines.Instruction)
-        {
-            Supplement = lines.Supplement,
-            Tone = tone,
-            Buttons = new[]
-            {
-                new MsgBoxButton("否", false, MsgBoxButtonStyle.Secondary) { IsCancel = true },
-                new MsgBoxButton("是", true, MsgBoxButtonStyle.Primary),
-            },
-        });
     }
 
     /// <summary>「取消 / 确定」按钮，返回是否点了「确定」；初始焦点在「取消」。</summary>

@@ -155,19 +155,6 @@ public static class SqlText
     public static string SourceKeyword(MySqlVersion v) => v.UsesReplicaSyntax ? "SOURCE" : "MASTER";
 
     /// <summary>
-    /// 构造「确保本机存在复制账号」（升主路径执行；Hyper-V 双 VM 矩阵实测缺陷）：
-    /// 备机的 mysql 系统库独立初始化、初始种子只导业务库 → 方向翻转后新主上没有 repl 账号，
-    /// 原主降级重挂 CHANGE REPLICATION 时认证失败 → 副本永挂不上 → 接管前置守卫永久阻断回切。
-    /// 幂等（CREATE USER IF NOT EXISTS）；授权词实测（8.0.46 实机验证）：GRANT 权限名在 5.7~8.x
-    /// 全系仍是 REPLICATION SLAVE——8.0.23 的 REPLICA 改名只覆盖复制命令/状态（CHANGE REPLICATION
-    /// SOURCE / SHOW REPLICA STATUS 等），并未引入权限别名，写 REPLICATION REPLICA 直接 1064 语法错。
-    /// 文本含密码，禁止入日志。
-    /// </summary>
-    public static string BuildEnsureReplicationUser(MySqlVersion v, string user, string password) =>
-        $"CREATE USER IF NOT EXISTS {EscapeLiteral(user)}@'%' IDENTIFIED BY {EscapeLiteral(password)}; "
-        + $"GRANT REPLICATION SLAVE ON *.* TO {EscapeLiteral(user)}@'%'; FLUSH PRIVILEGES";
-
-    /// <summary>
     /// 构造 CHANGE REPLICATION SOURCE TO / CHANGE MASTER TO（在从库侧执行）。
     /// GTID 模式加 AUTO_POSITION；位点模式必须给 logFile/logPos。返回文本含密码，禁止入日志。
     /// </summary>

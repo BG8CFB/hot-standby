@@ -4,7 +4,6 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using Ha.Core.Contracts;
 using Ha.Gui.Controls;
-using Ha.Gui.Dialogs;
 using Ha.Gui.Services;
 
 namespace Ha.Gui.Wizard;
@@ -213,8 +212,6 @@ public sealed class InlineResult : Border
     }
 
     public string Text => _text.Text;
-
-    public bool HasMessage => Visibility == Visibility.Visible;
 
     public void Show(StatusTone tone, StatusGlyph glyph, string text)
     {

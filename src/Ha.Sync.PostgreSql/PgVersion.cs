@@ -8,7 +8,6 @@ namespace Ha.Sync.PostgreSql;
 ///   >=12 recovery.conf 移除 → standby.signal + postgresql.auto.conf（PG12 分界）
 ///   >=12 SELECT pg_promote() 可用（PG12 Release Notes 新增；任务原稿写 13，按官方文档修正为 12，
 ///         12 起即可 SQL 提升，11 及以下回退 pg_ctl promote）
-///   >=17 pg_createsubscriber（物理备库转逻辑订阅；当前流程未启用，仅能力声明）
 /// 版本口径（审计修正）：受支持范围与 SupportedVersions 统一为 10~17。
 ///   18（2025-09 发布）流程上与 17 无分界差异，按「按能力外推」本可放行，但未在双机环境实测验证——
 ///   验证前保守拒绝（校验层给出明确提示），验证通过后把 IsSupported 上界放开到 18 并同步 SupportedVersions。
@@ -23,9 +22,6 @@ public sealed record PgVersion(int Major, int Minor)
 
     /// <summary>SELECT pg_promote() 可用（12+）；否则回退 pg_ctl promote。</summary>
     public bool HasSqlPromote => Major >= 12;
-
-    /// <summary>pg_createsubscriber 工具可用（17+，当前流程未启用）。</summary>
-    public bool SupportsCreateSubscriber => Major >= 17;
 
     /// <summary>max_slot_wal_keep_size 可用（13+，sighup 生效）：给复制槽保留的 WAL 设上限。
     /// 10~12 没有对应参数——闲置复制槽保留的 WAL 只能靠外部清理（见 PostgreSqlSyncProvider 的槽保留监视）。</summary>

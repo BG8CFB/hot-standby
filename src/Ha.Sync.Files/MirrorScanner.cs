@@ -422,10 +422,6 @@ public static class MirrorScanner
                  fp.MtimeUtc == local.LastWriteTimeUtc);
     }
 
-    /// <summary>Size+LastWriteTimeUtc（完整 ticks）一致性判定：一致则无需拉取。</summary>
-    public static bool IsStale(LocalFileInfo local, RemoteFileInfo remote) =>
-        local.Size != remote.Size || local.LastWriteTimeUtc != remote.LastWriteTimeUtc;
-
     public static DateTime TruncateToSecond(DateTime t) =>
         new(t.Ticks - (t.Ticks % TimeSpan.TicksPerSecond), t.Kind);
 

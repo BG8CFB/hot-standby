@@ -13,10 +13,12 @@ src/
 ├── Ha.Sync.MySql        MySQL 同步 Provider（5.7/8.0 原生复制托管，GTID 优先）
 ├── Ha.Sync.SqlServer    SQL Server 同步 Provider（2012~2022 日志传送托管）
 ├── Ha.Sync.PostgreSql   PostgreSQL 同步 Provider（10~17 流复制托管）
-├── Ha.Gui               WPF 中文管理控制台（仪表盘 + 四步向导 + 事件日志）
+├── Ha.Gui               WPF 中文管理控制台（概览 / 任务 / 事件 / 设置四页 + 创建与加入向导 + 一次性配对码）
 └── Ha.Cli               命令行工具（install/uninstall/status/failover/selftest/vip/tls12）
-tests/Ha.Tests           xUnit 测试
-build/                   发布脚本 + Inno Setup 中文安装器
+tests/Ha.Tests           xUnit 测试，按被测模块分目录（Core / Cli / Control / Engine / Net / Files / MySql / PostgreSql / SqlServer）
+tests/Ha.Gui.Tests       WPF 冒烟测试
+build/                   publish-all.cmd + Inno Setup 中文安装器；e2e/、dbtest/、hyperv/ 三个目录放测试脚本
+tools/UxShots            管理控制台离屏截图工具（仅开发与视觉验收用）
 ```
 
 ## 核心逻辑（行业标准）
@@ -37,10 +39,12 @@ build/                   发布脚本 + Inno Setup 中文安装器
 # 构建
 dotnet build HotHA.slnx
 
-# 测试
-dotnet test tests/Ha.Tests
+# 测试：两条目标轨必须串行（并跑会抢固定心跳端口），另有一组 WPF 冒烟测试
+dotnet test tests/Ha.Tests -f net10.0-windows
+dotnet test tests/Ha.Tests -f net48
+dotnet test tests/Ha.Gui.Tests
 
-# 一键发布 + 打包三轨安装器
+# 一键发布 + 打包安装器（单一安装包）
 build\publish-all.cmd
 ```
 
@@ -51,9 +55,10 @@ build\publish-all.cmd
 | net48 目录发布（AnyCPU，需 .NET Fx 4.8+） | Server 2008 R2 SP1 ~ Server 2025 / Win7 SP1 ~ Win11 | `dist\HotHA-Setup-<版本>.exe` |
 
 新版系统（Win10 2019+/Server 2019+）出厂自带 .NET Framework 4.8；老系统装包前先装 NDP48 离线包
-（安装器缺 4.8 时会明确提示并停止）。`distgent|gui|cli`（net10 单文件）仅供开发与本机 e2e 脚本使用，不进安装器。
+（安装器缺 4.8 时会明确提示并停止）。`dist\agent|gui|cli`（net10 单文件）仅供开发与本机 e2e 脚本使用，不进安装器。
 源码仍三轨多目标编译（net10/net48/net462，保证 Fx 兼容层被 Ha.Tests 覆盖），但不再按系统出多份安装器。
-2008 SP2 老机装包前需先装 KB4474419（SHA-2）与 KB4019276（TLS 1.2），详见 `docs\老系统装机核查清单.md`。
+因此 Server 2008（非 R2）不在支持范围——.NET Framework 4.8 装不上。Server 2008 R2 / Win7 默认未启用 TLS 1.2，
+装好第一台后执行一次 `hotha tls12 enable`（改的是全机注册表，见 `hotha help`）。
 
 两台服务器各装一份 → 第一台（主节点）跑向导建集群（**向导只配置本机**：心跳 IP/端口、见证、VIP、同步任务——
 不询问对端地址）→ 完成时弹**一次性配对码**（之后也可在主页「对端节点」卡片点「添加对端」随时签码）→ 第二台向导

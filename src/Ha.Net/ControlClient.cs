@@ -95,6 +95,3 @@ public static class ControlClient
         }
     }
 }
-
-/// <summary>事件行（Agent → GUI 的日志推送，GUI 也可轮询 logs 拉取）。</summary>
-public sealed record EventLine(DateTime Time, string Level, string Message);

@@ -504,6 +504,9 @@ public sealed partial class MySqlSyncProvider : ISyncProvider, IReplicaLagProbe,
     /// 认证缓存。建号/改密/授权在 sql_log_bin=0 下执行——账号由两机各自保证，不进 binlog；否则备机
     /// 每次启动都会在 gtid_executed 里留下本机 UUID 的事务（8.0 实测 CREATE USER IF NOT EXISTS /
     /// ALTER USER / GRANT / FLUSH PRIVILEGES 各记 1 个），分叉检测会把它们误判成本机写入。
+    /// 授权词用 REPLICATION SLAVE（8.0.46 实测）：5.7~8.x 全系如此——8.0.23 的 REPLICA 改名只覆盖复制
+    /// 命令 / 状态（CHANGE REPLICATION SOURCE / SHOW REPLICA STATUS 等），并未引入权限别名，
+    /// 写 REPLICATION REPLICA 直接 1064 语法错。
     /// 备机处于只读时临时解除（CREATE USER 在 super_read_only 下报 1290），完成后恢复。
     /// 语句含密码，不入日志。
     /// </summary>

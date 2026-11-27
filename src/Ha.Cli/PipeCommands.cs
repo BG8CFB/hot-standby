@@ -95,7 +95,7 @@ internal static class PipeCommands
     {
         if (!assumeYes && !Confirm(deps, force ? "确认强制倒换（跳过偏差校验）？(y/N) " : "确认手动倒换？(y/N) "))
             return Cancelled(deps);
-        // 预算对齐 GuiServices.FailoverTimeoutMs（150s）：覆盖对端升主命令 60s + epoch 观测 + 本机降级最坏和
+        // 预算 150s，与 GUI 的 OpBudget.Failover（Ha.Gui/Services/ControlService.cs）保持一致：覆盖对端升主命令 60s + epoch 观测 + 本机降级最坏和
         var resp = await deps.Control.CallAsync(new ControlRequest { Op = "failover", Force = force }, 150000).ConfigureAwait(false);
         return ReportResult(deps, resp, "倒换指令已执行");
     }

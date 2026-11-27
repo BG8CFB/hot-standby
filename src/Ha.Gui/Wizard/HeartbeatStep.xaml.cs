@@ -27,9 +27,6 @@ public partial class HeartbeatStep : WizardPage
         InitializeComponent();
     }
 
-    /// <summary>下拉里的网卡清单（测试读取）。</summary>
-    internal IReadOnlyList<WizardNic> Nics => _nics;
-
     public override async Task EnterAsync()
     {
         var version = ++_version;

@@ -325,14 +325,3 @@ public static class ConfigMigrator
         return cfg;
     }
 }
-
-public static class ClusterConfigDefaults
-{
-    /// <summary>新集群默认配置（向导起点）。</summary>
-    public static ClusterConfig CreateDefault() => new()
-    {
-        Version = ClusterConfig.CurrentVersion,
-        Name = "ha-cluster",
-        PreferPrimary = true
-    };
-}

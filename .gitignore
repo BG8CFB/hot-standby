@@ -3,6 +3,11 @@ bin/
 obj/
 dist/
 *.user
+# 误落到仓库根的构建产物（输出目录配错时会出现，2026-10 实测）
+/*.exe
+/*.dll
+/*.deps.json
+/*.exe.config
 
 # IDE
 .vs/

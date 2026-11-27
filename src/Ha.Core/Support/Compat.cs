@@ -641,10 +641,6 @@ public static class OsCompat
     /// <summary>产品最低支持版本：Windows Server 2008 SP2（内核 6.0.6002，Vista 内核同代）。</summary>
     public static readonly Version MinimumSupported = new(6, 0, 6002);
 
-    /// <summary>当前系统是否 ≥ 指定版本（含 SP 修订位）。</summary>
-    public static bool IsAtLeast(int major, int minor, int build)
-        => GetRealVersion() >= new Version(major, minor, build);
-
     /// <summary>等价 OperatingSystem.IsWindows()（net4x 无该类型；平台恒真性由环境判定保持）。</summary>
     public static bool IsWindows()
 #if NET10_0_OR_GREATER

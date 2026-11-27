@@ -78,15 +78,6 @@ public static class Zh
         _ => "状态未知"
     };
 
-    /// <summary>扫描结果 kind 字段（mysql/postgresql/sqlserver）转中文类型名。</summary>
-    public static string KindName(string? kind) => kind?.ToLowerInvariant() switch
-    {
-        "mysql" => "MySQL",
-        "postgresql" or "postgres" => "PostgreSQL",
-        "sqlserver" => "SQL Server",
-        _ => "未知类型"
-    };
-
     /// <summary>切换归因（FailoverReason 枚举名字符串）转中文。</summary>
     public static string FailoverReason(string? r) => ClusterStatusMapper.FailoverReasonText(r);
 }
@@ -267,9 +258,6 @@ public static class GuiPipe
     /// <summary>恢复全部同步任务。</summary>
     public static (bool Ok, string Err) ResumeSync() => Simple(Ops.Resume);
 
-    /// <summary>手动切换超时预算（毫秒）。文案秒数由此常量换算，禁止单独改数字造成文案漂移。</summary>
-    public const int FailoverTimeoutMs = OpBudget.Failover;
-
     /// <summary>手动切换（超时文案明示「可能仍在后台进行」）。</summary>
     public static (bool Ok, string Err) Failover() => Failover(false);
 
@@ -378,31 +366,6 @@ public static class NetProbe
         }
         catch { /* 网卡枚举失败时向导退化为手填 */ }
         return list;
-    }
-
-    /// <summary>指定 IP 所在网卡的默认网关；找不到时返回任意一个默认网关（见证地址默认值）。</summary>
-    public static string? DefaultGatewayFor(string? localIp)
-    {
-        try
-        {
-            string? fallback = null;
-            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
-            {
-                if (nic.OperationalStatus != OperationalStatus.Up) continue;
-                var props = nic.GetIPProperties();
-                var gateways = props.GatewayAddresses
-                    .Select(g => g.Address?.ToString())
-                    .Where(g => !string.IsNullOrEmpty(g) && g!.IndexOf('.') > 0)
-                    .ToList();
-                if (gateways.Count == 0) continue;
-                if (localIp is not null &&
-                    props.UnicastAddresses.Any(u => u.Address.ToString() == localIp))
-                    return gateways[0];
-                fallback ??= gateways[0];
-            }
-            return fallback;
-        }
-        catch { return null; }
     }
 
     /// <summary>ping 一次（默认 1200ms 超时）。</summary>
@@ -536,5 +499,4 @@ public static class GuiLocalLog
 public static class AppPaths
 {
     public static string ConfigDir => Path.GetDirectoryName(ConfigStore.DefaultPath)!;
-    public static string ConfigFile => ConfigStore.DefaultPath;
 }

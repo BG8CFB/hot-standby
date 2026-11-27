@@ -35,17 +35,6 @@ public static class FirewallHelper
     /// <summary>规则是否存在（任何权限可查）：按名称精确查询并解析输出里的规则名。</summary>
     public static bool RuleExists(string ruleName) => Engine.RuleExists(ruleName);
 
-    /// <summary>确保入站放行规则存在且与期望一致（幂等；失败返回中文错误）。
-    /// 端口改配、规则被禁用 / 改方向 / 改动作 / 改协议、远程地址范围或配置文件不符 → 删除重建。</summary>
-    public static string? EnsureInbound(string ruleName, string protocol, int port, IEnumerable<string>? clusterAddresses = null) =>
-        Engine.EnsurePortRule(ruleName, protocol, port, FirewallScope.Compute(clusterAddresses));
-
-    /// <summary>确保探活 ICMP echo 入站放行（幂等；失败返回中文错误）。
-    /// 防脑裂的第三条件（ping 对端 IP 不通才切）依赖对端能 ping 通本机，而 Windows Server 默认防火墙挡入站 echo。
-    /// ICMP 规则无端口维度，按协议与远程地址范围核对。</summary>
-    public static string? EnsureProbeIcmp(string ruleName, string protocol, IEnumerable<string>? clusterAddresses = null) =>
-        Engine.EnsureIcmpRule(ruleName, protocol, FirewallScope.Compute(clusterAddresses));
-
     /// <summary>删除规则（幂等；规则不存在视为成功）。</summary>
     public static void Remove(string ruleName) => Engine.Remove(ruleName);
 

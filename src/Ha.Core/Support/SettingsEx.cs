@@ -23,12 +23,4 @@ public static class SettingsEx
         var raw = Get(settings, key);
         return int.TryParse(raw, out var v) ? v : fallback;
     }
-
-    /// <summary>大小写不敏感取 bool 值（"true"/"1"/"yes" 为真）；不存在返回 fallback。</summary>
-    public static bool GetBool(this IReadOnlyDictionary<string, string> settings, string key, bool fallback)
-    {
-        var raw = Get(settings, key).Trim().ToLowerInvariant();
-        if (raw.Length == 0) return fallback;
-        return raw is "true" or "1" or "yes" or "on";
-    }
 }

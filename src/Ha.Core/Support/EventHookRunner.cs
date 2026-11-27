@@ -41,10 +41,6 @@ public sealed class EventHookRunner
 
     public EventHookRunner(RingEventLog log) => _log = log;
 
-    /// <summary>是否配置了指定触发器的钩子（调用方可借此省去无谓的事件构造）。</summary>
-    public bool HasHooks(IEnumerable<Models.EventHookConfig>? hooks, string trigger) =>
-        hooks?.Any(h => TriggerMatches(h.Trigger, trigger)) == true;
-
     /// <summary>
     /// 触发事件：遍历配置，逐个匹配执行（fire-and-forget，立即返回）。
     /// hooks 通常传 cluster.json 的 EventHooks；为空/无匹配直接返回（零开销）。

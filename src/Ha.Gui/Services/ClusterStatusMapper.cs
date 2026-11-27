@@ -291,22 +291,7 @@ public sealed record ClusterViewState(
     /// <summary>连不上服务时的原因与办法（三段式的后两段）；服务在线时为 null。</summary>
     ServiceFailure? Failure,
     /// <summary>受控服务的当前状态（新版服务在快照里给出；旧版不填时为空清单）。</summary>
-    IReadOnlyList<GuardedServiceStatusDto> LiveServices)
-{
-    /// <summary>真正需要人处理或知情的告警（不含 Notice / Info）。</summary>
-    public IReadOnlyList<AlertItem> Problems => Alerts.Where(a => a.Level >= AlertLevel.Warning).ToList();
-
-    public SeverityKind Severity => State switch
-    {
-        ClusterState.ServiceDown or ClusterState.EngineStopped or ClusterState.NoVipHolder => SeverityKind.Unprotected,
-        ClusterState.Attention => SeverityKind.Attention,
-        ClusterState.Maintenance => SeverityKind.Maintenance,
-        ClusterState.WaitingPeer => SeverityKind.WaitingPeer,
-        ClusterState.Negotiating => SeverityKind.Negotiating,
-        ClusterState.Protecting => SeverityKind.Protecting,
-        _ => SeverityKind.Unconfigured,
-    };
-}
+    IReadOnlyList<GuardedServiceStatusDto> LiveServices);
 
 /// <summary>严重度分档（规格 §6.1：未保护 &gt; 需要注意 &gt; 维护模式 &gt; 等待对端加入 &gt; 协商中 &gt; 保护中 &gt; 未配置）。</summary>
 public enum SeverityKind { Unprotected = 5, Attention = 4, Maintenance = 3, WaitingPeer = 2, Negotiating = 1, Protecting = 0, Unconfigured = -1 }
@@ -474,13 +459,6 @@ public static class ClusterStatusMapper
         NodeRole.Primary => "主节点",
         NodeRole.Standby => "备节点",
         _ => serviceUp ? "角色未知" : "状态未知",
-    };
-
-    public static string HealthText(NodeHealth health) => health switch
-    {
-        NodeHealth.Online => "正常",
-        NodeHealth.Degraded => "降级",
-        _ => "失联",
     };
 
     /// <summary>回切原因（FailoverReason 枚举名）转中文；未知值原样返回（向前兼容新增枚举）。</summary>

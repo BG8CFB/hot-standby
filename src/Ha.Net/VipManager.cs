@@ -547,9 +547,6 @@ public sealed partial class VipManager : IDisposable
         return null;
     }
 
-    /// <summary>网卡被指明不可承载 VIP 的原因（测试与诊断用）。</summary>
-    internal string? AdapterProblemOf(NicSnapshot nic) => AdapterProblem(nic);
-
     /// <summary>当前持有 VIP 的网卡的故障描述（P0-1 活动网卡检测）。返回 null=网卡健康或 VIP 不在本机。
     /// Up 之外的状态（Down/NotPresent/LowerLayerDown 等）都算故障——网卡在但链路断同样不可服务。</summary>
     public string? HoldingAdapterError()

@@ -41,20 +41,17 @@ internal sealed class ServiceGuardController : IGuardedServiceController
 /// 受控服务守护（System.ServiceProcess.ServiceController——状态枚举不受系统语言影响，替代 sc 文本解析）。
 /// 成为主：VIP → Provider 升主 → 并行拉起受控服务（失败告警不回滚，可用性优先）；
 /// 成为备：解绑 VIP → 并行停止受控服务（逆序 + 依赖闭包）→ Provider 降级。
-/// 并行启停：先把指令全部发出再统一等待，升主 / 降备的总耗时由总预算封顶——单个服务的 30s 上限不再逐个叠加。
+/// 并行启停：先把指令全部发出再统一等待，升主 / 降备的总耗时由总预算封顶——全部服务共享一份预算，不逐个叠加。
 /// 三段式停止（优雅 stop → 超时 → 强杀进程树兜底）：
 ///   ① 递归停止依赖闭包（EnumDependentServices 语义——对「有运行中依赖方」的服务直接 Stop 会被 SCM 拒绝）；
 ///   ② 优雅 Stop + 轮询等待（超时上限内）；依赖方停止失败不跳过目标服务，目标服务照常尝试；
 ///   ③ 仍存活且已下发过停止指令的服务查 PID 强杀进程树——仅优雅路径超时后触发；不允许停止（CanStop=false）
 ///      的服务直接报明确错误，不强杀（强杀系统服务可能引发系统级副作用）。
-/// EnsureRunning 对称恢复：目标启动后，拉起处于停止态的依赖方（故障切换停掉的 SQLServerAgent 等）。
+/// 对称恢复：服务启动后，拉起处于停止态的依赖方（故障切换停掉的 SQLServerAgent 等）。
 /// 失败条件：服务不存在 / 启动或停止超时 / 不允许停止；调用方决定告警还是阻断（引擎只告警）。
 /// </summary>
 public static class ServiceGuard
 {
-    /// <summary>单个服务启动 / 优雅停止的默认上限。</summary>
-    public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);
-
     /// <summary>引擎升降角色时受控服务启停的总预算（全部服务并行，共享这一份）。</summary>
     public static readonly TimeSpan RoleChangeBudget = TimeSpan.FromSeconds(45);
 
@@ -76,41 +73,6 @@ public static class ServiceGuard
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool CloseServiceHandle(IntPtr handle);
 
-    /// <summary>确保服务 RUNNING：START + 轮询（已运行幂等成功），运行后拉起处于停止态的依赖闭包。</summary>
-    public static async Task<string?> EnsureRunningAsync(string serviceName, TimeSpan? timeout = null, CancellationToken ct = default)
-    {
-        var limit = timeout ?? DefaultTimeout;
-        try
-        {
-            using var sc = new ServiceController(serviceName);
-            if (sc.Status != ServiceControllerStatus.Running)
-            {
-                if (sc.Status == ServiceControllerStatus.Stopped)
-                {
-                    sc.Start();
-                    sc.Refresh();
-                }
-                var deadline = DateTime.UtcNow + limit;
-                while (DateTime.UtcNow < deadline && sc.Status != ServiceControllerStatus.Running)
-                {
-                    await Task.Delay(500, ct).ConfigureAwait(false);
-                    try { sc.Refresh(); } catch { break; } // 服务被卸载等场景
-                }
-                if (sc.Status != ServiceControllerStatus.Running)
-                    return $"服务 {serviceName} 启动超时（当前 {sc.Status}）";
-            }
-
-            foreach (var err in await StartStoppedDependentsAsync(serviceName, limit, ct).ConfigureAwait(false))
-                Debug.WriteLine($"依赖服务启动: {err}"); // 单个依赖失败不阻断整体
-            return null;
-        }
-        catch (OperationCanceledException) { throw; }
-        catch (Exception ex)
-        {
-            return DescribeControlFailure(serviceName, ex, "启动");
-        }
-    }
-
     /// <summary>服务是否 RUNNING（巡检用快速判定；不存在/权限异常返回 false，不抛出）。</summary>
     public static bool IsRunning(string serviceName)
     {
@@ -120,13 +82,6 @@ public static class ServiceGuard
             return sc.Status == ServiceControllerStatus.Running;
         }
         catch { return false; }
-    }
-
-    /// <summary>确保服务 STOPPED（三段式，见类注释）；已停止幂等成功。</summary>
-    public static async Task<string?> EnsureStoppedAsync(string serviceName, TimeSpan? timeout = null, CancellationToken ct = default)
-    {
-        var errors = await EnsureAllStoppedAsync(new[] { serviceName }, timeout ?? DefaultTimeout, ct).ConfigureAwait(false);
-        return errors.Count == 0 ? null : string.Join("；", errors.Select(e => e.Error));
     }
 
     /// <summary>

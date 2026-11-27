@@ -14,6 +14,7 @@ using Ha.Core.Support;
 using Ha.Gui.Controls;
 using Ha.Gui.Dialogs;
 using Ha.Gui.Services;
+using Ha.Gui.Wizard;
 
 namespace Ha.Gui;
 

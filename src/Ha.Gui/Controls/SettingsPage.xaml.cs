@@ -127,13 +127,6 @@ public partial class SettingsPage : UserControl
         Render(force: true);
     }
 
-    /// <summary>选中指定分组（「重新出示配对码」等入口跳转过来时用）。</summary>
-    public void SelectGroup(string id)
-    {
-        for (var i = 0; i < Groups.Count; i++)
-            if (Groups[i].Id == id) GroupList.SelectedIndex = i;
-    }
-
     // ============ 内容 ============
 
     private void Render(bool force)

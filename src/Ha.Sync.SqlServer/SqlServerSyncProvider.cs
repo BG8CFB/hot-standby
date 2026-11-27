@@ -140,7 +140,6 @@ public sealed partial class SqlServerSyncProvider : ISyncProvider, IReplicaLagPr
         public DateTime LastQuarantineWarnUtc { get; set; } = DateTime.MinValue;
         public DateTime LastForeignFilesWarnUtc { get; set; } = DateTime.MinValue;
         public DateTime LastPromoteErrorEmitUtc { get; set; } = DateTime.MinValue;
-        public DateTime LastPromoteAttemptUtc { get; set; } = DateTime.MinValue;
         /// <summary>最近一次接管因预算耗尽而放弃了未应用的日志（状态里保留这条提示）。</summary>
         public bool PromoteBudgetExhausted { get; set; }
         /// <summary>滞后计时冻结的时刻与当时的「最后一次接收时间」（见 LagReferenceUtc）。</summary>

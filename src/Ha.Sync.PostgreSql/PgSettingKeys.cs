@@ -68,12 +68,6 @@ public static class PgSettingKeys
     public static string? GetBinDir(SyncJobDefinition job) { var v = job.Settings.Get(BinDir); return v.Length == 0 ? null : v; }
     public static string? GetDataDir(SyncJobDefinition job) { var v = job.Settings.Get(DataDir); return v.Length == 0 ? null : v; }
 
-    public static string GetPeerHost(SyncJobDefinition job)
-    {
-        var v = job.Settings.Get(PeerHost);
-        return v.Length > 0 ? v : (Ha.Core.Contracts.SyncRuntime.PeerAddress ?? "127.0.0.1");
-    }
-
     public static int GetPeerPort(SyncJobDefinition job)
         => job.Settings.GetInt(PeerPort, GetPort(job));
 

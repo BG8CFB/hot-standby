@@ -38,9 +38,6 @@ public partial class JoinConfirmStep : ApplyPageBase
     /// <summary>等待主节点心跳的秒数（测试里调短）。</summary>
     internal int PeerWaitSeconds { get; set; } = 15;
 
-    /// <summary>进度列表（测试读取等待心跳时的文字）。</summary>
-    internal StepList ProgressList => Progress;
-
     public override async Task EnterAsync()
     {
         // 失败后跳回上一步再回来：回到未执行状态，重新显示摘要
