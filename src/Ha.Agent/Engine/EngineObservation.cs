@@ -5,13 +5,18 @@ using Ha.Net;
 namespace Ha.Agent.Engine;
 
 /// <summary>
-/// 计划内交接的待确认：本机（原主）已让出主角色并应答了对端，对端须在 <see cref="DeadlineUtc"/> 前以主节点心跳出现；
+/// 计划内交接的待确认：本机（原主）已让出主角色并应答了对端，对端须在时限内以主节点心跳出现；
 /// 逾期未出现则本机收回主角色（Reclaim），不让集群停在「无人持有 VIP」的状态。
+/// 时限自 <see cref="StartedUtc"/>（本机让出完成的时刻）起算；对端每发来一包「正在 SwitchoverIn 会话」的心跳，
+/// <see cref="SessionSeenUtc"/> 就刷新——对端仍在为升主干活，本机就不回收（回收与升主之间由此互锁）。
 /// </summary>
 public sealed record SwitchoverHandoff
 {
     public string SessionId { get; init; } = "";
-    public DateTime DeadlineUtc { get; init; }
+    /// <summary>本机让出完成、开始等待对端升主的时刻。</summary>
+    public DateTime StartedUtc { get; init; }
+    /// <summary>最近一次收到对端「SwitchoverIn 会话内」心跳的时刻；从未收到为 null。</summary>
+    public DateTime? SessionSeenUtc { get; init; }
     public string PeerName { get; init; } = "";
 }
 
@@ -48,6 +53,8 @@ public sealed record ObservationView
     public string? WitnessAddress { get; init; }
     public bool? WitnessReachable { get; init; }
     public int WitnessOkCount { get; init; }
+    /// <summary>连续判定「见证不可达」的探测窗数（每窗 2s）：隔离自停要求它满确认数，与接管侧的可达确认对称。</summary>
+    public int WitnessFailStreak { get; init; }
     public int WitnessConfirmCount { get; init; }
     /// <summary>本轮判死后是否已出过一次探测结果（未出过时不做接管结论，避免用上一轮的陈旧证据）。</summary>
     public bool PeerProbeDone { get; init; }
@@ -99,11 +106,18 @@ public sealed record ObservationView
     public int ResyncGateSec { get; init; }
     public int NicErrorDelayMs { get; init; }
     public int HeartbeatIntervalMs { get; init; }
+    /// <summary>计划内切换升主前的最终追平预算：交接回收的时限随它伸缩（对端合法的升主耗时里它是最大的一项）。</summary>
+    public TimeSpan CatchUpBudget { get; init; }
     public string SelfName { get; init; } = "";
     public string PeerName { get; init; } = "";
 
     /// <summary>各同步任务的当前状态（锁外先行取得）；可能为空列表。</summary>
     public IReadOnlyList<SyncJobStatus> Jobs { get; init; } = Array.Empty<SyncJobStatus>();
+
+    /// <summary>对端在线且角色样本在新鲜度窗口内（<see cref="EngineObservation.PeerSampleFreshness"/>）：
+    /// 凭样本做恢复 / 收回这类「绑 VIP」决策前须确认样本没有过旧——长心跳间隔下在线与新鲜是两回事。</summary>
+    public bool PeerRoleSampleFresh =>
+        PeerAlive && PeerLastSeenUtc > NowUtc - EngineObservation.PeerSampleFreshness;
 }
 
 /// <summary>一次心跳到达在锁内产生的、需要锁外处理的副作用（日志用）。</summary>
@@ -162,6 +176,8 @@ public sealed class EngineObservation
     // ---- 探测结果 ----
     internal bool? WitnessReachable;
     internal int WitnessOkCount;
+    /// <summary>连续判定「见证不可达」的探测窗数；见证一旦可达即清零，新的判死 episode 从零起算。</summary>
+    internal int WitnessFailStreak;
     internal bool? PeerHostReachable;
     internal bool? PeerAgentAlive;
     internal int PeerDownStreak;
@@ -249,6 +265,11 @@ public sealed class EngineObservation
             PeerMissedBeats = 0;
             PeerDownStreak = 0;
             PeerProbeDone = false;
+            // 探测轮只在判死期间跑（ScheduleProbeRound），对端恢复在线后不再刷新——
+            // 隔离期得出的「见证/对端不可达」若不清空会作为陈旧值一直显示在 status 里误导排查
+            WitnessReachable = null;
+            PeerHostReachable = null;
+            PeerAgentAlive = null;
             var restored = !PeerAlive;
             PeerAlive = true;
             if (restored) LastIsolationEvalUtc = DateTime.MinValue; // 心跳恢复：隔离恢复改为按节拍计，立即开始计第一窗
@@ -335,6 +356,7 @@ public sealed class EngineObservation
                 PeerDownStreak = 0;
                 PeerProbeDone = false;
                 WitnessOkCount = 0; // 新的判死 episode 从零积累见证确认
+                WitnessFailStreak = 0; // 隔离判定同样按本 episode 的连续不可达计数
             }
             else if (peerDead && PeerLastSeenUtc == DateTime.MinValue && !NeverSeenDeadLogged)
             {
@@ -347,11 +369,14 @@ public sealed class EngineObservation
         }
     }
 
-    /// <summary>记录一轮探测结论：见证是否可达、对端主机是否可达、对端 Agent 端口是否应答。</summary>
+    /// <summary>记录一轮探测结论：见证是否可达、对端主机是否可达、对端 Agent 端口是否应答。
+    /// 探测结论只属于判死期：对端心跳已恢复时丢弃在途探测轮的结论——判死起的那轮最长跑数秒，
+    /// 几乎总与恢复时刻重叠，照写会把恢复前发出的探测结果留在 status 里误导排查。</summary>
     internal void RecordProbeRound(bool? witnessReachable, bool? peerHostReachable, bool? peerAgentAlive, bool peerDown, DateTime nowUtc)
     {
         lock (_lock)
         {
+            if (PeerAlive) return;
             LastProbeRoundUtc = nowUtc;
             PeerProbeDone = true;
             ProbeRoundSeq++;
@@ -361,6 +386,8 @@ public sealed class EngineObservation
                 // 衰减式计数（Hyper-V 矩阵实测教训）：瞬断只衰减一格，持续不可达 3 个检查窗内归零
                 if (w) WitnessOkCount++;
                 else WitnessOkCount = Math.Max(0, WitnessOkCount - 1);
+                // 不可达侧对称计数：一次丢包不隔离，连续满确认数才隔离
+                WitnessFailStreak = w ? 0 : WitnessFailStreak + 1;
             }
             PeerHostReachable = peerHostReachable;
             PeerAgentAlive = peerAgentAlive;

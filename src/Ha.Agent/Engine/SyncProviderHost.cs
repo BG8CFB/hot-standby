@@ -88,11 +88,23 @@ public interface ISyncProviderHost
 /// </summary>
 public interface ISyncProviderHostEx : ISyncProviderHost
 {
+    /// <summary>
+    /// 计划内切换的预排空（冻结之前、应用仍在写）：对全部任务做一次尽力追赶。返回没能在预算内追平的任务名——
+    /// 只是信息，调用方不因此回滚（这一段的目的就是把滞后压小，让随后停业务后的终排空只剩几秒）。
+    /// </summary>
+    Task<IReadOnlyList<string>> PreDrainAllAsync(TimeSpan budget, CancellationToken ct);
+
     /// <summary>计划内切换第一步：冻结本机写入（实现了 IPlannedSwitchoverHook 的任务）。返回冻结失败的任务名。</summary>
     Task<IReadOnlyList<string>> FreezeAllAsync(CancellationToken ct);
 
-    /// <summary>计划内切换：把截至当前的本机变更全部送达对端并确认（整体预算）。返回未排空的任务名。</summary>
+    /// <summary>计划内切换：把截至当前的本机变更全部送达对端并确认（整体预算，各任务共享同一截止时刻）。返回未排空的任务名。</summary>
     Task<IReadOnlyList<string>> DrainAllAsync(TimeSpan totalBudget, CancellationToken ct);
+
+    /// <summary>
+    /// 所有任务升主，并把升主失败的任务名回报给调用方（<see cref="ISyncProviderHost.PromoteAllAsync"/> 只记日志）：
+    /// 单个任务升主失败时节点带着「某任务不可写 / 方向未翻转」对外服务，必须进快照与健康评估。
+    /// </summary>
+    Task<IReadOnlyList<string>> PromoteAllReportingFailuresAsync();
 
     /// <summary>解除冻结（切换中止回滚，或切换完成后的收尾）。返回解除失败的任务名。</summary>
     Task<IReadOnlyList<string>> UnfreezeAllAsync(CancellationToken ct);
@@ -339,19 +351,33 @@ public sealed class SyncProviderHost : ISyncProviderHostEx
     /// 第二步是方向翻转的关键：Files Provider 依赖 StartAsync(role) 重启推送方向，
     /// DB Provider 依赖它重启监控循环（实测教训：漏掉此步 → 接管后新主文件任务永不推送）。
     /// </summary>
-    public async Task PromoteAllAsync()
+    public async Task PromoteAllAsync() => await PromoteAllReportingFailuresAsync().ConfigureAwait(false);
+
+    /// <summary>所有任务升主；单个任务的失败（PromoteAsync 报错或抛异常）记入返回清单，任务仍按主角色启动——
+    /// 返回清单交给引擎进快照与健康评估，不再只有一行日志。</summary>
+    public async Task<IReadOnlyList<string>> PromoteAllReportingFailuresAsync()
     {
+        var failed = new List<string>();
         foreach (var (job, provider, cts) in SnapshotRuntimes())
         {
             try
             {
                 var err = await provider.PromoteAsync(job).ConfigureAwait(false);
-                if (err is not null) _log($"任务 [{job.Name}] 升主失败: {err}");
+                if (err is not null)
+                {
+                    failed.Add(job.Name);
+                    _log($"任务 [{job.Name}] 升主失败: {err}");
+                }
                 await provider.StartAsync(job, NodeRole.Primary, cts.Token).ConfigureAwait(false);
                 _log($"任务 [{job.Name}] 已以主角色重启");
             }
-            catch (Exception ex) { _log($"任务 [{job.Name}] Promote 异常: {ex.Message}"); }
+            catch (Exception ex)
+            {
+                failed.Add(job.Name);
+                _log($"任务 [{job.Name}] Promote 异常: {ex.Message}");
+            }
         }
+        return failed;
     }
 
     /// <summary>所有任务降级 = DemoteAsync + StartAsync(Standby)（原因同 PromoteAllAsync）。</summary>
@@ -372,8 +398,8 @@ public sealed class SyncProviderHost : ISyncProviderHostEx
 
     // ---------------- 计划内切换钩子 ----------------
 
-    /// <summary>对每个任务执行计划内切换钩子。未实现 IPlannedSwitchoverHook 的 Provider 视为「无需静默」——
-    /// 排空阶段把它们记一次提示（切换可能丢失最后一批变更），冻结 / 解冻静默跳过。返回失败的任务名。</summary>
+    /// <summary>对每个任务执行计划内切换的冻结 / 解冻钩子。未实现 IPlannedSwitchoverHook 的 Provider 视为「无需静默」，静默跳过。
+    /// 返回失败的任务名。</summary>
     private async Task<IReadOnlyList<string>> ForEachHookAsync(
         Func<SyncJobDefinition, IPlannedSwitchoverHook, Task<string?>> action, string what)
     {
@@ -382,19 +408,15 @@ public sealed class SyncProviderHost : ISyncProviderHostEx
         {
             try
             {
-                if (provider is not IPlannedSwitchoverHook hook)
-                {
-                    if (what == "排空") _log($"任务 [{job.Name}] 的 Provider 不支持排空，切换可能丢失最后一批变更（该任务按无需静默处理）");
-                    continue;
-                }
+                if (provider is not IPlannedSwitchoverHook hook) continue;
                 var err = await action(job, hook).ConfigureAwait(false);
                 if (err is not null)
                 {
                     failed.Add(job.Name);
-                    if (what != "排空") _log($"任务 [{job.Name}]{what}失败: {err}");
+                    _log($"任务 [{job.Name}]{what}失败: {err}");
                 }
             }
-            catch (OperationCanceledException) when (what != "排空")
+            catch (OperationCanceledException)
             {
                 failed.Add(job.Name);
             }
@@ -410,8 +432,67 @@ public sealed class SyncProviderHost : ISyncProviderHostEx
     public Task<IReadOnlyList<string>> FreezeAllAsync(CancellationToken ct) =>
         ForEachHookAsync((job, hook) => hook.FreezeWritesAsync(job, ct), "冻结写入");
 
+    /// <summary>
+    /// 预排空（应用不停）：全部任务并行做一次尽力追赶，共享同一截止时刻。没追平只回报，不算失败。
+    /// 未实现 IPlannedSwitchoverHook 的 Provider 没有「追赶」动作可做（它的常规同步本来就在跑），跳过。
+    /// </summary>
+    public Task<IReadOnlyList<string>> PreDrainAllAsync(TimeSpan budget, CancellationToken ct) =>
+        DrainAsync(budget, ct, preDrain: true);
+
+    /// <summary>终排空（已冻结、已停业务）：全部任务并行排空，共享同一截止时刻——N 个任务的总耗时仍是 budget，不是 N×budget。</summary>
     public Task<IReadOnlyList<string>> DrainAllAsync(TimeSpan totalBudget, CancellationToken ct) =>
-        ForEachHookAsync((job, hook) => hook.DrainToPeerAsync(job, totalBudget, ct), "排空");
+        DrainAsync(totalBudget, ct, preDrain: false);
+
+    private async Task<IReadOnlyList<string>> DrainAsync(TimeSpan budget, CancellationToken ct, bool preDrain)
+    {
+        if (budget <= TimeSpan.Zero) return Array.Empty<string>();
+        var runtimes = SnapshotRuntimes();
+        var targets = new List<(SyncJobDefinition Job, ISyncProvider Provider, CancellationTokenSource Cts)>();
+        foreach (var rt in runtimes)
+        {
+            if (rt.Provider is IPlannedSwitchoverHook)
+            {
+                targets.Add(rt);
+                continue;
+            }
+            // 未实现钩子的 Provider 视为「无需静默」：终排空时必须注明切换可能丢失最后一批变更（预排空只是尽力追赶，不必再说）
+            if (!preDrain)
+                _log($"任务 [{rt.Job.Name}] 的 Provider 不支持排空，切换可能丢失最后一批变更（该任务按无需静默处理）");
+        }
+        var notDrained = new List<string>();
+        if (targets.Count == 0) return notDrained;
+        var deadline = DateTime.UtcNow + budget;
+        await Task.WhenAll(targets.Select(async rt =>
+        {
+            // 各任务同时起跑，每个拿到的是「此刻到截止时刻」的剩余预算：整体耗时以 budget 封顶
+            var remaining = deadline - DateTime.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+            {
+                lock (notDrained) notDrained.Add(rt.Job.Name);
+                return;
+            }
+            try
+            {
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, rt.Cts.Token);
+                var err = await ((IPlannedSwitchoverHook)rt.Provider).DrainToPeerAsync(rt.Job, remaining, linked.Token).ConfigureAwait(false);
+                if (err is null) return;
+                lock (notDrained) notDrained.Add(rt.Job.Name);
+                _log(preDrain
+                    ? $"任务 [{rt.Job.Name}] 预排空：{budget.TotalSeconds:0}s 内未追平（{err}）——业务未中断，继续切换流程"
+                    : $"任务 [{rt.Job.Name}] 排空失败: {err}");
+            }
+            catch (OperationCanceledException)
+            {
+                lock (notDrained) notDrained.Add(rt.Job.Name);
+            }
+            catch (Exception ex)
+            {
+                lock (notDrained) notDrained.Add(rt.Job.Name);
+                _log($"任务 [{rt.Job.Name}] {(preDrain ? "预排空" : "排空")}异常: {ex.Message}");
+            }
+        })).ConfigureAwait(false);
+        return notDrained;
+    }
 
     public Task<IReadOnlyList<string>> UnfreezeAllAsync(CancellationToken ct) =>
         ForEachHookAsync((job, hook) => hook.UnfreezeWritesAsync(job, ct), "解除冻结");
@@ -436,7 +517,9 @@ public sealed class SyncProviderHost : ISyncProviderHostEx
         }
     }
 
-    /// <summary>恢复所有任务（按当前角色重新 StartAsync）；清除全部暂停标记。</summary>
+    /// <summary>恢复所有任务（按当前角色重新 StartAsync）；清除全部暂停标记。
+    /// 未处于暂停态的任务跳过——「PauseAll → ResumeJob(X) → ResumeAll」这类序列里 X 已被单独恢复，
+    /// 再次 StartAsync 会给它起第二个监控循环（StartAsync 不要求可重入，与 ResumeJobAsync 同一防护）。</summary>
     public async Task ResumeAllAsync(NodeRole role)
     {
         lock (_lock)
@@ -446,6 +529,10 @@ public sealed class SyncProviderHost : ISyncProviderHostEx
         }
         foreach (var (job, provider, cts) in SnapshotRuntimes())
         {
+            lock (_lock)
+            {
+                if (_startedIds.Contains(job.Id)) continue;
+            }
             try
             {
                 await provider.StartAsync(job, role, cts.Token).ConfigureAwait(false);
@@ -524,7 +611,10 @@ public sealed class SyncProviderHost : ISyncProviderHostEx
                         _startedIds.Add(job.Id);
                         _seedPendingIds.Remove(job.Id);
                     }
-                    _log($"任务 [{job.Name}] reconcile 完成（已重新种子并启动）");
+                    // InitialSyncAsync 返回 null 不等于「实际推送了种子」——Provider 内部的去重门（同任务种子
+                    // 已在跑 / 已完成）也返回 null。完成文案只声称确定发生的事（任务已启动），种子是否实际
+                    // 推送留给 Provider 自己的日志，排障时不会把「去重跳过」误读成「重新种子完成」
+                    _log($"任务 [{job.Name}] reconcile 完成（任务已按主角色启动；种子由 Provider 按需执行或去重跳过）");
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex) { _log($"任务 [{job.Name}] reconcile 异常: {ex.Message}"); }
@@ -642,7 +732,14 @@ public sealed class SyncProviderHost : ISyncProviderHostEx
         }
     }
 
-    public Task StopAllAsync()
+    /// <summary>停止全部任务的总预算：服务停止约 30 秒上限（SCM），留给引擎其余停止步骤足够的余量。</summary>
+    internal static readonly TimeSpan StopAllBudget = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// 停止全部任务：各任务并行停，整体以 <see cref="StopAllBudget"/> 封顶——此前逐个同步等待且无超时，
+    /// 一个卡住的 Provider 就能让引擎停止超过 SCM 的服务停止上限。超时未停的任务记日志，停止流程照常继续。
+    /// </summary>
+    public async Task StopAllAsync()
     {
         List<(SyncJobDefinition Job, ISyncProvider Provider, CancellationTokenSource Cts)> old;
         lock (_lock)
@@ -650,18 +747,34 @@ public sealed class SyncProviderHost : ISyncProviderHostEx
             old = _runtimes;
             _runtimes = new();
         }
-        foreach (var (job, provider, cts) in old)
+        if (old.Count == 0) return;
+        var stops = old.Select(async rt =>
         {
             try
             {
-                cts.Cancel();
-                provider.StopAsync(job).GetAwaiter().GetResult();
+                rt.Cts.Cancel();
+                var stop = rt.Provider.StopAsync(rt.Job);
+                var done = await Task.WhenAny(stop, Task.Delay(StopAllBudget)).ConfigureAwait(false);
+                if (done != stop)
+                {
+                    Observe(stop);
+                    _log($"任务 [{rt.Job.Name}] 停止超过 {StopAllBudget.TotalSeconds:0}s 仍未返回，停止流程不再等待它");
+                    return;
+                }
+                await stop.ConfigureAwait(false);
             }
-            catch (Exception ex) { _log($"任务 [{job.Name}] 停止异常: {ex.Message}"); }
-            finally { cts.Dispose(); }
+            catch (Exception ex) { _log($"任务 [{rt.Job.Name}] 停止异常: {ex.Message}"); }
+        }).ToList();
+        await Task.WhenAll(stops).ConfigureAwait(false);
+        foreach (var (_, _, cts) in old)
+        {
+            try { cts.Dispose(); } catch { /* 已释放 */ }
         }
-        return Task.CompletedTask;
     }
+
+    private static void Observe(Task task) =>
+        _ = task.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted,
+            TaskScheduler.Default);
 
     public List<SyncJobStatus> GetAllStatuses()
     {
@@ -686,7 +799,12 @@ public sealed class SyncProviderHost : ISyncProviderHostEx
         }
         if (!IsBuilt)
         {
-            result.Add(("同步任务运行时", "同步运行时尚未构建完成（大库初始同步或启动中），此刻升主无从判断副本是否就绪"));
+            // 「从未构建」与「构建中」是两种结论：前者说明引擎协商后没有触发构建（接管方应先补建），
+            // 后者只是大库种子 / 启动还没跑完（等它）。同一句话会让两种情况都只能干等
+            var state = Volatile.Read(ref _started);
+            result.Add(("同步任务运行时", state == 0
+                ? "同步任务运行时从未构建（引擎协商落定后应随后台构建启动）——接管前须先构建，否则无从判断副本是否就绪"
+                : "同步任务运行时构建中（大库初始同步或启动中），此刻升主无从判断副本是否就绪"));
             return result;
         }
         var runtimeIds = new HashSet<string>(runtimes.Select(r => r.Job.Id), StringComparer.Ordinal);
@@ -844,7 +962,10 @@ public sealed class SyncProviderHost : ISyncProviderHostEx
                     }
                     if (role == NodeRole.Primary && !provider.GetStatus(job.Id).InitialSyncDone)
                     {
-                        var err = await provider.InitialSyncAsync(job, NodeRole.Primary, cts.Token).ConfigureAwait(false);
+                        // 种子与启动都挂在「引擎的取消令牌 + 任务自己的」上：安全动作打断、引擎停止都能中断在途种子
+                        // （可达小时级），不然执行器被它占住期间隔离自停与双主收敛都排不上队
+                        using var seedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, cts.Token);
+                        var err = await provider.InitialSyncAsync(job, NodeRole.Primary, seedCts.Token).ConfigureAwait(false);
                         if (IsInitialSyncPending(provider, job, err)) LogPendingSeed(job.Name, err!);
                         else if (err is not null)
                         {
@@ -860,7 +981,8 @@ public sealed class SyncProviderHost : ISyncProviderHostEx
                         _log($"任务 [{job.Name}] 处于用户暂停状态，未随热重载启动");
                         continue;
                     }
-                    await provider.StartAsync(job, role, cts.Token).ConfigureAwait(false);
+                    using var startCts = CancellationTokenSource.CreateLinkedTokenSource(ct, cts.Token);
+                    await provider.StartAsync(job, role, startCts.Token).ConfigureAwait(false);
                     lock (_lock) _startedIds.Add(job.Id);
                     _log($"同步任务 [{job.Name}] 已启动（角色 {role}）");
                 }

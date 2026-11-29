@@ -1,0 +1,112 @@
+<settings:SettingsForm x:Class="Ha.Gui.Settings.WitnessSettings"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:Ha.Gui.Controls"
+             xmlns:dlg="clr-namespace:Ha.Gui.Dialogs"
+             xmlns:settings="clr-namespace:Ha.Gui.Settings">
+    <!-- 设置 ▸ 仲裁见证：区分「对端宕机」与「网络中断」的第三方地址，以及与防脑裂有关的开关 -->
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Styles.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Icons.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Dialogs/DialogResources.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </UserControl.Resources>
+
+    <StackPanel>
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="主见证地址" Style="{StaticResource FieldLabel}" />
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="8" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBox x:Name="TbWitness" Style="{StaticResource InputBox}" MaxLength="255" />
+                    <ctl:CommandButton x:Name="BtnTestWitness" Grid.Column="2" Style="{StaticResource BtnSecondary}" Content="测试"
+                                       Click="BtnTestWitness_Click" Hint="按下面的探测方式实际探测一次" />
+                </Grid>
+                <ctl:ValidationHint x:Name="WitnessHint" Target="{Binding ElementName=TbWitness}" />
+                <TextBlock Style="{StaticResource FieldHint}" Text="通常填默认网关或交换机的管理地址。留空表示不使用见证。" />
+                <StackPanel x:Name="ProbeResult" Orientation="Horizontal" Visibility="Collapsed" Margin="0,6,0,0">
+                    <ctl:StatusIcon x:Name="ProbeIcon" Diameter="16" VerticalAlignment="Top" Margin="0,2,6,0" />
+                    <TextBlock x:Name="ProbeText" FontSize="13" Foreground="{StaticResource BrushText}" TextWrapping="Wrap" MaxWidth="380" />
+                </StackPanel>
+            </StackPanel>
+            <StackPanel Grid.Column="2">
+                <TextBlock Text="附加见证地址" Style="{StaticResource FieldLabel}" />
+                <TextBox x:Name="TbWitnesses" Style="{StaticResource InputBox}" />
+                <ctl:ValidationHint x:Name="WitnessesHint" Target="{Binding ElementName=TbWitnesses}" />
+                <TextBlock Style="{StaticResource FieldHint}" Text="主见证没有响应时再问这些地址；多个 IPv4 地址用分号分隔，任意一个可达即算有见证。" />
+            </StackPanel>
+        </Grid>
+        <Grid Margin="0,12,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="150" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="150" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="探测方式" Style="{StaticResource FieldLabel}" />
+                <ComboBox x:Name="CbProbe" Style="{StaticResource ComboIn}" SelectionChanged="CbProbe_Changed">
+                    <ComboBoxItem Content="ping" />
+                    <ComboBoxItem Content="TCP 端口" />
+                </ComboBox>
+            </StackPanel>
+            <StackPanel x:Name="TcpPortPanel" Grid.Column="2" Visibility="Collapsed">
+                <TextBlock Text="见证 TCP 端口" Style="{StaticResource FieldLabel}" />
+                <dlg:NumberBox x:Name="NumTcpPort" Min="1" Max="65535" Step="1" />
+                <ctl:ValidationHint x:Name="TcpPortHint" Target="{Binding ElementName=NumTcpPort}" />
+            </StackPanel>
+            <StackPanel Grid.Column="4">
+                <TextBlock Text="探测超时" Style="{StaticResource FieldLabel}" />
+                <dlg:NumberBox x:Name="NumTimeout" Min="100" Max="60000" Step="100" Unit="毫秒" />
+                <ctl:ValidationHint x:Name="TimeoutHint" Target="{Binding ElementName=NumTimeout}" />
+            </StackPanel>
+        </Grid>
+        <Grid Margin="0,12,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="150" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="确认次数" Style="{StaticResource FieldLabel}" />
+                <dlg:NumberBox x:Name="NumConfirm" Min="1" Max="99" Step="1" Unit="次" />
+                <ctl:ValidationHint x:Name="ConfirmHint" Target="{Binding ElementName=NumConfirm}" />
+            </StackPanel>
+            <TextBlock Grid.Column="2" Style="{StaticResource FieldHint}" Margin="0,22,0,0" VerticalAlignment="Top"
+                       Text="连续这么多次探测结果相同才下结论，避免一次网络抖动引起误判。" />
+        </Grid>
+        <CheckBox x:Name="ChkConfirmBefore" Style="{StaticResource CheckIn}" Margin="0,16,0,0"
+                  Content="心跳丢失后还要见证与对端探测都确认才切换"
+                  ToolTip="不勾选：心跳丢失次数一到就立即接管，不再做二次确认。适合禁用了 ping、无法探测见证的封闭网络。" />
+        <CheckBox x:Name="ChkStopApps" Style="{StaticResource CheckIn}" Margin="0,8,0,0"
+                  Content="网络隔离时停止本机的受控服务"
+                  ToolTip="对端和见证都联系不上时，本机可能被网络隔离：停止受控服务并释放虚拟 IP，宁可主动停机也不让两台同时对外服务。网络恢复后自动恢复。" />
+        <Grid Margin="0,16,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="320" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="接管前允许的数据延迟上限" Style="{StaticResource FieldLabel}" />
+                <dlg:NumberBox x:Name="NumLag" Min="0" Max="86400" Step="10" Unit="秒" />
+                <ctl:ValidationHint x:Name="LagHint" Target="{Binding ElementName=NumLag}" />
+            </StackPanel>
+            <TextBlock Grid.Column="2" Style="{StaticResource FieldHint}" Margin="0,22,0,0" VerticalAlignment="Top"
+                       Text="备节点接管前，数据落后超过这个时长就先不接管，等一等。0 表示不限制；强制接管不受它限制。" />
+        </Grid>
+    </StackPanel>
+</settings:SettingsForm>

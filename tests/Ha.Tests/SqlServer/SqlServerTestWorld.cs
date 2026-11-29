@@ -195,8 +195,9 @@ public sealed class FakeSqlNode
             ? Directory.EnumerateFiles(TaskDir()).Select(Path.GetFileName).Where(Ha.Sync.SqlServer.LogBackupFile.IsLogBackup).ToList()
             : new List<string>();
 
+    /// <summary>应用游标标记的第一行（文件名）；第二行若有是来源标记（source=local=本机降级时自己声明的旧链末尾）。</summary>
     public string ReadMarker() => File.Exists(Path.Combine(TaskDir(), BackupLayout.AppliedMarkerFileName))
-        ? File.ReadAllText(Path.Combine(TaskDir(), BackupLayout.AppliedMarkerFileName)).Trim() : "";
+        ? File.ReadAllLines(Path.Combine(TaskDir(), BackupLayout.AppliedMarkerFileName))[0].Trim() : "";
 
     public void WriteFile(string relativePath, string content)
     {
@@ -246,6 +247,8 @@ public abstract class SqlServerEnvBase : IDisposable
         SqlServerSyncProvider.SiblingTasksOverride = null;
         SqlServerSyncProvider.DriveSpaceOverride = null;
         SqlServerSyncProvider.LocalAddressesOverride = null;
+        SqlServerSyncProvider.LocalAddressCollectOverride = null;
+        SqlServerSyncProvider.SeedAbortWaitCeiling = TimeSpan.FromMinutes(10);
         SqlServerSyncProvider.MinReseedInterval = TimeSpan.FromMinutes(10);
         SqlServerSyncProvider.SeedBackoffFloor = TimeSpan.FromMinutes(1);
         SqlServerSyncProvider.SeedBackoffCeiling = TimeSpan.FromMinutes(30);
@@ -254,6 +257,7 @@ public abstract class SqlServerEnvBase : IDisposable
         SqlServerSyncProvider.StandbyPollInterval = TimeSpan.FromSeconds(2);
         SqlServerSyncProvider.LagAnchorDelay = TimeSpan.FromSeconds(30);
         SqlServerSyncProvider.PromoteRetryInterval = TimeSpan.FromSeconds(10);
+        SqlServerSyncProvider.ReseedingFlagMaxAge = TimeSpan.FromHours(2);
         SqlServerSyncProvider.TcpProbeOverride = null;
     }
 

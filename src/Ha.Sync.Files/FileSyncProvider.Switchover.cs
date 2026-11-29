@@ -103,8 +103,16 @@ public sealed partial class FileSyncProvider
     {
         var sw = Stopwatch.StartNew();
         var quiet = 0;
-        // 上一轮失败的条目（相对路径）：排空循环据此区分「第一次失败、退避后重试可能成功」与「重试仍失败」
-        var previousFailures = NoFailures;
+        var retriedIncomplete = false; // 备拉向的瞬时「清单不完整」只重试一轮
+        // 「上一轮失败」的条目（相对路径）：排空循环据此区分「第一次失败、退避后重试可能成功」与「重试仍失败」，
+        // 并决定这一轮是否无视单文件退避强制重试。
+        // 排空开始时已在单文件退避中的条目（排空前被应用占用、读到一半被改写、对端拒收）同样算「上一轮失败」：
+        // 冻结期间监控循环不消费退避（见 MonitorLoopAsync 的 Frozen 分支），不强制重试就只能等它到期——退避可达 300 秒，
+        // 排空预算必然耗尽，源目录里有常驻退避文件时每次计划内切换都会回滚。它们被强制重试后仍失败且本轮没有进展，
+        // 就是「重试仍失败」，不必再等一轮退避
+        var previousFailures = rt.ItemBackoff.Count > 0
+            ? new HashSet<string>(rt.ItemBackoff.Paths(), StringComparer.OrdinalIgnoreCase)
+            : NoFailures;
         using var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(ct, rt.Cts.Token);
         budgetCts.CancelAfter(budget);
         var token = budgetCts.Token;
@@ -126,7 +134,19 @@ public sealed partial class FileSyncProvider
                 if (!outcome.Completed)
                     return $"未排空：{outcome.Error}";
                 if (outcome.ScanIncomplete)
+                {
+                    // 备拉向的「清单不完整」可能只是一轮内的瞬时失败：主端在扫描期间创建又删除了一个临时目录，
+                    // 父层列举看到它、子层列举时已不在（404）。这不是重试改变不了的状态——隔一拍再试一轮，仍不完整才返回。
+                    // 推送向的同款情形只是暂停删除，不走到这里
+                    if (!rt.PushMode && !retriedIncomplete)
+                    {
+                        retriedIncomplete = true;
+                        await Task.Delay(DrainRoundGap, token);
+                        continue;
+                    }
                     return $"未排空：{outcome.Error}"; // 对端清单不完整：重试改变不了的状态
+                }
+                retriedIncomplete = false;
                 // 本轮失败的条目上一轮就失败过（退避到期重试仍失败），且本轮没有任何进展 = 条目持续失败：
                 // 重试改变不了的状态，如实返回，不把预算耗完。
                 // 第一次失败的条目不算：仅剩的那个文件可能此刻正在被写——快照读到一半被改写而放弃本轮（见 FileSnapshot），
@@ -152,9 +172,12 @@ public sealed partial class FileSyncProvider
                 if (remaining <= TimeSpan.Zero) break;
                 // 轻量静止确认：第一轮全量比对已静止，但剩余预算放不下再跑一轮全量（大目录单轮全量比对可达数十秒，
                 // 按原规则两轮全量永远到不了，计划内切换恒回滚）。两轮之间的全量比对只为接住「尚未被 Watcher 记到」的变更——
-                // 这部分用一个防抖窗口覆盖即可：等满窗口后仍无待处理变更即判静止；有新变更则回到循环，照常再做全量
+                // 这部分用一个防抖窗口覆盖即可：等满窗口后仍无待处理变更即判静止；有新变更则回到循环，照常再做全量。
+                // 它唯一的依据是「累积器为空」，只在有 Watcher 往累积器里记变更时成立。三种情况下它是空检查，必须回到全量：
+                // UseWatcher=false（没人记）；Watcher 缓冲溢出只置 RescanRequested（丢的事件要靠全量接住）；备拉向（备侧从不写累积器）
                 // （TimeSpan 乘 double 在 net4x 不可用，按 Tick 换算）
-                if (quiet == 1 && rt.Accumulator.PendingCount == 0
+                if (quiet == 1 && rt.PushMode && rt.Cfg.UseWatcher && !rt.RescanRequested
+                    && rt.Accumulator.PendingCount == 0
                     && remaining < TimeSpan.FromTicks((long)(roundDuration.Ticks * 1.2)))
                 {
                     var lightWait = rt.Accumulator.QuietWindow;
@@ -164,9 +187,11 @@ public sealed partial class FileSyncProvider
                 }
                 if (rt.NextRetryAfterUtc > DateTime.UtcNow)
                     break; // 对端不可达已进入任务级退避：预算内等不到恢复
-                // 单文件退避中的文件：等到它到期再试一轮，预算内等不到就是没排空
+                // 单文件退避中的文件：等到它到期再试一轮。预算内等不到它的下一次重试，排空的结果就已定
+                // （冻结期间没有别的路径会重试它，退避表非空就到不了「静止」），不必耗完预算再报
                 var wait = rt.ItemBackoff.NextDueUtc is DateTime due ? due - DateTime.UtcNow : DrainRoundGap;
-                if (wait > TimeSpan.Zero) await Task.Delay(wait < remaining ? wait : remaining, token);
+                if (wait > remaining) break;
+                if (wait > TimeSpan.Zero) await Task.Delay(wait, token);
             }
         }
         catch (OperationCanceledException)
@@ -213,7 +238,9 @@ public sealed partial class FileSyncProvider
     /// <summary>
     /// 完全镜像（用户明确发起，对应 job.resync）：以本机为准全量推送到对端，
     /// 并清除周期比对不碰的来历不明条目——目标端有、源端没有、且不是本任务同步来的文件。
-    /// 保护仍在：来历不明目录下面不动（它可能是目录联接，递归删除会顺着删到同步根之外），只在结果里列出请人工处理；
+    /// 来历不明文件不是直接删：回切场景下它正是原主故障前没来得及推出去的新文件——先移进对端的冲突隔离目录
+    /// （与分叉隔离同一通道）再清除，隔离了哪些文件、移到哪经事件与任务状态列出。
+    /// 保护仍在：来历不明目录下面不动（它可能是目录联接，递归删除会顺着删到同步根之外），只告警请人工处理；
     /// 本任务同步过、但在对端被改过的文件先隔离再覆盖。仅主节点（推送运行时）可执行。
     /// 返回 null=已执行；否则为原因。引擎的 ResyncJobAsync 应调用本方法（接口声明待加到 Ha.Core 契约）。
     /// </summary>

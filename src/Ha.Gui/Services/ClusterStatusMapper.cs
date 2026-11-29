@@ -944,17 +944,21 @@ public static class ClusterStatusMapper
             : enabled.Any(j => j.Condition == JobCondition.Syncing) ? "同步中"
             : enabled.All(j => j.Condition == JobCondition.Paused) ? "同步已暂停"
             : enabled.Any(j => j.Condition == JobCondition.WaitingPeer) ? "等待对端"
+            : enabled.Any(j => j.Condition == JobCondition.LagWarning) ? "同步延迟告警"
+            : enabled.Any(j => j.Condition == JobCondition.Pending) ? "待同步"
             : "数据已同步";
         var fromSelf = snap?.MyRole == NodeRole.Primary;
         var broken = enabled.Any(j => j.Condition == JobCondition.Broken);
-        var syncing = enabled.Any(j => j.Condition == JobCondition.Syncing);
+        // 同步中 / 待同步 / 等待对端 / 延迟告警都是中间态：黄色；只有全部任务真正追平才绿（R3G-03）
+        var inFlight = enabled.Any(j => j.Condition is JobCondition.Syncing or JobCondition.Pending
+            or JobCondition.WaitingPeer or JobCondition.LagWarning);
         return new LinkView(heartbeat, sync,
             tone == StatusTone.Muted || negotiating ? StatusTone.Muted : broken ? StatusTone.Danger : tone,
             fromSelf,
             $"数据 {(fromSelf ? "本机 → 对端" : "对端 → 本机")} · {sync}",
             tone == StatusTone.Muted || enabled.Count == 0 ? StatusTone.Muted
                 : broken ? StatusTone.Danger
-                : syncing ? StatusTone.Primary
+                : inFlight ? StatusTone.Warning
                 : StatusTone.Success);
     }
 

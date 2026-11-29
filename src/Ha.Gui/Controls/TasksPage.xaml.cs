@@ -142,9 +142,32 @@ public partial class TasksPage : UserControl
         JobBadge.Tone = job.Tone;
         JobBadge.Glyph = job.Glyph;
         JobKind.Text = job.Enabled ? job.KindText : $"{job.KindText} · 已停用";
-        JobFacts.Text = $"延迟 {job.LagText} · 队列 {job.QueueText} · 最后同步 {job.LastSyncText}";
+        JobFacts.Text = $"延迟 {JobNotes.DisplayStatus(job.LagText)} · 队列 {job.QueueText} · 最后同步 {job.LastSyncText}";
         JobDetail.Text = job.DetailText;
         JobDetail.Visibility = string.IsNullOrEmpty(job.DetailText) ? Visibility.Collapsed : Visibility.Visible;
+
+        // 后台服务的完整状态文字 + 需要解释时的说明（文件任务「来历不明的文件 N 个」：默认不会被删除，只有完全重新同步才清除）
+        var status = job.Raw?.Lag;
+        JobStatus.Text = string.IsNullOrEmpty(status) ? "" : "后台服务报告：" + JobNotes.DisplayStatus(status);
+        JobStatus.ToolTip = status;
+        JobStatus.Visibility = string.IsNullOrEmpty(status) ? Visibility.Collapsed : Visibility.Visible;
+        NotesList.Children.Clear();
+        foreach (var note in JobNotes.NotesFor(job.Definition, status))
+        {
+            var row = new Border
+            {
+                Background = StaticBrushes.WarnLight, CornerRadius = new CornerRadius(6), Padding = new Thickness(10, 8, 10, 8),
+                Margin = new Thickness(0, 8, 0, 0),
+            };
+            var line = new StackPanel { Orientation = Orientation.Horizontal };
+            line.Children.Add(new StatusIcon { Tone = StatusTone.Warning, Glyph = StatusGlyph.Alert, Diameter = 16, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 2, 6, 0) });
+            line.Children.Add(new TextBlock
+            {
+                Text = note, FontSize = Tokens.FontBody, Foreground = StaticBrushes.Text, TextWrapping = TextWrapping.Wrap, MaxWidth = 250,
+            });
+            row.Child = line;
+            NotesList.Children.Add(row);
+        }
 
         var hasError = !string.IsNullOrEmpty(job.LastError);
         ErrorSection.Visibility = hasError ? Visibility.Visible : Visibility.Collapsed;
@@ -311,7 +334,7 @@ public partial class TasksPage : UserControl
 
     // ============ 自动扫描数据库 ============
 
-    /// <summary>显示扫描结果：每个实例一行，右侧「添加为任务」带出连接参数。</summary>
+    /// <summary>显示扫描结果：每个实例一行，右侧「添加为任务」自动填入连接参数。</summary>
     public void ShowScanResults(IReadOnlyList<DbInstanceRow> rows, string? errorText)
     {
         DetailEmpty.Visibility = Visibility.Collapsed;
@@ -325,7 +348,7 @@ public partial class TasksPage : UserControl
             return;
         }
         ScanTitle.Text = $"发现 {rows.Count} 个数据库实例";
-        ScanHint.Text = "点「添加为任务」会带出连接参数，补上账号后保存。";
+        ScanHint.Text = "点「添加为任务」会自动填入连接参数，补上账号后保存。";
         foreach (var row in rows)
         {
             var grid = new Grid { Margin = new Thickness(0, 0, 0, 8) };

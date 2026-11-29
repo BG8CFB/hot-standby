@@ -165,12 +165,16 @@ public partial class ConfirmStep : ApplyPageBase
             case SaveOutcome.Rejected:
             {
                 // 被拒绝时没有落盘：先退出执行态，字段级原因才能把向导带回出错的步骤并显示在输入框下方；
-                // 定位不到的留在结果区的「详细信息」里
+                // 定位不到的留在结果区的「详细信息」里；没有字段清单时服务端原话是唯一线索，同样透出（R3G-02）
                 Progress.SetState(0, StepState.Failed, save.Text);
                 SetPhase(WizardPagePhase.Editing);
                 var unresolved = Host.ShowServerErrors(save.Errors);
-                Fail("应用配置失败：配置没有保存。", "请按输入框下方的提示修改后重试。",
-                    unresolved.Count == 0 ? null : string.Join("\n", unresolved.Select(e => e.Message)));
+                var reason = save.Reason?.Trim();
+                var lines = unresolved.Select(e => e.Message).ToList();
+                if (lines.Count == 0 && reason is { Length: > 0 }) lines.Add(reason);
+                Fail("应用配置失败：配置没有保存。",
+                    save.Errors.Count > 0 ? "请按输入框下方的提示修改后重试。" : "服务没有接受这次修改，原因见下方详细信息。",
+                    lines.Count == 0 ? null : string.Join("\n", lines));
                 return;
             }
             case SaveOutcome.Failed when save.Unconfirmed:

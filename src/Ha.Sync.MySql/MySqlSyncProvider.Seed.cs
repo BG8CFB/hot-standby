@@ -32,8 +32,9 @@ public sealed partial class MySqlSyncProvider
 
     /// <summary>
     /// 全量初始同步（主节点）：对端已有健康副本时跳过（服务重启不重复灌数据）；否则导出应用账号与业务库并
-    /// 推送到备节点的约定种子目录。用户发起的「完全镜像 / 选择数据源」走强制路径：先停并清除对端复制，
-    /// 再导出推送——对端不会因为「已有复制配置」被跳过。返回错误或 null。
+    /// 推送到备节点的约定种子目录。用户发起的「完全镜像 / 选择数据源」走强制路径：导出成功后先停并清除对端复制、
+    /// 清掉对端的待裁决标记，再推送，最后落强制标记——对端不会因为「已有复制配置」被跳过，也不会拿这份种子
+    /// 再做分叉预检。返回错误或 null。
     /// </summary>
     public async Task<string?> InitialSyncAsync(SyncJobDefinition job, NodeRole role, CancellationToken ct)
     {
@@ -45,6 +46,19 @@ public sealed partial class MySqlSyncProvider
         if (transfer is null)
             return Fail(st, "跨节点传输通道未就绪（SyncRuntime.Transfer 为空，引擎尚未启动或处于单机模式）");
 
+        // 在途去重门：引擎 reconcile 与后台 Rebuild 会同时各调一次，两个 mysqldump 写同一个 --result-file
+        // 会推出一份损坏的 dump。重入直接返回：进行中的那一次会把种子推到位
+        lock (_lock)
+        {
+            if (st.SeedRunning) return null;
+            st.SeedRunning = true;
+        }
+        try { return await SeedCoreAsync(job, s, st, transfer, ct); }
+        finally { lock (_lock) st.SeedRunning = false; }
+    }
+
+    private async Task<string?> SeedCoreAsync(SyncJobDefinition job, MySqlJobSettings s, JobState st, ISyncTransfer transfer, CancellationToken ct)
+    {
         var force = DetectForcedResync(st, job.Id);
         try
         {
@@ -57,9 +71,13 @@ public sealed partial class MySqlSyncProvider
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                var reason = $"对端 {EffectivePeerHost(s)}:{s.PeerPort} 副本探测失败（{DescribeException(ex)}），本轮不做种子";
+                // 对端 MySQL 连不上 ≠ 对端无副本：本轮不做种子。这也不是本机的同步故障（主库健康、副本探测只是
+                // 没做成）——状态 Syncing 带原因、WARN 限频，返回原因让引擎记「本轮未执行」
+                var reason = $"对端 {EffectivePeerHost(s)}:{s.PeerPort} 副本探测失败（{DescribeException(ex)}），本轮不做种子，等待对端数据库上线";
                 lock (_lock) st.SeedNote = reason;
-                return Fail(st, reason);
+                SetStatus(st, "Syncing", lag: reason);
+                EmitPeerWarnThrottled(st, job.Id, reason);
+                return reason;
             }
             if (!evaluation.Proceed)
             {
@@ -71,26 +89,17 @@ public sealed partial class MySqlSyncProvider
 
             if (force)
             {
-                // 完全镜像：先停并清除对端复制——对端从此不是「已有副本」，种子到达时会被导入
+                // 完全镜像先确认对端 MySQL 可达：不可达时连导出都不做（大库小时级），请求保留等下一轮
                 try
                 {
                     await using var peer = await MySqlAdminClient.OpenAsync(EffectivePeerHost(s), s.PeerPort, s.AdminUser, s.RootPassword, ct);
-                    await StopAndResetReplicaAsync(peer, ct);
+                    await peer.GetServerUuidAsync(ct);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     var reason = $"完全镜像暂未执行：无法连接对端 MySQL {EffectivePeerHost(s)}:{s.PeerPort}（{DescribeException(ex)}）。请求已保留，对端可达后自动继续";
                     lock (_lock) { st.SeedNote = reason; st.LastSeedPushUtc = DateTime.UtcNow; st.SeedPushFailures++; }
                     return Fail(st, reason);
-                }
-                // 对端若停在「数据分叉待人工裁决」：完全镜像就是那条人工裁决（放弃对端那部分写入）。
-                // 删掉对端的待裁决标记——对端见标记消失即转入等待重种子；之后种子万一导入不了被对端放弃，
-                // 本机下一次 reconcile 也不会再被这个标记挡住不重推
-                var peerHold = Path.Combine(SeedDir(), HoldMarkerName(job.Id));
-                if (await StatOnPeer(transfer, peerHold, ct) is not null)
-                {
-                    try { await transfer.DeleteOnPeerAsync(peerHold, ct); }
-                    catch (Exception ex) when (ex is not OperationCanceledException) { /* 删不掉：对端导入成功时自行解除 */ }
                 }
             }
 
@@ -111,9 +120,9 @@ public sealed partial class MySqlSyncProvider
             if (dbs.Count == 0)
                 return Fail(st, "没有可同步的用户数据库（系统库 mysql/information_schema/performance_schema/sys 已排除）。请在 Settings[\"Databases\"] 指定，或先在主库创建业务库");
 
-            // 导出源放临时目录：推送目标 SeedDir 是双端约定路径，若导出源同名同目录，
+            // 导出源放暂存目录（任务可指定，缺省系统临时目录）：推送目标 SeedDir 是双端约定路径，若导出源同名同目录，
             // 推送后删除本机导出源时会波及（单机双进程拓扑下两者是同一物理文件，e2e 实测种子被自删）
-            var localDir = LocalTempDir();
+            var localDir = LocalTempDir(s);
             Directory.CreateDirectory(localDir);
             var localDump = Path.Combine(localDir, SeedFileName(job.Id));
             var localUsers = Path.Combine(localDir, UsersFileName(job.Id));
@@ -124,7 +133,7 @@ public sealed partial class MySqlSyncProvider
 
             SetStatus(st, "Syncing", lag: $"正在 mysqldump 导出 {dbs.Count} 个库…（应用账号 {accountCount} 个已导出）" + WarnSuffix(sidWarn));
             var dumpArgs = SqlText.BuildDumpArgs(admin.Version, s.Host, s.Port, s.AdminUser, dbs, localDump);
-            var (dumpCode, dumpErr) = await MySqlTools.RunAsync(dump, dumpArgs, s.RootPassword, null, ct);
+            var (dumpCode, dumpErr) = await MySqlTools.RunAsync(dump, dumpArgs, s.RootPassword, null, ct, s.SeedTimeoutSec);
             if (dumpCode != 0)
             {
                 DeleteQuietly(localUsers);
@@ -148,6 +157,33 @@ public sealed partial class MySqlSyncProvider
                 return RegisterSeedFailure(st, "种子文件缺少复制坐标（--master-data 注释未找到），无法以文件位点模式挂载");
             }
 
+            if (force)
+            {
+                // 完全镜像：导出已成，现在才停并清除对端复制——对端从此不是「已有副本」，种子到达时会被导入。
+                // 放在导出之后：导出可能长达小时级，中途失败时对端的复制不该已经被清掉（否则对端无副本且要等退避）
+                try
+                {
+                    await using var peer = await MySqlAdminClient.OpenAsync(EffectivePeerHost(s), s.PeerPort, s.AdminUser, s.RootPassword, ct);
+                    await StopAndResetReplicaAsync(peer, ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    DeleteQuietly(localUsers);
+                    var reason = $"完全镜像暂未执行：无法连接对端 MySQL {EffectivePeerHost(s)}:{s.PeerPort}（{DescribeException(ex)}）。请求已保留，对端可达后自动继续";
+                    lock (_lock) { st.SeedNote = reason; st.LastSeedPushUtc = DateTime.UtcNow; st.SeedPushFailures++; }
+                    return Fail(st, reason);
+                }
+                // 对端若停在「数据分叉待人工裁决」：完全镜像就是那条人工裁决（放弃对端那部分写入）。
+                // 删掉对端的待裁决标记——对端见标记消失即转入等待重种子；之后种子万一导入不了被对端放弃，
+                // 本机下一次 reconcile 也不会再被这个标记挡住不重推
+                var peerHold = Path.Combine(SeedDir(), HoldMarkerName(job.Id));
+                if (await StatOnPeer(transfer, peerHold, ct) is not null)
+                {
+                    try { await transfer.DeleteOnPeerAsync(peerHold, ct); }
+                    catch (Exception ex) when (ex is not OperationCanceledException) { /* 删不掉：强制种子带强制标记，对端照常导入 */ }
+                }
+            }
+
             var remoteDump = Path.Combine(SeedDir(), SeedFileName(job.Id));
             var remoteUsers = Path.Combine(SeedDir(), UsersFileName(job.Id));
             SetStatus(st, "Syncing", lag: "正在推送种子文件到备节点…");
@@ -157,6 +193,15 @@ public sealed partial class MySqlSyncProvider
                 // 账号文件先到：备侧导入业务库之前要它
                 if (accountCount > 0) await transfer.PushToPeerAsync(localUsers, remoteUsers, ct);
                 await transfer.PushToPeerAsync(localDump, remoteDump, ct);
+                // 强制标记最后落位，相当于这份种子的「提交」：半途失败的推送不会留下它，
+                // 对端不会把之后到达的自动种子误当成人工裁决
+                if (force)
+                {
+                    var localForce = Path.Combine(localDir, ForceMarkerName(job.Id));
+                    WriteMarker(localForce, "forced-seed");
+                    await transfer.PushToPeerAsync(localForce, ForceMarkerPath(job.Id), ct);
+                    DeleteQuietly(localForce);
+                }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -340,6 +385,17 @@ public sealed partial class MySqlSyncProvider
     }
 
     private static string WarnSuffix(string? warn) => string.IsNullOrEmpty(warn) ? "" : $"（注意：{warn}）";
+
+    /// <summary>对端探测失败类告警限频（同一任务 PeerWarnInterval 内只报一次）。</summary>
+    private void EmitPeerWarnThrottled(JobState st, string jobId, string message)
+    {
+        lock (_lock)
+        {
+            if (DateTime.UtcNow - st.LastPeerWarnUtc < PeerWarnInterval) return;
+            st.LastPeerWarnUtc = DateTime.UtcNow;
+        }
+        EventSink.Warn($"任务 {jobId} {message}");
+    }
 
     internal static string DescribeBackoff(TimeSpan wait) =>
         wait.TotalSeconds < 60 ? $"{(int)wait.TotalSeconds} 秒" : $"{(int)wait.TotalMinutes} 分钟";

@@ -2,7 +2,8 @@
   <!-- 三轨兼容的中央补给层。放在 targets（而非 props）是因为 Directory.Build.props 先于各 csproj
        求值，读不到 TargetFramework，无法按 TFM 加条件。
        轨道划分：net10.0-windows=现代轨(Win10 1607+/Server 2016+)；net48=老系统轨(Server 2008 R2 SP1
-       ~2012 R2/Win7~8.1，4.8 为该段最高可装 .NET Fx)；net462=2008 SP2 轨(该系统最高仅 4.6.2)。 -->
+       ~Server 2025/Win7~Win11，安装器唯一打包轨)；net462=Fx 兼容层的编译期回归轨——支持地板已上移到
+       2008 R2 SP1(装不上 4.8 的系统不再交付)，net462 不发布、Ha.Tests 也不跑它，仅保证源码可编译。 -->
   <ItemGroup Condition="'$(TargetFrameworkIdentifier)' == '.NETFramework'">
     <!-- 免装 4.6.2/4.8 targeting pack：任何机器上都能编译 net4x 目标 -->
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="All" />

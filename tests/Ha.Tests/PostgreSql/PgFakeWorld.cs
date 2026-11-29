@@ -88,6 +88,11 @@ public sealed class FakePgNode
     public bool InRecovery;
     /// <summary>pg_stat_wal_receiver.status；空串=接收器进程不在。</summary>
     public string ReceiverStatus = "";
+    /// <summary>故障注入：连接正常建立时接收器也停在这个状态（startup / catchup：正在重试连接的卡住备库）。
+    /// 此时主库侧没有对应的 walsender 行（连接尚未建立）。</summary>
+    public string? ReceiverStatusOverride;
+    /// <summary>故障注入：SELECT version() 报错（口令错、权限不足等），其余语句正常。</summary>
+    public bool VersionQueryFails;
     public string ReceiverSlot = "";
     public ulong? ReceivedLsn;
     public ulong? ReplayLsn;
@@ -105,6 +110,9 @@ public sealed class FakePgNode
     public List<string> Sql { get { lock (_sqlLock) return new List<string>(_sql); } }
 
     internal void Record(string sql) { lock (_sqlLock) _sql.Add(sql); }
+
+    /// <summary>清空已记录的 SQL（用例分阶段断言）。</summary>
+    public void ClearSql() { lock (_sqlLock) _sql.Clear(); }
 
     public bool HasSql(string fragment) => Sql.Any(s => s.Contains(fragment, StringComparison.OrdinalIgnoreCase));
 
@@ -202,8 +210,13 @@ public sealed class FakePgWorld
         var u = sql.Trim();
         if (!n.Running || n.Unreachable) throw Refused(n.Host, n.Port);
         var v = n.VersionTextOverride ?? n.Version;
-        if (u.StartsWith("SELECT version()", StringComparison.OrdinalIgnoreCase)) return v;
+        if (u.StartsWith("SELECT version()", StringComparison.OrdinalIgnoreCase))
+        {
+            if (n.VersionQueryFails) throw PgError("28P01", "password authentication failed for user \"postgres\"");
+            return v;
+        }
         if (u.StartsWith("SELECT pg_is_in_recovery()", StringComparison.OrdinalIgnoreCase)) return n.InRecovery ? "True" : "False";
+        if (u.StartsWith("SELECT timeline_id FROM pg_control_checkpoint()", StringComparison.OrdinalIgnoreCase)) return n.Timeline.ToString(CultureInfo.InvariantCulture);
         if (u.StartsWith("SELECT pg_current_wal_lsn()", StringComparison.OrdinalIgnoreCase))
             return n.InRecovery ? throw PgError("55000", "cannot execute pg_current_wal_lsn() during recovery") : LsnText(n.CurrentLsn);
         if (u.StartsWith("SELECT pg_last_wal_receive_lsn()", StringComparison.OrdinalIgnoreCase)) return n.ReceivedLsn is { } r ? LsnText(r) : null;
@@ -420,10 +433,11 @@ public sealed class FakePgWorld
                 s.ReceiverStatus = ""; // 接收器进程连不上就退出，重连间隔里没有行
                 continue;
             }
-            s.ReceiverStatus = "streaming";
+            s.ReceiverStatus = s.ReceiverStatusOverride ?? "streaming";
             s.ReceivedLsn = t.CurrentLsn;
             s.ReplayLsn = LagBytes > 0 && t.CurrentLsn > LagBytes ? t.CurrentLsn - LagBytes : t.CurrentLsn;
             s.LastReplayUtc = t.LastWriteUtc;
+            if (s.ReceiverStatusOverride is not null) continue; // startup/catchup：复制连接还没建立，主库侧看不到 walsender
             t.Senders.Add(new FakeWalSender { Client = s });
             if (s.StreamSlot.Length > 0)
             {
@@ -615,6 +629,7 @@ public sealed class FakePgWorld
         if (RewindFails || source.InRecovery) return (1, RewindError);
 
         // 真实 pg_rewind（PG16 实测）：把源库的整套配置文件拷到目标；删除目标里源库没有的文件/目录
+        var divergedTimeline = target.Timeline;
         target.InRecovery = false;
         target.Timeline = source.Timeline;
         target.ReceiverStatus = "";
@@ -631,7 +646,11 @@ public sealed class FakePgWorld
             if (fileName.StartsWith("hotha", StringComparison.OrdinalIgnoreCase) || fileName is "standby.signal" or "recovery.conf")
                 TryDelete(entry);
         }
-        return (0, "pg_rewind: Done!");
+        // 真实 pg_rewind 的进度输出（12+ 走 stdout 的 pg_log_info，10/11 走 stderr）：分叉位点是量化本地写入丢失的唯一来源
+        const string diverged = "0/3000148";
+        return (0, "pg_rewind: connected to server\npg_rewind: servers diverged at WAL location " + diverged
+            + " on timeline " + divergedTimeline + "\npg_rewind: rewinding from lsx " + diverged + " to " + LsnText(source.CurrentLsn)
+            + "\npg_rewind: reading source server list\npg_rewind: done!");
     }
 
     private (int, string) Ctl(IReadOnlyList<string> args)

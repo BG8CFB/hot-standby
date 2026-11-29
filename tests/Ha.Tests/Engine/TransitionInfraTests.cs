@@ -174,6 +174,147 @@ public class TransitionExecutorTests
         Assert.Equal(new[] { (string?)null, "守卫阻断" }, errors.Take(2));
     }
 
+    // ============================ 第二轮：安全动作打断 / 遗弃 / 看门狗 ============================
+
+    [Fact]
+    public async Task ENG209_安全动作打断在途的可中断变更_被打断的配置应用在其后重跑()
+    {
+        using var dir = new TempDir();
+        var journal = new TransitionJournal(System.IO.Path.Combine(dir.Path, "transition.json"));
+        var order = new List<string>();
+        var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        TransitionExecutor executor = null!;
+        executor = new(async ctx =>
+        {
+            lock (order) order.Add($"{ctx.Request.Kind}{(ctx.Request.Resumed ? "(重跑)" : "")}");
+            if (ctx.Request.Kind == TransitionKind.ApplyConfig && !ctx.Request.Resumed)
+            {
+                started.TrySetResult(true);
+                await Task.Delay(Timeout.Infinite, ctx.Token); // 大库种子：可中断的等待
+                return null;
+            }
+            if (ctx.Request.Kind == TransitionKind.ApplyConfig) Assert.True(ctx.Preempted == false);
+            return null;
+        }, journal, _ => { }, _ => { }, CancellationToken.None);
+        try
+        {
+            Assert.Null(executor.Submit(new TransitionRequest { Kind = TransitionKind.ApplyConfig, Reason = "配置" }, out var first));
+            await TestWait.Within(started.Task, TimeSpan.FromSeconds(5), "配置应用开始");
+            var isolate = new TransitionRequest { Kind = TransitionKind.Isolate, Reason = "隔离", Automatic = true };
+            Assert.Null(executor.Preempt(isolate, out var safety));
+            var firstResult = await TestWait.Within(first!, TimeSpan.FromSeconds(5), "被打断的配置应用给出结果");
+            Assert.Contains("打断", firstResult);
+            Assert.Null(await TestWait.Within(safety!, TimeSpan.FromSeconds(5), "安全动作在它收尾之后执行"));
+            // 被打断的配置应用在安全动作之后自动重跑
+            await TestWait.Within(Task.Run(async () => { while (order.Count < 3) await Task.Delay(20); }), TimeSpan.FromSeconds(5), "重跑完成");
+            Assert.Equal(new[] { "ApplyConfig", "Isolate", "ApplyConfig(重跑)" }, order);
+            Assert.Null(journal.Read().Entry);
+        }
+        finally { Stop(executor); }
+    }
+
+    [Fact]
+    public async Task ENG209_不可打断的在途变更_安全动作不被受理_按普通提交处理()
+    {
+        using var dir = new TempDir();
+        var journal = new TransitionJournal(System.IO.Path.Combine(dir.Path, "transition.json"));
+        var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        TransitionExecutor executor = new(async ctx =>
+        {
+            started.TrySetResult(true);
+            await gate.Task;
+            return null;
+        }, journal, _ => { }, _ => { }, CancellationToken.None);
+        try
+        {
+            Assert.Null(executor.Submit(new TransitionRequest { Kind = TransitionKind.SwitchoverOut, Reason = "让出" }, out var first));
+            await TestWait.Within(started.Task, TimeSpan.FromSeconds(5), "让出开始");
+            var rejected = executor.Preempt(new TransitionRequest { Kind = TransitionKind.Isolate, Reason = "隔离" }, out var result);
+            Assert.NotNull(rejected);
+            Assert.Contains("不可打断", rejected);
+            Assert.Null(result);
+            Assert.True(executor.IsBusy);
+            gate.SetResult(true);
+            await TestWait.Within(first!, TimeSpan.FromSeconds(5), "让出照常完成");
+        }
+        finally { Stop(executor); }
+    }
+
+    [Fact]
+    public async Task ENG216_停止宽限超时后遗弃在途变更_迟到的续体不再写日志也不再往下走()
+    {
+        using var dir = new TempDir();
+        var journal = new TransitionJournal(System.IO.Path.Combine(dir.Path, "transition.json"));
+        var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var afterAbandon = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var abandonedSeen = -1;
+        var hostCalls = 0;
+        TransitionExecutor executor = new(async ctx =>
+        {
+            ctx.DeclareSteps("冻结写入", "停止受控服务", "解绑虚拟 IP");
+            ctx.Advance(1);
+            started.TrySetResult(true);
+            await gate.Task; // 无视取消的在途等待（对端指令挂死）
+            try
+            {
+                ctx.Advance(2);
+                Interlocked.Increment(ref hostCalls); // 这一步代表一次宿主 / VIP 操作：不得再发生
+            }
+            finally
+            {
+                Volatile.Write(ref abandonedSeen, ctx.Abandoned ? 1 : 0);
+                afterAbandon.TrySetResult(true);
+            }
+            return null;
+        }, journal, _ => { }, _ => { }, CancellationToken.None);
+        try
+        {
+            Assert.Null(executor.Submit(new TransitionRequest { Kind = TransitionKind.SwitchoverOut, Reason = "让出" }, out var first));
+            await TestWait.Within(started.Task, TimeSpan.FromSeconds(5), "变更开始");
+            await executor.StopAsync(TimeSpan.FromSeconds(1)); // 宽限超时：变更被遗弃
+            Assert.Equal("冻结写入", journal.Read().Entry?.Step);
+            gate.SetResult(true);
+            await TestWait.Within(afterAbandon.Task, TimeSpan.FromSeconds(5), "迟到的续体到达下一步");
+            Assert.Equal(1, Volatile.Read(ref abandonedSeen));
+            Assert.Equal(0, Volatile.Read(ref hostCalls));
+            Assert.Equal("冻结写入", journal.Read().Entry?.Step); // 旧变更既不推进、也不清除日志
+            Assert.Contains("取消", await TestWait.Within(first!, TimeSpan.FromSeconds(5), "在途变更的结果"));
+        }
+        finally { Stop(executor); }
+    }
+
+    [Fact]
+    public async Task ENG222_变更超过看门狗预算_告警并通知引擎_但不强行中断()
+    {
+        using var dir = new TempDir();
+        var journal = new TransitionJournal(System.IO.Path.Combine(dir.Path, "transition.json"));
+        var errors = new List<string>();
+        var stalled = 0;
+        var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        TransitionExecutor executor = new(async ctx =>
+        {
+            started.TrySetResult(true);
+            await gate.Task;
+            return "做完";
+        }, journal, _ => { }, errors.Add, CancellationToken.None)
+        { WatchdogBudgetOverrideForTest = _ => TimeSpan.FromMilliseconds(500) };
+        executor.OnStalled = () => Interlocked.Increment(ref stalled);
+        try
+        {
+            Assert.Null(executor.Submit(new TransitionRequest { Kind = TransitionKind.Promote, Reason = "升主" }, out var result));
+            await TestWait.Within(started.Task, TimeSpan.FromSeconds(5), "变更开始");
+            Assert.True(await TestWait.UntilAsync(() => Volatile.Read(ref stalled) == 1 && errors.Count == 1, TimeSpan.FromSeconds(5)));
+            Assert.Contains("仍未结束", errors[0]);
+            Assert.False(executor.Faulted);
+            gate.SetResult(true);
+            Assert.Equal("做完", await TestWait.Within(result!, TimeSpan.FromSeconds(5), "变更照常做完"));
+        }
+        finally { Stop(executor); }
+    }
+
     private sealed class TempDir : IDisposable
     {
         public TempDir()

@@ -241,6 +241,11 @@ internal sealed class PgAdminClient : IAsyncDisposable, IDisposable
     public Task<string?> GetCurrentWalLsnAsync(CancellationToken ct) =>
         ExecuteScalarAsync("SELECT pg_current_wal_lsn()", ct);
 
+    /// <summary>当前时间线：SELECT timeline_id FROM pg_control_checkpoint()（10+）。降级前记下旧主的时间线与 WAL 末尾，
+    /// pg_rewind 之后据此告知运维「旧主本地写入被回退丢弃」的范围。</summary>
+    public Task<string?> GetTimelineIdAsync(CancellationToken ct) =>
+        ExecuteScalarAsync("SELECT timeline_id FROM pg_control_checkpoint()", ct);
+
     /// <summary>备侧已接收位点：SELECT pg_last_wal_receive_lsn()。</summary>
     public Task<string?> GetLastWalReceiveLsnAsync(CancellationToken ct) =>
         ExecuteScalarAsync("SELECT pg_last_wal_receive_lsn()", ct);

@@ -17,10 +17,12 @@ namespace Ha.Sync.MySql;
 /// 数据安全不变量（各条路径都不得违反）：
 ///  1. 没有「本机完整持有源库数据」的证据就不挂载复制。位点模式只有种子坐标可用——取源库「当前位点」
 ///     直连会让本机永久缺失此前的事务却显示已追平；GTID 模式的自动定位只补「本机缺的」，本机多出的
-///     事务（倒换窗口内的本地写入）会原地滞留，所以降级重挂前先比对新旧主的 GTID 全集，有本机独有
-///     事务就保持只读等人工裁决。
+///     事务（倒换窗口内的本地写入）会原地滞留。所以凡「本机将以备机身份面对新主」的入口——活体降级、
+///     崩溃/重启后归队的直连、种子导入——都先经同一道 GTID 分叉裁决（ResolveDemotionAsync）：有本机独有
+///     事务就保持只读等人工裁决，不直连、不导入种子（导入 = RESET MASTER + 整库覆盖，会销毁证据）。
 ///  2. 就绪（可升主）只认「本机 IO 与 SQL 线程都在跑且无错误」的观测，不认「复制配置过」。
-///  3. 用户发起的「完全镜像 / 选择数据源」必须真的重做：先停并清除对端复制，再导出推送。
+///  3. 用户发起的「完全镜像 / 选择数据源」必须真的重做：先停并清除对端复制，再导出推送；带强制标记的
+///     种子是人工裁决的执行，备侧不做分叉预检。
 /// 幂等性：服务重启不重复全量种子；Promote/Demote 重复调用无副作用。全部方法不抛出，失败返回中文
 /// 可读错误或记入状态。种子/导入编排见 MySqlSyncProvider.Seed.cs 与 .Import.cs。
 /// </summary>
@@ -51,11 +53,9 @@ public sealed partial class MySqlSyncProvider : ISyncProvider, IReplicaLagProbe,
         /// <summary>待裁决的类型：true=新主当时不可达、等它可达后自动重做比对；false=已确认分叉，只认人工选择。</summary>
         public bool HoldAwaitCheck;
 
-        /// <summary>待裁决期间要连的新主地址（降级时传入）、最近一次重试时刻（30s 节流）与进入待裁决的时刻。
-        /// 进入时刻用来识别「早于裁决的陈旧种子」：它的数据比分叉还旧，不能拿它解除待裁决。</summary>
+        /// <summary>待裁决期间要连的新主地址（降级时传入）与最近一次重试时刻（30s 节流）。</summary>
         public string? HoldNewPrimaryAddress;
         public DateTime HoldLastAttemptUtc = DateTime.MinValue;
-        public DateTime HoldEnteredUtc = DateTime.MinValue;
 
         /// <summary>非空=等待对端推送全量种子（原因文案）。此时已完成标记已清，备侧监视循环见到种子文件就导入；
         /// 主侧探测到本机无副本会重种子。</summary>
@@ -71,12 +71,21 @@ public sealed partial class MySqlSyncProvider : ISyncProvider, IReplicaLagProbe,
         /// 期间的只读不是故障：监视循环不把它报成「主库处于只读状态」，解除冻结也只认这个标记。</summary>
         public bool SwitchoverFrozen;
 
+        /// <summary>主侧：最近一次「主库非冻结只读 → 恢复可写」自愈尝试的时刻（限频）。</summary>
+        public DateTime LastReadOnlyHealUtc = DateTime.MinValue;
+
         /// <summary>主侧：对端「复制指向本机但不健康」的连续观测轮数（瞬态抖动不重种子，连续两轮才动手）。</summary>
         public int PeerUnhealthySeen;
 
         /// <summary>主侧：最近一次导出/推送尝试的时刻与连续失败次数（指数退避 1→30 分钟）。</summary>
         public DateTime LastSeedPushUtc = DateTime.MinValue;
         public int SeedPushFailures;
+
+        /// <summary>主侧：一次种子流程（导出→推送）正在进行；期间的 InitialSyncAsync 重入直接返回。</summary>
+        public bool SeedRunning;
+
+        /// <summary>主侧：最近一次「对端探测失败」告警时刻（限频，引擎每 60s reconcile 一次不该每轮一条事件）。</summary>
+        public DateTime LastPeerWarnUtc = DateTime.MinValue;
 
         /// <summary>主侧：种子流程给用户看的状态备注（「已推送待导入」等），监视循环用它代替「主库运行中」。</summary>
         public string? SeedNote;
@@ -92,6 +101,10 @@ public sealed partial class MySqlSyncProvider : ISyncProvider, IReplicaLagProbe,
         /// 就不重推，一份导入始终失败的种子若一直留着，主侧永远不会再推、备侧永远在重试它。</summary>
         public int SameSeedFailures;
         public SeedStamp? FailingSeed;
+
+        /// <summary>备侧：本次导入尝试是否真的把 dump 灌进了客户端（工具在位、导入前的实例准备都成功）。
+        /// 没走到这一步的失败是环境问题，不累计到「放弃这份种子」的计数里。</summary>
+        public bool ImportClientStarted;
     }
 
     /// <summary>种子文件身份（长度 + 最后写入时间）：主侧重推会原子替换文件，身份随之改变。</summary>
@@ -100,8 +113,9 @@ public sealed partial class MySqlSyncProvider : ISyncProvider, IReplicaLagProbe,
     /// <summary>同一份种子连续导入失败到这个次数就删除它，让主侧下一次 reconcile 重新导出推送。</summary>
     internal const int SeedGiveUpFailures = 3;
 
-    /// <summary>识别「早于待裁决的陈旧种子」时容忍的两机时钟偏差：种子的最后写入时间来自主侧时钟。</summary>
-    internal static readonly TimeSpan SeedClockSkew = TimeSpan.FromMinutes(5);
+    /// <summary>「对端探测失败」类告警的最小上报间隔：引擎 reconcile 每 60s 一次，对端数据库没装好时每轮一条会刷屏。
+    /// internal 可写仅供测试收紧。</summary>
+    internal static TimeSpan PeerWarnInterval = TimeSpan.FromMinutes(5);
 
     /// <summary>任务设置校验的总预算。校验在引擎循环线程内同步执行，实例停机（连接超时而非拒绝）时
     /// 原先要串行等满 10s + 5s + 10s×2，期间网卡巡检、双备收敛全部延后。</summary>
@@ -236,9 +250,11 @@ public sealed partial class MySqlSyncProvider : ISyncProvider, IReplicaLagProbe,
     /// 推送路径与备侧查找路径会不一致。</summary>
     private static string SeedDir() => Path.Combine(ConfigRoot(), "mysql-seed");
 
-    /// <summary>主侧导出用的本机暂存目录（系统临时目录）。与推送目标分开：单机双进程拓扑下两者是同一物理
-    /// 文件，同名同目录时推送后删本机暂存会把种子一起删掉（e2e 实测种子被自删）。</summary>
-    private static string LocalTempDir() => Path.Combine(Path.GetTempPath(), "hotha-mysql-seed");
+    /// <summary>主侧导出用的本机暂存目录：任务 Settings["SeedTempDir"]，未配置时为系统临时目录下的固定子目录
+    ///（系统盘不够大时在任务里指到数据盘）。与推送目标分开：单机双进程拓扑下两者是同一物理文件，
+    /// 同名同目录时推送后删本机暂存会把种子一起删掉（e2e 实测种子被自删）。</summary>
+    private static string LocalTempDir(MySqlJobSettings s) =>
+        string.IsNullOrWhiteSpace(s.SeedTempDir) ? Path.Combine(Path.GetTempPath(), "hotha-mysql-seed") : s.SeedTempDir!;
 
     /// <summary>任务 ID 进文件名前过一遍白名单：ID 来自配置，带路径分隔符会写出种子目录。</summary>
     internal static string FilePart(string jobId) =>
@@ -247,10 +263,16 @@ public sealed partial class MySqlSyncProvider : ISyncProvider, IReplicaLagProbe,
     internal static string SeedFileName(string jobId) => $"seed-{FilePart(jobId)}.sql";
     private static string UsersFileName(string jobId) => $"seed-{FilePart(jobId)}.users.sql";
     private static string HoldMarkerName(string jobId) => $"hold-{FilePart(jobId)}.pending";
+
+    /// <summary>强制种子的「提交」标记：主侧完全镜像路径在种子推送成功之后才推它（半途失败的推送不会留下标记）。
+    /// 备侧见到它与种子同在，即知这份种子是人工裁决（放弃本机数据）的执行：不做分叉预检、待裁决也照常导入；
+    /// 导入成功后删除。主侧下次完全镜像会重新推送。</summary>
+    private static string ForceMarkerName(string jobId) => $"force-{FilePart(jobId)}.pending";
     private static string ResyncMarkerPath(string jobId) => Path.Combine(SeedDir(), $"resync-{FilePart(jobId)}.pending");
     private static string GtidBaselinePath(string jobId) => Path.Combine(ConfigRoot(), $"mysql-gtid-baseline-{FilePart(jobId)}.txt");
 
     private static string HoldMarkerPath(string jobId) => Path.Combine(SeedDir(), HoldMarkerName(jobId));
+    private static string ForceMarkerPath(string jobId) => Path.Combine(SeedDir(), ForceMarkerName(jobId));
 
     /// <summary>写标记文件：首行是写入时刻，其后是调用方给的行（待裁决标记存类型、新主地址与原因，
     /// 服务重启后据此原样恢复待裁决状态）。落不了盘时内存态仍在，仅本进程内有效。</summary>
@@ -309,6 +331,8 @@ public sealed partial class MySqlSyncProvider : ISyncProvider, IReplicaLagProbe,
         var s = MySqlJobSettings.From(job.Settings);
         if (string.IsNullOrWhiteSpace(s.User) || string.IsNullOrEmpty(s.Password))
             return "请填写复制账号 User 与 Password（两节点共用的复制连接账号）";
+        // 端口写错（如 33O6）静默回退 3306 会连到别的实例上，后面的校验全部在错误的实例上做
+        if (MySqlJobSettings.ValidatePorts(job.Settings) is { } portErr) return portErr;
         try { return ValidateCoreAsync(s, job.Id, onPrimary).GetAwaiter().GetResult(); }
         catch (MySqlException ex) { return $"校验失败: {DescribeMySqlError(ex)}"; }
         catch (Exception ex) { return $"校验失败: {ex.Message}"; }
@@ -559,13 +583,17 @@ public sealed partial class MySqlSyncProvider : ISyncProvider, IReplicaLagProbe,
         lock (_lock) st.Role = role;
 
         // 崩溃/长期无人消费的残留清理（任务已删或长期离线的孤儿种子、进程被杀留下的临时 dump）
-        SweepStaleFiles(SeedDir(), new[] { "seed-" }, StaleArtifactAge);
-        if (role == NodeRole.Primary) SweepStaleFiles(LocalTempDir(), new[] { "seed-" }, StaleTempDumpAge);
+        SweepStaleFiles(SeedDir(), new[] { "seed-", "force-" }, StaleArtifactAge);
+        if (role == NodeRole.Primary) SweepStaleFiles(LocalTempDir(s), new[] { "seed-" }, StaleTempDumpAge);
 
         MySqlAdminClient? admin = null;
         try
         {
             admin = await OpenAdmin(s, ct);
+            // 主角色启动必须保证复制线程已停：引擎在 PromoteAsync 失败（如 STOP REPLICA 超时）后仍会调用
+            // StartAsync(Primary)，实例一旦解除只读，残留的复制线程会继续回放旧主事件、覆盖新主的写入。
+            // 放在 server_id 之前：复制线程在跑时 SET GLOBAL server_id 会被拒绝
+            if (role == NodeRole.Primary) await StopAndResetReplicaAsync(admin, ct);
             var sidWarn = await EnsureServerIdAsync(admin, s, ct);
             await EnsureReplicationUserAsync(admin, s, ct); // 账号双端就绪：接管后备机直接可当主
 
@@ -578,11 +606,11 @@ public sealed partial class MySqlSyncProvider : ISyncProvider, IReplicaLagProbe,
                     st.HoldReason = null;
                     st.HoldAwaitCheck = false;
                     st.HoldNewPrimaryAddress = null;
-                    st.HoldEnteredUtc = DateTime.MinValue;
                     st.AwaitingReseedReason = null;
                     st.SwitchoverFrozen = false; // 主角色启动即开写：计划内切换的冻结到此为止
                 }
                 DeleteQuietly(Path.Combine(SeedDir(), HoldMarkerName(job.Id)));
+                DeleteQuietly(ForceMarkerPath(job.Id)); // 本机不再是种子的接收方
                 try { await admin.ExecuteAsync("SET GLOBAL binlog_format=ROW", ct); }
                 catch { /* 5.7 若已锁定格式则沿用现有值，不阻断 */ }
                 // 首次升级到本版本时尚无基线：本机已有的全部事务按「已被对端收下或历史遗留」看待。
@@ -631,7 +659,10 @@ public sealed partial class MySqlSyncProvider : ISyncProvider, IReplicaLagProbe,
     {
         var notes = new List<string?>();
         var seedPath = Path.Combine(SeedDir(), SeedFileName(job.Id));
-        // 上个进程周期停在待裁决：先从标记文件恢复（待裁决标记对陈旧种子的防线靠它）
+        // 备角色第一件事是只读：重启后归队的旧主在 my.ini 里没有只读项（升主时移除了），从 MySQL 起来到这里
+        // 之间实例可写；裁决与种子导入都在只读之下进行（导入自己会临时解除再恢复）
+        await SetStandbyReadOnlyAsync(admin, ct);
+        // 上个进程周期停在待裁决：先从标记文件恢复（待裁决期间不导入种子、await-check 的自动重试都靠它）
         RestoreHoldFromMarker(st, job.Id);
         if (File.Exists(seedPath))
         {
@@ -655,34 +686,54 @@ public sealed partial class MySqlSyncProvider : ISyncProvider, IReplicaLagProbe,
         }
         else if (rs is null)
         {
-            // 本机当前没有复制配置。「重新直连对端」只在本机此前确实完成过种子时才允许——全新备机直连
-            // 只能收到挂载之后的事务，基础数据永远缺（GTID 下重放主库现存 binlog 还会撞不存在的表）；
-            // 而且位点模式下没有种子坐标根本无从挂起，AttachReplicationAsync 会直接拒绝。
-            var directErr = seededBefore
-                ? await AttachReplicationAsync(admin, s, EffectivePeerHost(s), ct)
-                : "本机从未完成过初始全量种子";
-            if (directErr is null) directErr = await WaitReplicaHealthyAsync(admin, ReplicaHandshakeWindow, ct);
-            if (directErr is null)
+            // 本机当前没有复制配置。全新备机不得直连：只能收到挂载之后的事务，基础数据永远缺（GTID 下重放主库
+            // 现存 binlog 还会撞不存在的表），位点模式下没有种子坐标更无从挂起
+            if (!seededBefore)
             {
-                ApplyReplicaObservation(st, await admin.GetReplicaStatusAsync(ct));
-                notes.Add(PersistStandbyReadOnlyAsync(admin, s, ct));
-                EventSink.Info($"任务 {job.Id} 已重新挂载对端 {EffectivePeerHost(s)}（本机此前已完成种子），追赶中");
+                var reason = "等待主节点推送初始数据（全新备机必须先完成全量种子，不直连）";
+                EnterAwaitingReseed(st, job.Id, reason);
+                EventSink.Warn($"任务 {job.Id} {reason}");
             }
             else
             {
-                var reason = seededBefore
-                    ? $"等待主节点推送全量种子（直连未成功：{directErr}）"
-                    : "等待主节点推送初始数据（全新备机必须先完成全量种子，不直连）";
-                EnterAwaitingReseed(st, job.Id, reason);
-                EventSink.Warn($"任务 {job.Id} {reason}");
+                // 本机曾持有完整副本：崩溃/重启后以备机身份归队的旧主，或复制配置被清掉的备机。与活体降级走
+                // 同一道裁决——旧主归队同样可能带着接管窗口内的本地写入，AUTO_POSITION 直连只会让它们原地滞留
+                // 且无人知晓。比对在只读之下进行（上方已置只读），杜绝窗口内的写入
+                var reason = await ResolveDemotionAsync(job.Id, s, st, admin, EffectivePeerHost(s), RejoinContext, firstAttempt: true, ct);
+                if (reason is null)
+                {
+                    var after = await admin.GetReplicaStatusAsync(ct);
+                    ApplyReplicaObservation(st, after);
+                    if (after is { IsHealthy: true })
+                    {
+                        notes.Add(PersistStandbyReadOnlyAsync(admin, s, ct));
+                        EventSink.Info($"任务 {job.Id} 已重新挂载对端 {EffectivePeerHost(s)}（归队前分叉比对通过），追赶中");
+                    }
+                }
+                else
+                {
+                    bool held;
+                    lock (_lock) held = st.HoldReason is not null;
+                    if (!held)
+                    {
+                        // 比对通过、挂载本身失败（认证/握手）：与此前一致，转入等待全量种子——主侧探测到「指向本机
+                        // 但不健康」持续两轮即重推，备侧导入时重新 CHANGE
+                        var waiting = $"等待主节点推送全量种子（直连未成功：{reason}）";
+                        EnterAwaitingReseed(st, job.Id, waiting);
+                        EventSink.Warn($"任务 {job.Id} {waiting}");
+                    }
+                }
             }
         }
         else
         {
-            // 已配置复制：确保线程在跑（幂等）
+            // 已配置复制：确保线程在跑（幂等）。健康 = 本机持有完整副本，回置已完成标记
+            //（await-check 自动重挂过的节点标记已清，不回置会被当成「从未种子过」）
             if (!rs.Value.IoRunning || !rs.Value.SqlRunning)
                 await admin.ExecuteWithFallbackAsync(SqlText.StartReplica(admin.Version), SqlText.StartReplicaAlt(admin.Version), ct);
-            await RefreshReplicaStatus(st, admin, ct);
+            var after = await admin.GetReplicaStatusAsync(ct);
+            ApplyReplicaObservation(st, after);
+            if (after is { IsHealthy: true }) MarkInitialSyncDone(st, job.Id);
             notes.Add(PersistStandbyReadOnlyAsync(admin, s, ct));
         }
 

@@ -23,6 +23,8 @@ public enum TransitionKind
     Reclaim,
     /// <summary>配置热应用 / 任务原地重载：不改角色，只因要动任务运行时与受控服务而与角色变更串行。</summary>
     ApplyConfig,
+    /// <summary>同步任务的暂停 / 恢复：不改角色，只因与升主的 PromoteAll 操作同一批运行时而与角色变更串行。</summary>
+    SyncControl,
 }
 
 /// <summary>自动决策所依据的前提；执行器在不可逆点之前按它复核，前提已变则中止。</summary>
@@ -81,15 +83,15 @@ public sealed class TakeoverVerdict
 /// 下一节拍会基于最新事实重新判定。全部规则可单测：给一组观测，断言决策。
 ///
 /// 规则表（先命中者胜；编号与 DESIGN §3.2 对应）：
-///   R3  主机 ∧ 对端判死 ∧ 配了见证 ∧ 见证不可达且确认计数归零 ∧ StopAppsWhenIsolated ∧ 非人工强制接管在效 → Isolate
-///   R4  隔离中 ∧ 连续 N 窗「对端在线或见证可达」→ 对端是主则 Demote，否则 Recover
-///   R5  主机 ∧ 对端在线 ∧ 对端为主 ∧ 不在切换会话 ∧ 升主豁免期已过 ∧ 对端代次更高（同值名字小者胜）→ Demote
-///   H   备机 ∧ 计划内交接逾期（对端未在期限内升主）→ Reclaim
+///   R3  主机 ∧ 对端判死 ∧ 配了见证 ∧ 见证连续 N 窗不可达且确认计数归零 ∧ StopAppsWhenIsolated ∧ 非人工强制接管在效 → Isolate
+///   R4  隔离中 ∧ 连续 N 窗「对端在线或见证可达」→ 对端是主则 Demote；对端仍判死则须接管仲裁成立才 Recover；否则 Recover
+///   R5  主机 ∧ 对端在线 ∧ 对端为主 ∧ 双方都不在切换会话 ∧ 升主豁免期已过 ∧ 对端代次更高（同值名字小者胜）→ Demote
+///   H   备机 ∧ 计划内交接逾期（对端未在期限内升主，且不在 SwitchoverIn 会话内）→ Reclaim
 ///   R1  维护模式内：以下自动动作全部暂停（隔离自停与双主收敛是安全动作，不暂停）
 ///   R9  主机 ∧ 活动网卡故障持续超 NicErrorDelayMs → Relinquish（先迁备用网卡，失败再让位）
 ///   R10 主机 ∧ 受控服务滑窗内拉起超限 → Relinquish
 ///   R2  备机 ∧ 对端判死 ∧ 仲裁成立 → Promote
-///   R6  备机 ∧ 双方在线且均为备机 ∧ 持续到期 ∧ 不在让位抑制期 → Promote
+///   R6  备机 ∧ 双方在线且均为备机 ∧ 持续到期 ∧ 不在让位抑制期 ∧ 不在交接等待 / 切换会话 → Promote
 ///   R7  备机 ∧ 自动回切门控全部满足 → SwitchoverIn
 /// </summary>
 public static class RolePlanner
@@ -99,6 +101,9 @@ public static class RolePlanner
 
     /// <summary>未配见证时，对端主机「连续不可达」的确认窗数（每窗 2s）——与见证确认对称，单次 ICMP 失败不接管。</summary>
     public const int DefaultPeerConfirmCount = 3;
+
+    /// <summary>见证确认次数的缺省值（配置写了 ≤0 的非法值时判定侧按它兜底：不让「见证不可达也放行」成为可能）。</summary>
+    public const int DefaultWitnessConfirmCount = 3;
 
     /// <summary>双备收敛：主发方（PreferPrimary 一方）等待双备持续的时长。</summary>
     public const int DualStandbyLeadSec = 20;
@@ -112,8 +117,65 @@ public static class RolePlanner
     /// <summary>让位后的抑制窗：此间不参与双备收敛（优先对端接管）；须长于非主发方的兜底等待。</summary>
     public const int RelinquishSuppressSec = 40;
 
-    /// <summary>计划内交接后，等待对端升主心跳的时限（T2）。</summary>
-    public const int HandoffPromoteWaitSec = 15;
+    /// <summary>计划内交接后等待对端升主的时限下限（T2 的最小值，秒）。</summary>
+    public const int HandoffPromoteWaitMinSec = 15;
+
+    /// <summary>
+    /// 计划内交接后等待对端升主的时限（T2）：取下限与「追平预算 + 3 个心跳间隔 + 余量」的较大者。
+    /// 对端的升主流程里最大的一项耗时是最终追平，之后角色翻转、下一包心跳才携带主节点身份——时限短于这段
+    /// 合法耗时时，本机会在对端正在升主时收回主角色（双主、双 VIP）。对端在线且在会话内时本机不回收（见
+    /// <see cref="HandoffExpired"/>），所以 T2 实际约束的是「对端掉线 / 放弃之后」本机空等多久。
+    /// </summary>
+    public static TimeSpan HandoffWait(TimeSpan catchUpBudget, int heartbeatIntervalMs)
+    {
+        var scaled = catchUpBudget + TimeSpan.FromMilliseconds(Math.Max(50, heartbeatIntervalMs) * 3L) + TimeSpan.FromSeconds(5);
+        var floor = TimeSpan.FromSeconds(HandoffPromoteWaitMinSec);
+        return scaled > floor ? scaled : floor;
+    }
+
+    /// <summary>
+    /// 交接会话豁免的绝对上限：T2 + 受控服务启停预算（<see cref="ServiceGuard.RoleChangeBudget"/>，对端升主流程里
+    /// 绑 VIP 之后起服务的一段）+ 30s 余量。对端在线且在本会话的 SwitchoverIn 里时本机不收回——但豁免不能无限：
+    /// 对端升主流程挂死（宿主卡死、看门狗只告警不强断）时会话心跳可能一直刷，集群会停在「无主也无人在升」的
+    /// 状态。超上限即视同逾期，回收前照常过接管仲裁。
+    /// </summary>
+    public static TimeSpan HandoffSessionExemptCap(TimeSpan catchUpBudget, int heartbeatIntervalMs) =>
+        HandoffWait(catchUpBudget, heartbeatIntervalMs) + ServiceGuard.RoleChangeBudget + TimeSpan.FromSeconds(30);
+
+    /// <summary>对端心跳携带的切换标识是否是「指定种类的会话」：标识形如「SwitchoverIn:会话id」。</summary>
+    public static bool PeerInSession(string? peerTransition, TransitionKind kind, string? sessionId = null)
+    {
+        if (string.IsNullOrEmpty(peerTransition)) return false;
+        var prefix = kind + ":";
+        return peerTransition!.StartsWith(prefix, StringComparison.Ordinal)
+               && (sessionId is null || string.Equals(peerTransition.Substring(prefix.Length), sessionId, StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// 计划内交接是否逾期（本机应收回主角色）。对端以主节点心跳出现由调用方先行了结；此处只判「等不下去了」：
+    ///   对端在线且正在本会话的 SwitchoverIn 里 → 不逾期（它还在为升主干活，回收即双主）——
+    ///     但豁免有绝对上限（<see cref="HandoffSessionExemptCap"/>）：对端挂死在会话里、会话心跳一直刷新时
+    ///     集群也不能永远无主，超限即视同逾期；
+    ///   其余情形 → 自「本机让出完成」与「对端最近一包会话内心跳」的较晚者起算满 T2 即逾期
+    ///     （会话豁免超限时改自让出完成时刻起算——会话心跳持续刷新的锚点永远不会到期）。
+    /// 对端在线却已不在会话（放弃 / 被守卫阻断 / 升主后心跳尚未到达）与对端掉线同一口径。
+    /// </summary>
+    public static bool HandoffExpired(ObservationView o)
+    {
+        var handoff = o.Handoff;
+        if (handoff is null) return false;
+        var exemptExceeded = SessionExemptExceeded(o, handoff);
+        if (o.PeerAlive && PeerInSession(o.PeerTransition, TransitionKind.SwitchoverIn, handoff.SessionId)
+            && !exemptExceeded) return false;
+        var anchor = !exemptExceeded && handoff.SessionSeenUtc is DateTime seen && seen > handoff.StartedUtc
+            ? seen : handoff.StartedUtc;
+        return o.NowUtc - anchor >= HandoffWait(o.CatchUpBudget, o.HeartbeatIntervalMs);
+    }
+
+    /// <summary>对端的会话豁免是否已过绝对上限（执行侧的互锁复核同样引用它：超限后对端会话不再视为占主）。
+    /// 锚点固定为让出完成时刻：会话内心跳会持续刷新 SessionSeenUtc，以它为锚「绝对上限」就永远凑不满。</summary>
+    public static bool SessionExemptExceeded(ObservationView o, SwitchoverHandoff handoff) =>
+        o.NowUtc - handoff.StartedUtc >= HandoffSessionExemptCap(o.CatchUpBudget, o.HeartbeatIntervalMs);
 
     /// <summary>本机刚升主后对双主收敛的豁免：这么多个心跳间隔内不把对端过时的主节点心跳当成冲突。</summary>
     public const int PromoteExemptBeats = 2;
@@ -179,7 +241,9 @@ public static class RolePlanner
                 "对端主机不可达（无见证弱仲裁）", FailoverReason.WeakArbitration);
         }
 
-        if (o.WitnessOkCount < o.WitnessConfirmCount)
+        // 确认次数 ≤0 会让下面的判定恒假——见证不可达也落到「授予」。配置校验拦不住未经校验的配置，判定侧按缺省值兜底
+        var witnessConfirm = o.WitnessConfirmCount < 1 ? DefaultWitnessConfirmCount : o.WitnessConfirmCount;
+        if (o.WitnessOkCount < witnessConfirm)
         {
             return o.WitnessReachable == false
                 ? TakeoverVerdict.Deny(TakeoverBranch.WitnessArbitration,
@@ -299,6 +363,11 @@ public static class RolePlanner
         !string.IsNullOrEmpty(j.Lag) ? j.Lag
         : j.LagSeconds is int s ? $"滞后 {s}s" : $"状态 {j.State}";
 
+    /// <summary>安全动作（隔离自停、双主收敛败者降级）：到达时可以打断执行器里可中断的在途变更，排在它收尾之后执行。</summary>
+    public static bool IsSafetyAction(RoleDecision d) =>
+        d.Kind == TransitionKind.Isolate
+        || (d.Kind == TransitionKind.Demote && d.ReasonKind == FailoverReason.DualPrimaryResolution);
+
     /// <summary>
     /// 本节拍的决策。返回 null=保持现状。调用方保证执行器空闲时才对自动决策入队。
     /// </summary>
@@ -306,9 +375,12 @@ public static class RolePlanner
     {
         if (o.Role == NodeRole.Unknown || o.ExecutorBusy) return null;
 
-        // R3 隔离自停（安全动作，维护模式不暂停）
+        // R3 隔离自停（安全动作，维护模式不暂停）。见证须连续满确认数的探测窗不可达——与接管侧「见证连续可达
+        // 满确认数」对称：判死那一刻一次 ping 丢包不应让主机停服
+        var witnessConfirm = o.WitnessConfirmCount < 1 ? DefaultWitnessConfirmCount : o.WitnessConfirmCount;
         if (o.Role == NodeRole.Primary && !o.Isolated && o.PeerDead && o.WitnessConfigured && o.StopAppsWhenIsolated
-            && o.WitnessReachable == false && o.WitnessOkCount == 0 && !o.ManualOverrideActive)
+            && o.WitnessReachable == false && o.WitnessOkCount == 0 && o.WitnessFailStreak >= witnessConfirm
+            && !o.ManualOverrideActive)
         {
             return new RoleDecision
             {
@@ -319,10 +391,14 @@ public static class RolePlanner
             };
         }
 
-        // R4 隔离恢复：先看对端——对端已是主则本机走降备，不回绑 VIP
-        if (o.Isolated)
+        // R4 隔离恢复：先看对端——对端已是主则本机走降备，不回绑 VIP。隔离只发生在主机上（R3 仅对 Primary 判定），
+        // 备机带着 Isolated 即残留：不在备机上恢复（Recover 会绑 VIP 起服务），残留由降备 / 恢复过程自己清掉
+        if (o.Isolated && o.Role == NodeRole.Primary)
         {
             if (o.IsolationRecoveryOkCount < IsolationRecoveryConfirm) return null;
+            // 对端样本须新鲜：对端刚翻转角色而下一包心跳未达时，最后一包样本还带着升主前的身份——凭陈旧
+            // 样本恢复服务（PromoteAll + 绑 VIP）会造成秒级双可写。等一包对端心跳再动
+            if (o.PeerAlive && !o.PeerRoleSampleFresh) return null;
             if (o.PeerAlive && o.PeerRole == NodeRole.Primary)
             {
                 return new RoleDecision
@@ -332,6 +408,9 @@ public static class RolePlanner
                     ReasonKind = FailoverReason.PeerDirected,
                 };
             }
+            // 对端仍判死：恢复服务等于重新升主绑 VIP，须满足与接管相同的仲裁——见证丢了几个包又先恢复、
+            // 而对端其实已凭同一见证接管时，本机若只凭「见证可达」就回绑，心跳链路恢复前就是两台同时对外服务
+            if (!o.PeerAlive && !EvaluateTakeoverArbitration(o).Granted) return null;
             return new RoleDecision
             {
                 Kind = TransitionKind.Recover,
@@ -339,9 +418,11 @@ public static class RolePlanner
             };
         }
 
-        // R5 双主收敛（安全动作，维护模式不暂停）
+        // R5 双主收敛（安全动作，维护模式不暂停）。对端正处于 SwitchoverOut 会话（正在让出）时同样豁免：
+        // 它即将降备，此刻按代次裁决可能把两边都打成备机
         if (o.Role == NodeRole.Primary && o.PeerAlive && o.PeerRole == NodeRole.Primary
-            && !o.InSession && o.NowUtc >= o.PromoteExemptUntilUtc
+            && !o.InSession && !PeerInSession(o.PeerTransition, TransitionKind.SwitchoverOut)
+            && o.NowUtc >= o.PromoteExemptUntilUtc
             && PeerWinsDualPrimary(o.Epoch, o.SelfName, o.PeerEpoch, o.PeerNameInHeartbeat))
         {
             return new RoleDecision
@@ -352,13 +433,16 @@ public static class RolePlanner
             };
         }
 
-        // 计划内交接逾期：对端没在期限内升主，本机收回
-        if (o.Handoff is not null && o.Role == NodeRole.Standby && o.NowUtc >= o.Handoff.DeadlineUtc)
+        // 计划内交接逾期：对端没在期限内升主（也不在升主的会话里），本机收回
+        if (o.Handoff is not null && o.Role == NodeRole.Standby && HandoffExpired(o))
         {
+            // 心跳收不到对端时收回 = 强绑 VIP，与接管同属脑裂面：先过同一仲裁（对端可能只是心跳链路单向断，
+            // 主机其实活着甚至已升主）。仲裁不成立 → 不收回、周期复查；「暂不收回」的留痕由 LogStandbyHoldReasons 负责
+            if (o.PeerDead && !EvaluateTakeoverArbitration(o).Granted) return null;
             return new RoleDecision
             {
                 Kind = TransitionKind.Reclaim,
-                Reason = $"切换未完成：对端 {o.Handoff.PeerName} 未在 {HandoffPromoteWaitSec}s 内升主，收回主角色",
+                Reason = $"切换未完成：对端 {o.Handoff.PeerName} 未在 {(int)HandoffWait(o.CatchUpBudget, o.HeartbeatIntervalMs).TotalSeconds}s 内升主，收回主角色",
             };
         }
 
@@ -407,8 +491,10 @@ public static class RolePlanner
                 };
             }
 
-            // R6 双备收敛
+            // R6 双备收敛。交接等待期、本机切换会话内、对端正在升主的会话内都不参与：交接逾期的收回（上面的规则）
+            // 是指定的恢复路径，双备收敛抢先升主会与对端的升主流程撞车；会话内的角色由会话本身决出
             if (o.PeerAlive && o.PeerRole == NodeRole.Standby && o.BothStandbySinceUtc is DateTime both
+                && o.Handoff is null && !o.InSession && !PeerInSession(o.PeerTransition, TransitionKind.SwitchoverIn)
                 && o.NowUtc - both >= DualStandbyWait(o.PreferPrimary, o.SelfName, o.PeerName)
                 && o.NowUtc >= o.RelinquishUntilUtc && o.NowUtc >= o.NextTakeoverAttemptUtc)
             {

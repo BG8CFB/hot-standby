@@ -174,8 +174,8 @@ public abstract class ApplyPageBase : WizardPage
         SetPhase(WizardPagePhase.Done);
     }
 
-    /// <summary>保存这一步的结论：种类、给进度列表用的状态文字、被拒绝时的字段级原因，以及是否「超时未确认」。</summary>
-    protected sealed record SaveStep(SaveOutcome Outcome, string Text, IReadOnlyList<FieldErrorDto> Errors, bool Unconfirmed);
+    /// <summary>保存这一步的结论：种类、给进度列表用的状态文字、被拒绝时的字段级原因与服务端原话，以及是否「超时未确认」。</summary>
+    protected sealed record SaveStep(SaveOutcome Outcome, string Text, IReadOnlyList<FieldErrorDto> Errors, bool Unconfirmed, string? Reason = null);
 
     /// <summary>
     /// 保存配置：走统一的保存流程。结论压成四种：已保存 / 只存到本机 / 要重启服务 / 没有保存，
@@ -184,7 +184,7 @@ public abstract class ApplyPageBase : WizardPage
     protected async Task<SaveStep> SaveAsync(ClusterConfig cfg, long? baseRevision)
     {
         var result = await ConfigSaveFlow.RunAsync(Host.Service, Host.Operations, cfg, baseRevision, "保存集群配置",
-            Host.Lifetime, toast: null, askRestart: AskRestartAsync);
+            Host.Lifetime, toast: null, askRestart: AskRestartAsync, quiet: true);   // 结论由向导的结果区呈现，不再弹框
         var errors = result.Errors ?? new List<FieldErrorDto>();
         switch (result.Outcome)
         {
@@ -201,7 +201,11 @@ public abstract class ApplyPageBase : WizardPage
             case ConfigSaveOutcome.SavedLocally:
                 return new SaveStep(SaveOutcome.SavedLocally, "已保存到本机；HotHA 服务没有运行，启动后自动生效", errors, false);
             case ConfigSaveOutcome.Rejected:
-                return new SaveStep(SaveOutcome.Rejected, "保存失败：" + string.Join("；", errors.Select(e => e.Message)), errors, false);
+                // 无字段清单时用服务端原话拼进度文字，避免只剩一个「保存失败：」前缀（R3G-02）
+                return new SaveStep(SaveOutcome.Rejected,
+                    "保存失败：" + (errors.Count > 0 ? string.Join("；", errors.Select(e => e.Message))
+                        : !string.IsNullOrWhiteSpace(result.Reason) ? result.Reason : "服务没有接受这份配置"),
+                    errors, false, result.Reason);
             case ConfigSaveOutcome.TimeoutUnconfirmed:
                 return new SaveStep(SaveOutcome.Failed, "等待服务回应超时，尚未确认是否已保存", errors, true);
             default:

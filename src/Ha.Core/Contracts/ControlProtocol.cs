@@ -7,7 +7,8 @@ public sealed class ControlRequest
 {
     /// <summary>status | logs | config.get | config.save | engine.start | engine.stop | failover | takeover |
     /// job.status | maintenance.on | maintenance.off | probe.net | probe.db | probe.ports | pause | resume | diag.collect |
-    /// pair.code（向导签发一次性配对码，应答 Error 字段承载码原文）|
+    /// pair.code（向导签发一次性配对码，应答 Error 字段承载码原文）| pair.current（只读查看当前已签发的配对码，
+    /// 不签发新码也不影响既有码的有效性，应答 Pairing 字段承载快照）|
     /// job.resync | job.verify | job.verify.stop | takeover.guarded | config.clear | stats（见 ControlServer op 清单）</summary>
     public string Op { get; set; } = "status";
 
@@ -209,6 +210,21 @@ public sealed class DbTestResultDto
 /// <summary>事件行 DTO（System.Text.Json 无法序列化 ValueTuple，协议层统一用本类型）。</summary>
 public sealed record EventLineDto(DateTime Time, string Level, string Message);
 
+/// <summary>pair.current 的应答体：当前一次性配对码的只读快照（GUIS-08）。查询本身不签发、不作废、不计次——
+/// 「用后即焚」语义只由真正的配对消费（POST /hotha/pair）触发。null=当前没有可用码（从未签发 / 已过期 /
+/// 已被使用 / 输错次数耗尽）。经管道 Token 鉴权门内暴露，与 pair.code 同一防护层级。</summary>
+public sealed class PairingCodeDto
+{
+    /// <summary>码原文（大写 8 字符，Crockford Base32）。</summary>
+    public string Code { get; set; } = "";
+
+    /// <summary>过期时刻（UTC）。剩余有效期 = ExpiresUtc - 当前时刻。</summary>
+    public DateTime ExpiresUtc { get; set; }
+
+    /// <summary>剩余可输错次数（防在线爆破闸门，签发时 5 次；耗尽即作废）。</summary>
+    public int RemainingAttempts { get; set; }
+}
+
 /// <summary>配置同步推送报文（POST /hotha/config-sync，Token 鉴权门内）。
 /// Revision=发送方的 ConfigRevision；Sender=发送方节点名（自回声检测与并发决胜）；
 /// Config=发送方视角的完整配置，接收方经 PeerConfigExporter.BuildPeer 互换视角后落盘。</summary>
@@ -279,6 +295,9 @@ public sealed class ControlResponse
 
     /// <summary>probe.db（测试连接）专用应答体。</summary>
     public DbTestResultDto? DbTest { get; set; }
+
+    /// <summary>pair.current（只读查看当前配对码）专用应答体；null=当前没有可用的配对码。</summary>
+    public PairingCodeDto? Pairing { get; set; }
 
     public static ControlResponse OkObj() => new() { Ok = true };
     public static ControlResponse Fail(string err) => new() { Ok = false, Error = err };

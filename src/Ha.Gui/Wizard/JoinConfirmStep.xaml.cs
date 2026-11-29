@@ -95,7 +95,8 @@ public partial class JoinConfirmStep : ApplyPageBase
             : grant.SyncJobs.Count + " 个：" + Environment.NewLine + string.Join(Environment.NewLine,
                 grant.SyncJobs.Select(j => "· " + ClusterStatusMapper.JobName(j) + "（" + ClusterStatusMapper.KindText(j.Kind) + "）→ " + WizardRules.JobTarget(j)));
         ServicesValue.Text = grant.GuardedServices.Count == 0 ? "没有" : string.Join("、", grant.GuardedServices);
-        FailbackValue.Text = WizardRules.FailbackText(grant.Failback.IsAuto);
+        // 与引擎同一有效口径：主节点下发的 grant 里 Policy 与旧布尔位原样同传（R3G-01）
+        FailbackValue.Text = WizardRules.FailbackText(grant.Failback.IsAutoEffective(grant.Vip));
     }
 
     private WizardNic? SelectedNic =>
@@ -163,9 +164,16 @@ public partial class JoinConfirmStep : ApplyPageBase
         switch (save.Outcome)
         {
             case SaveOutcome.Rejected:
+            {
+                // 拒绝原因透出到结果区：本页没有可定位的字段（配置来自主节点），清单与服务端原话是全部线索（R3G-02）
                 Progress.SetState(0, StepState.Failed, save.Text);
-                Fail("加入集群失败：配置没有保存。", "请确认程序以管理员身份运行后重试。", string.Join("\n", save.Errors.Select(e => e.Message)));
+                var lines = save.Errors.Select(e => e.Message).Where(m => !string.IsNullOrWhiteSpace(m)).ToList();
+                var reason = save.Reason?.Trim();
+                if (lines.Count == 0 && reason is { Length: > 0 }) lines.Add(reason);
+                Fail("加入集群失败：配置没有保存。", "主节点或本机服务没有接受这份配置，原因见下方详细信息；请在主节点处理后重新出示配对码。",
+                    lines.Count == 0 ? null : string.Join("\n", lines));
                 return;
+            }
             case SaveOutcome.Failed when save.Unconfirmed:
                 Progress.SetState(0, StepState.Failed, save.Text);
                 Fail("配置有没有保存还不能确认。", "服务回应超时，保存可能仍在后台进行。请稍后在主窗口查看状态，不要重复操作。", null);

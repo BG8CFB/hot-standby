@@ -57,6 +57,13 @@ public sealed partial class SqlServerSyncProvider : ISyncProvider, IReplicaLagPr
     internal static readonly TimeSpan FrozenPollInterval = TimeSpan.FromSeconds(1);
     /// <summary>种子失败后的指数退避上限（引擎每 60s 重入，没有退避就是每分钟对生产库做一次全量备份）。</summary>
     internal static TimeSpan SeedBackoffCeiling = TimeSpan.FromMinutes(30);
+    /// <summary>
+    /// 角色/可写性变更等待在途种子让出数据库操作互斥量的硬上限。取消发出后健康连接的 attention 在秒级生效，
+    /// 这里兜的是网络栈卡死、取消永不返回的极端场景：到点把「种子无法中止」当失败抛出（切换以失败告终、留痕），
+    /// 而不是让引擎的切换线程在这一个任务上无限期挂起。全量备份/还原语句另有 24 小时级的命令超时最终兜底
+    /// （见 Sql.CommandTimeoutOf），两者互补。测试用它缩短等待。
+    /// </summary>
+    internal static TimeSpan SeedAbortWaitCeiling = TimeSpan.FromMinutes(10);
     /// <summary>对端状态文件的最小重写间隔（内容变化时立即写）。</summary>
     private static readonly TimeSpan PeerStateRewriteInterval = TimeSpan.FromSeconds(10);
 
@@ -74,8 +81,9 @@ public sealed partial class SqlServerSyncProvider : ISyncProvider, IReplicaLagPr
     /// <summary>
     /// 单个同步任务的运行时状态（含后台循环句柄）。生命周期与本 Provider 实例一致。
     /// 约定：Status 与游标类字段的读写都在 _gate 内；跨 await 的 I/O 一律在锁外做，回到锁内只写结果。
-    /// DbGate 串行化同一任务上的数据库重操作（BACKUP / RESTORE / ALTER DATABASE）：主循环与切换钩子
+    /// DbGate 串行化同一任务上的数据库重操作（BACKUP / RESTORE / ALTER DATABASE）：主循环、切换钩子、种子
     /// 由不同线程驱动，SQL Server 对同一库的并发备份会互相等待，串行化后各步骤的先后关系可预期。
+    /// 种子全程持有它（见 SeedAsync）；持有它的方法不得再获取（SemaphoreSlim 不可重入）。
     /// </summary>
     private sealed class JobRuntime
     {
@@ -90,8 +98,19 @@ public sealed partial class SqlServerSyncProvider : ISyncProvider, IReplicaLagPr
         public SemaphoreSlim SeedGate { get; } = new(1, 1);
         /// <summary>数据库重操作互斥（主循环 / 切换钩子 / 降级 / 接管 / 种子）。</summary>
         public SemaphoreSlim DbGate { get; } = new(1, 1);
-        /// <summary>InitialSyncAsync 是否在途。</summary>
+        /// <summary>InitialSyncAsync 是否在途（从取得数据库操作互斥量起，到两端清链、游标复位结束）。</summary>
         public bool SeedRunning { get; set; }
+        /// <summary>
+        /// 在途种子的取消源（与调用方的令牌联动）。角色/可写性即将改变的入口（接管、降级、冻结、解除冻结）经它中止种子：
+        /// 种子会对本机做全量备份、对对端做 RESTORE … WITH REPLACE，只应在「本节点是该库的主角色且库可写」期间运行。
+        /// </summary>
+        public CancellationTokenSource? SeedCts { get; set; }
+        /// <summary>数据库角色/可写性变更的代次：种子取得互斥量后比对，变了就说明有角色变更在等它让路。</summary>
+        public int DbRoleEpoch { get; set; }
+        /// <summary>重新种子标志在种子收尾时没能从对端删掉：主循环每轮补删，直到成功（否则备侧一直暂停应用）。</summary>
+        public bool ReseedFlagCleanupPending { get; set; }
+        /// <summary>上次就「重新种子标志补删失败」发告警的时间（限频 EventEmitInterval，防每轮循环刷屏）。</summary>
+        public DateTime LastReseedFlagCleanupWarnUtc { get; set; } = DateTime.MinValue;
         /// <summary>暂停请求（pause→StopAsync 置位；resume→StartAsync 复位）。种子在分片边界见到它就返回，由引擎稍后续传。</summary>
         public bool Paused { get; set; }
         /// <summary>备侧已应用到的最后一个 .trn 文件名（应用游标，持久化在任务目录的标记文件）。</summary>
@@ -222,14 +241,25 @@ public sealed partial class SqlServerSyncProvider : ISyncProvider, IReplicaLagPr
         }
     }
 
-    /// <summary>备侧追赶：把本地未应用的 .trn 依次重放，budget 内全部应用完返回 true。接管路径：不受推送水位限制。</summary>
+    /// <summary>
+    /// 备侧追赶：把本地未应用的 .trn 依次重放，budget 内全部应用完返回 true。接管路径：不受推送水位限制。
+    /// 与备侧循环经数据库操作互斥量串行：两者并发对同一库发 RESTORE LOG 会各取到同一个「下一个文件」。
+    /// </summary>
     public async Task<bool> CatchUpAsync(SyncJobDefinition job, TimeSpan budget, CancellationToken ct)
     {
         var rt = GetOrCreate(job);
         try
         {
             EnsureTaskDir(job, rt); // 平铺目录尚未归入时先归入，再按任务目录重放
-            return await ApplyPendingAsync(rt, budget, ct, ignoreWatermark: true).ConfigureAwait(false);
+            await rt.DbGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                return await ApplyPendingAsync(rt, budget, ct, ignoreWatermark: true).ConfigureAwait(false);
+            }
+            finally
+            {
+                rt.DbGate.Release();
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -383,6 +413,50 @@ public sealed partial class SqlServerSyncProvider : ISyncProvider, IReplicaLagPr
         catch (AggregateException) { }
         catch (OperationCanceledException) { } // 启动后立刻停止：循环任务还没开始跑就被取消，属正常
         catch (TimeoutException) { }
+    }
+
+    private bool SnapshotSeedRunning(JobRuntime rt)
+    {
+        lock (_gate) return rt.SeedRunning;
+    }
+
+    private NodeRole SnapshotRole(JobRuntime rt)
+    {
+        lock (_gate) return rt.Role;
+    }
+
+    /// <summary>
+    /// 数据库角色/可写性即将改变的入口（接管、降级、冻结、排空、解除冻结）取得数据库操作互斥量前先经这里：
+    /// 中止在途的种子并等它让出互斥量。种子只应在「本节点是该库的主角色且库可写」期间运行——它对本机做全量备份、
+    /// 对对端做 RESTORE … WITH REPLACE，角色翻转后继续跑等于往刚升主的对端上覆盖一份旧快照；不中止的话，
+    /// 引擎同步等待的降级也会被一次长种子卡住。代次用于关掉「种子还没登记取消源」的窗口：
+    /// 种子取得互斥量后发现代次变了同样自行退出。等待有 SeedAbortWaitCeiling 硬上限：种子卡死不返回时
+    /// 抛 TimeoutException（本次角色变更按失败告终），调用方必须在 finally 里释放互斥量。
+    /// </summary>
+    private async Task WaitDbAbortingSeedAsync(JobRuntime rt, CancellationToken ct)
+    {
+        CancellationTokenSource? seedCts;
+        lock (_gate)
+        {
+            rt.DbRoleEpoch++;
+            seedCts = rt.SeedCts;
+        }
+        try { seedCts?.Cancel(); }
+        catch (ObjectDisposedException) { }
+        // 等锁不无限等：降级路径传 None（引擎停止也取消不了它），网络栈卡死时种子可能永不返回——
+        // 硬上限到期把「种子无法中止」当失败抛出，调用方在 try/finally 之外收到异常，不会误释放自己没拿到的互斥量
+        using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        waitCts.CancelAfter(SeedAbortWaitCeiling);
+        try
+        {
+            await rt.DbGate.WaitAsync(waitCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"在 {SeedAbortWaitCeiling.TotalSeconds:0} 秒内未能中止在途种子（数据库操作互斥量未让出：备份/还原语句可能已在网络层卡死）。"
+                + "本次角色变更按失败处理；请检查本机与对端实例的网络与磁盘状态后重试切换");
+        }
     }
 
     /// <summary>Settings 读取统一大小写不敏感（GUI 1.3.20 及更早写小写键 instance/database/backupDir/...，

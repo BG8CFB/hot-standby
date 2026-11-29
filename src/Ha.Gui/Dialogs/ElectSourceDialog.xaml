@@ -1,73 +1,78 @@
 <Window x:Class="Ha.Gui.Dialogs.ElectSourceDialog"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="选择数据源" Height="430" Width="560" MinWidth="540"
-        WindowStartupLocation="CenterOwner" ResizeMode="NoResize" ShowInTaskbar="False">
-    <Grid>
+        xmlns:ctl="clr-namespace:Ha.Gui.Controls"
+        xmlns:dlg="clr-namespace:Ha.Gui.Dialogs"
+        Title="以本机数据为准" Width="640" Height="480" MinWidth="560" MinHeight="420"
+        WindowStartupLocation="CenterOwner" ResizeMode="CanResize" ShowInTaskbar="False" SnapsToDevicePixels="True">
+    <!-- 以本机数据为准（规格 2/2 §5.7，单页）：自动检查前置条件 → 列出将被覆盖的内容 → 勾选 + 键入「覆盖」两个门槛 -->
+    <Window.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Dialogs/DialogResources.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </Window.Resources>
+
+    <Grid Margin="24,20,24,20">
         <Grid.RowDefinitions>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <!-- ====== 第一步：选择数据流方向 ====== -->
-        <StackPanel x:Name="Page1" Grid.Row="0" Margin="20,16,20,0">
-            <TextBlock Style="{StaticResource H2}" Text="第一步：选择数据源方向" Margin="0,0,0,10"/>
-            <TextBlock Style="{StaticResource Txt}" TextWrapping="Wrap" Margin="0,0,0,14"
-                       Text="当前两端数据可能已分叉（双主竞写过/离线期间各自有写入）。选择数据源即裁决权威端：权威端数据完整保留，另一端被全量覆盖，其独有/更新的写入将丢失。"/>
-
-            <RadioButton x:Name="RbSelfSource" Style="{StaticResource ChkTxt}" GroupName="Dir" Margin="0,0,0,8"
-                         Checked="RbSelfSource_Checked">
-                <StackPanel>
-                    <TextBlock x:Name="TxtSelfDir" FontWeight="Bold"/>
-                    <TextBlock Style="{StaticResource TxtMuted}" FontSize="12" TextWrapping="Wrap"
-                               Text="以本机当前数据为准，覆盖对端（对端成为热备）。选定后进入确认步骤。"/>
-                </StackPanel>
-            </RadioButton>
-            <RadioButton Style="{StaticResource ChkTxt}" GroupName="Dir" IsEnabled="False" Margin="0,0,0,12">
-                <StackPanel>
-                    <TextBlock x:Name="TxtPeerDir" FontWeight="Bold"/>
-                    <TextBlock Style="{StaticResource TxtMuted}" FontSize="12" TextWrapping="Wrap"
-                               Text="以对端数据为准、覆盖本机——请在对端机器的控制中心执行本操作（命令作用于执行侧本机）。"/>
-                </StackPanel>
-            </RadioButton>
-
-            <Border Background="{StaticResource BrushWarnLight}" CornerRadius="4" Padding="10,8" Margin="0,4,0,0">
-                <TextBlock FontSize="12" Foreground="{StaticResource BrushWarn}" TextWrapping="Wrap"
-                           Text="前提：对端已停机/离线（在线时命令会被拒绝——在线分叉请用「切换」并先做数据校验）。"/>
-            </Border>
+        <StackPanel>
+            <TextBlock Text="把本机的数据覆盖到另一台服务器" Style="{StaticResource TextEmphasis}" TextWrapping="Wrap" />
+            <TextBlock TextWrapping="Wrap" Margin="0,8,0,0" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource BrushDangerText}"
+                       Text="另一台服务器上多出来的或更新的数据会丢失，无法恢复。" />
         </StackPanel>
 
-        <!-- ====== 第二步：输入确认码 ====== -->
-        <StackPanel x:Name="Page2" Grid.Row="0" Margin="20,16,20,0" Visibility="Collapsed">
-            <TextBlock Style="{StaticResource H2}" Text="第二步：确认覆盖" Margin="0,0,0,10"/>
-            <TextBlock x:Name="TxtWarning" Style="{StaticResource Txt}" TextWrapping="Wrap" Margin="0,0,0,14"/>
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="0,16,0,0">
+            <StackPanel>
+                <TextBlock Text="前置条件（自动检查）" Style="{StaticResource SectionTitle}" />
+                <StackPanel x:Name="PrecheckList" />
+                <ctl:StatusIcon x:Name="ProbeSpin" Diameter="16" Glyph="Spin" Tone="Primary" Visibility="Collapsed" Margin="0,4,0,0" />
 
-            <TextBlock Text="输入确认码执行命令" Style="{StaticResource Lbl}"/>
-            <Grid Margin="0,0,0,6">
+                <TextBlock Text="将被覆盖的内容" Style="{StaticResource SectionTitle}" Margin="0,20,0,4" />
+                <TextBlock Style="{StaticResource FieldHint}" Margin="0,0,0,6" Text="下面每个同步任务在另一台服务器上的数据，都会被本机的数据全量覆盖：" />
+                <StackPanel x:Name="ImpactList" />
+            </StackPanel>
+        </ScrollViewer>
+
+        <Grid Grid.Row="2" Margin="0,16,0,0">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+            <CheckBox x:Name="ChkAck" Style="{StaticResource CheckIn}" Margin="0,0,0,12"
+                      Content="我已确认另一台服务器已经关机，并已备份需要保留的数据" Checked="Gate_Changed" Unchecked="Gate_Changed" />
+            <Grid Grid.Row="1">
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="12"/>
-                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <TextBox x:Name="TbCode" Grid.Column="0" Style="{StaticResource TbIn}" TextChanged="TbCode_Changed"/>
-                <TextBlock x:Name="TxtCode" Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Center"
-                           FontWeight="Bold" FontSize="15" Foreground="{StaticResource BrushPrimary}"/>
+                <TextBlock x:Name="GateReasonText" Grid.Column="0" FontSize="13" Foreground="{StaticResource BrushDangerText}" VerticalAlignment="Center"
+                           TextWrapping="Wrap" Margin="0,0,16,0" />
+                <TextBlock Grid.Column="1" Text="请输入“覆盖”以继续" Style="{StaticResource TextBody}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                <Grid Grid.Column="2">
+                    <TextBox x:Name="TbWord" Style="{StaticResource InputBox}" Width="140" MaxLength="16" TextChanged="TbWord_TextChanged"
+                             PreviewKeyDown="TbWord_PreviewKeyDown" />
+                    <ctl:ValidationHint x:Name="WordHint" Target="{Binding ElementName=TbWord}" />
+                </Grid>
             </Grid>
-            <TextBlock Style="{StaticResource TxtMuted}" FontSize="11"
-                       Text="输入上方显示的 6 位确认码以解锁「确定」——防止误点。"/>
-        </StackPanel>
-
-        <!-- 底部（第一步仅取消） -->
-        <Grid Grid.Row="1" Margin="20,10,20,16">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="Auto"/>
-            </Grid.ColumnDefinitions>
-            <TextBlock x:Name="HintText" Grid.Column="0" FontSize="12" Foreground="{StaticResource BrushWarn}"
-                       VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,12,0"/>
-            <Button Grid.Column="1" Style="{StaticResource BtnGhost}" Content="取消(C)" Click="BtnCancel_Click" Margin="0,0,8,0"/>
-            <Button x:Name="BtnOk" Grid.Column="2" Style="{StaticResource BtnDanger}" Content="确定(O)" Click="BtnOk_Click" IsEnabled="False"/>
+            <Grid Grid.Row="2" Margin="0,16,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" Style="{StaticResource FieldHint}" VerticalAlignment="Center" Margin="0,0,16,0"
+                           Text="要以另一台服务器的数据为准，请在那一台上做同样的操作。" />
+                <Button x:Name="BtnCancel" Grid.Column="1" Style="{StaticResource BtnSecondary}" Content="取消" Margin="0,0,8,0" Click="BtnCancel_Click" />
+                <ctl:CommandButton x:Name="BtnConfirm" Grid.Column="2" Style="{StaticResource BtnDangerSolid}" Content="以本机数据为准" Click="BtnConfirm_Click" IsEnabled="False" />
+            </Grid>
         </Grid>
     </Grid>
 </Window>

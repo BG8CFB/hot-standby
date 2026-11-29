@@ -31,7 +31,9 @@ public class ConfigStorageTests : IDisposable
 
     private string CfgPath => Path.Combine(_dir, "cluster.json");
 
-    private const string GoodJson = """{ "Name": "recovered", "Self": { "Name": "A", "LocalAddress": "10.0.0.1" }, "SyncJobs": [] }""";
+    // 回退读取的完整性门槛（R3C-01）要求恢复内容过统一校验：字段齐全（VIP、本机回环地址）
+    private const string GoodJson =
+        """{ "Name": "recovered", "Self": { "Name": "A", "LocalAddress": "127.0.0.1" }, "Vip": { "Ip": "192.0.2.1", "PrefixLength": 24 }, "SyncJobs": [] }""";
 
     [Theory]
     [InlineData(".tmp")]                       // 旧命名：cluster.json.tmp

@@ -11,10 +11,15 @@ namespace Ha.Sync.PostgreSql;
 /// </summary>
 public sealed partial class PostgreSqlSyncProvider
 {
+    /// <summary>「最近观测到 streaming」的窗口：接收器瞬时不在 streaming（主库刚重启、自己刚重连）但最近确实在流复制，
+    /// 说明本机是健康流备，手里的非强制种子是陈旧的；超出这个窗口还没 streaming 过的就是卡住的备库，种子要用。</summary>
+    internal static TimeSpan RecentStreamingWindow = TimeSpan.FromSeconds(60);
+
     /// <summary>
     /// 备侧的种子处理（StartAsync 与监视循环共用）。命令文件在就处理：
-    /// 损坏 → 清掉整份种子等主侧重推；强制（完全镜像）→ 恢复；本机已是健康流备 → 陈旧种子，清理；
-    /// 其余 → 恢复（失败后按退避重试）。返回是否做了一次恢复尝试（调用方据此决定本轮是否还刷状态）。
+    /// 主侧正在推送 → 不动；损坏 → 清掉整份种子、留「等待全量种子」标记等主侧重推；强制（完全镜像）→ 恢复；
+    /// 本机是健康流备（正在 streaming 或最近 streaming 过）→ 陈旧种子，清理；其余 → 恢复（失败后按退避重试）。
+    /// 返回是否做了一次恢复尝试（调用方据此决定本轮是否还刷状态）。
     /// </summary>
     private async Task<bool> HandleSeedOnStandbyAsync(SyncJobDefinition job, JobState st, PgJobSettings s, CancellationToken ct)
     {
@@ -27,20 +32,33 @@ public sealed partial class PostgreSqlSyncProvider
         catch (Exception ex) when (ex is not OperationCanceledException) { cmd = null; }
         if (cmd is null || string.IsNullOrWhiteSpace(cmd.DataDir))
         {
-            TryDeleteDirectoryQuiet(seedDir);
+            DiscardSeedAndAwaitReseed(job.Id);
             EventSink.Warn($"任务 {job.Id} 的恢复命令文件损坏，已清理种子目录，等待主节点重新推送");
+            return false;
+        }
+
+        // 主侧正在推送：此刻清理或恢复都会与推送并发（残缺目录 + 命令文件会被当成完整种子拷入）。
+        // 标记停留超过「两倍基础备份超时」视为中断的残留，按无标记处理
+        if (PushInProgress(st, s))
+        {
+            lock (_lock) st.Status.Lag = "种子正在从主节点推送，等待推送完成";
             return false;
         }
 
         PgStandbyView local;
         try { local = await ReadLocalStandbyViewAsync(s, ct); }
         catch (Exception ex) when (ex is not OperationCanceledException) { local = new PgStandbyView(false, "", null, null, null); }
-        if (!cmd.Force && local.InRecovery && PgReplicationLogic.IsReceiving(local.ReceiverStatus))
+        DateTime? lastStreaming;
+        lock (_lock) lastStreaming = st.LastStreamingSeenUtc;
+        var recentlyStreaming = lastStreaming is { } t && DateTime.UtcNow - t < RecentStreamingWindow;
+        if (!cmd.Force && local.InRecovery && (PgReplicationLogic.IsReceiving(local.ReceiverStatus) || recentlyStreaming))
         {
-            // 守护：本机已是健康流备时陈旧种子必须整套清掉——只删命令文件会把几百 GB 的种子数据永久留在备盘，
-            // 且下次服务重启会无条件恢复它，把正在流复制的副本推倒重灌
+            // 守护：本机是健康流备时陈旧种子必须整套清掉——只删命令文件会把几百 GB 的种子数据永久留在备盘，
+            // 且下次服务重启会无条件恢复它，把正在流复制的副本推倒重灌。
+            // 「健康」只认连上在收（streaming/catchup）或最近 streaming 过：卡住的备库接收器每 5s 重连，
+            // 重连瞬间有一行 startup，把它当健康会把正要用来救它的种子清掉
             TryDeleteDirectoryQuiet(seedDir);
-            TryDeleteFileQuiet(Path.Combine(ResolveStandbyDataDir(s, cmd), SeedAppliedMarker));
+            TryDeleteFileQuiet(Path.Combine(ResolveStandbyDataDir(s, cmd) ?? cmd.DataDir, SeedAppliedMarker));
             EventSink.Info($"任务 {job.Id} 已处于流复制状态，忽略并清理过期的种子");
             return false;
         }
@@ -61,12 +79,33 @@ public sealed partial class PostgreSqlSyncProvider
         return true;
     }
 
-    private static string ResolveStandbyDataDir(PgJobSettings s, RestoreCommand cmd)
+    /// <summary>主侧的推送中标记是否有效（在位且未超时）；顺带维护本机对它的连续观察起点。</summary>
+    private bool PushInProgress(JobState st, PgJobSettings s)
     {
-        var configured = s.DataDir.Length > 0 ? s.DataDir
-            : Instances.PickService(Instances.FindServiceNames(), new PgVersion(cmd.MajorVersion, 0)) is { } svc
-              ? Instances.ProbeDataDir(svc) : null;
-        return configured ?? cmd.DataDir;
+        if (!File.Exists(PushingMarkerPath(st.Status.JobId))) { lock (_lock) st.PushingSinceUtc = null; return false; }
+        var maxAge = TimeSpan.FromSeconds(2L * s.BackupTimeoutSec + 600);
+        lock (_lock)
+        {
+            st.PushingSinceUtc ??= DateTime.UtcNow;
+            return DateTime.UtcNow - st.PushingSinceUtc.Value < maxAge;
+        }
+    }
+
+    /// <summary>清掉本机种子目录并留「等待全量种子」标记：终止型失败的统一善后（实例可能停着，主侧探测不到，靠标记重推）。</summary>
+    private static void DiscardSeedAndAwaitReseed(string jobId)
+    {
+        TryDeleteDirectoryQuiet(SeedDir(jobId));
+        MarkAwaitingReseed(jobId);
+    }
+
+    /// <summary>备机自己的 data 目录：任务显式 dataDir → 本机按大版本匹配的服务。主侧命令文件里的 DataDir 不作兜底——
+    /// 两机盘符布局不同时它是另一套目录，主库的路径在备机上恰好存在就会把种子恢复到错误的实例目录（那里的 PG_VERSION
+    /// 校验照样通过）。解析不出就中止，等人工填 dataDir。</summary>
+    private static string? ResolveStandbyDataDir(PgJobSettings s, RestoreCommand cmd)
+    {
+        if (s.DataDir.Length > 0) return s.DataDir;
+        var svc = Instances.PickService(Instances.FindServiceNames(), new PgVersion(cmd.MajorVersion, 0));
+        return svc is null ? null : Instances.ProbeDataDir(svc);
     }
 
     private async Task<PgStandbyView> ReadLocalStandbyViewAsync(PgJobSettings s, CancellationToken ct)
@@ -92,9 +131,11 @@ public sealed partial class PostgreSqlSyncProvider
 
     /// <summary>
     /// 用种子重建本机 data 目录并确认流复制建立。失败分两类：
-    /// 终止型（命令文件损坏、data 目录解析不出/不存在、旧目录改名失败、种子拷贝出错）→ 清掉本机种子，让主侧重推；
-    /// 可重试型（停不了库、起不来库、窗口内没进入恢复态或没 streaming）→ 保留种子与命令文件，退避后重试，
+    /// 终止型（命令文件损坏、data 目录解析不出/不存在、旧目录改名失败、种子拷贝出错）→ 清掉本机种子、留「等待全量种子」
+    /// 标记，让主侧重推；可重试型（停不了库、起不来库、窗口内没进入恢复态或没 streaming）→ 保留种子与命令文件，退避后重试，
     /// 且 InitialSyncDone 保持 false——备机停在基础备份时点却标成就绪，接管就是以陈旧库对外服务。
+    /// 拷贝阶段可重入：data 目录内的标记记着「已拷入的是哪一份种子」（生成时刻）；标记与当前命令文件的生成时刻一致
+    /// 才跳过拷贝——主侧重推的新种子必须重新拷入，否则确认一直失败的备机永远在重新确认一份旧数据。
     /// </summary>
     private async Task RestoreFromSeedAsync(SyncJobDefinition job, JobState st, PgJobSettings s, RestoreCommand cmd, CancellationToken ct)
     {
@@ -102,23 +143,34 @@ public sealed partial class PostgreSqlSyncProvider
         var seedDir = SeedDir(jobId);
         var ver = new PgVersion(cmd.MajorVersion, 0);
         lock (_lock) st.LastSeedImportUtc = DateTime.UtcNow;
+        // 开始用种子重建即回撤就绪：数据目录即将被替换（或上次替换后一直未确认），此前持久化的
+        // InitialSyncDone=true（上次成功恢复留下的，服务重启经 NodeStateStore 恢复进内存）不再成立——
+        // 停在基础备份时点、确认一直失败的备机会被误判可接管。恢复成功时在流程末尾重新置位
+        MarkInitialSyncDone(st, jobId, false);
 
         try
         {
-            // data 目录：本机 settings/服务探测优先（主侧记录值仅兜底——两机盘符布局可能不同）
+            // data 目录只认本机解析结果（见 ResolveStandbyDataDir）
             var dataDir = ResolveStandbyDataDir(s, cmd);
+            if (dataDir is null)
+            {
+                DiscardSeedAndAwaitReseed(jobId);
+                Fail(st, "种子恢复中止：未能解析本机 data 目录（任务未配置 dataDir，也未枚举到 PostgreSQL 服务）。"
+                    + "请在任务 Settings[\"dataDir\"] 显式填写后等待主节点重新推送种子");
+                return;
+            }
             // 目标必须是一个已存在的目录：从服务 binpath 解析出乱码路径时目录并不存在，照着它新建目录拷入种子，
             // 实例实际使用的仍是原 data 目录——恢复「成功」而本机是仍在运行的可写旧主库
             if (!Directory.Exists(dataDir))
             {
-                TryDeleteDirectoryQuiet(seedDir);
+                DiscardSeedAndAwaitReseed(jobId);
                 Fail(st, $"种子恢复中止：解析到的 data 目录 {dataDir} 不存在（任务未显式配置 dataDir，从 PostgreSQL 服务 binpath "
                     + "解析出的路径可能有误）。请在任务 Settings[\"dataDir\"] 显式填写后等待主节点重新推送种子");
                 return;
             }
             if (!File.Exists(Path.Combine(dataDir, "PG_VERSION")))
             {
-                TryDeleteDirectoryQuiet(seedDir);
+                DiscardSeedAndAwaitReseed(jobId);
                 Fail(st, $"种子恢复中止：{dataDir} 不是 PostgreSQL data 目录（缺少 PG_VERSION）。请在任务 Settings[\"dataDir\"] 显式填写正确的 data 目录");
                 return;
             }
@@ -127,8 +179,14 @@ public sealed partial class PostgreSqlSyncProvider
             var marker = Path.Combine(dataDir, SeedAppliedMarker);
             string? backup = null;
 
-            if (!File.Exists(marker))
+            if (SeedAlreadyCopied(marker, cmd))
             {
+                // 拷贝阶段上次已完成（同一份种子）：只补配置并重新确认（上次可能停在「起了但没连上」）
+                await WriteStandbyConfigAsync(ver, dataDir, s.EffectivePeerHost, s, CancellationToken.None);
+            }
+            else
+            {
+                if (File.Exists(marker)) TryDeleteFileQuiet(marker); // 别的种子留下的标记：这份要重新拷
                 // ---- 拷贝阶段 ----
                 SetStatus(st, "Syncing", lag: "停止本机 PostgreSQL…");
                 var stopErr = await StopInstanceAsync(s, ver, svc, dataDir);
@@ -140,10 +198,16 @@ public sealed partial class PostgreSqlSyncProvider
                 backup = dataDir + ".hotha-bak-" + DateTime.Now.ToString("yyyyMMddHHmmss");
                 for (var i = 0; Directory.Exists(backup); i++)
                     backup = dataDir + ".hotha-bak-" + DateTime.Now.ToString("yyyyMMddHHmmss") + "-" + i;
+                Dictionary<string, byte[]>? localConfigs = null;
                 try
                 {
                     Directory.Move(dataDir, backup);
+                    // 种子是主库 data 目录的整份拷贝（含主库的 postgresql.conf / pg_hba.conf / postgresql.auto.conf）：
+                    // 两机内存、日志目录、放行规则不同，整套覆盖会起不来或写错目录。先从旧目录（现为备份）取出本机配置，
+                    // 拷入种子后写回——与 pg_rewind 路径的 RestoreConfigs 同款
+                    localConfigs = SnapshotConfigs(backup, null);
                     CopyDirectory(seedDir, dataDir, RestoreCmdFile);
+                    RestoreConfigs(dataDir, localConfigs, deleteMissing: false);
                     await FileCompat.WriteAllTextAsync(marker, cmd.CreatedUtc.Ticks.ToString(), ct);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
@@ -154,7 +218,7 @@ public sealed partial class PostgreSqlSyncProvider
                     {
                         try { Directory.Move(backup, dataDir); } catch { /* 移不回去时 data 在 backup 目录里，人工处置 */ }
                     }
-                    TryDeleteDirectoryQuiet(seedDir);
+                    DiscardSeedAndAwaitReseed(jobId);
                     Fail(st, $"种子恢复失败：拷贝种子到 {dataDir} 出错（{Describe(ex)}）。残缺目录已清理，等待主节点重新推送");
                     return;
                 }
@@ -171,11 +235,6 @@ public sealed partial class PostgreSqlSyncProvider
                     return;
                 }
             }
-            else
-            {
-                // 拷贝阶段上次已完成：只补配置并重新确认（上次可能停在「起了但没连上」）
-                await WriteStandbyConfigAsync(ver, dataDir, s.EffectivePeerHost, s, CancellationToken.None);
-            }
 
             // ---- 确认阶段：进入恢复态且接收器 streaming ----
             SetStatus(st, "Syncing", lag: "等待本机 PostgreSQL 进入恢复态并建立流复制…");
@@ -191,6 +250,7 @@ public sealed partial class PostgreSqlSyncProvider
             TryDeleteFileQuiet(marker);
             try { File.Delete(Path.Combine(seedDir, RestoreCmdFile)); } catch { /* 下轮再清 */ }
             try { if (SyncRuntime.Transfer is { } t) await t.DeleteOnPeerAsync(Path.Combine(seedDir, RestoreCmdFile), ct); } catch { /* */ }
+            TryDeleteFileQuiet(AwaitReseedMarkerPath(jobId));
             try { Directory.Delete(seedDir, true); } catch { /* */ }
             MarkInitialSyncDone(st, jobId, true);
             lock (_lock) st.SeedImportFailures = 0;
@@ -244,6 +304,19 @@ public sealed partial class PostgreSqlSyncProvider
         }
         foreach (var d in Directory.GetDirectories(src))
             CopyDirectory(d, Path.Combine(dst, Path.GetFileName(d)), excludeTop);
+    }
+
+    /// <summary>data 目录内的标记与当前命令文件是否指向同一份种子（生成时刻相同）。标记读不出按「不是」处理：
+    /// 多拷一次无害，少拷一次会让确认一直失败的备机永远在重新确认一份旧数据。</summary>
+    private static bool SeedAlreadyCopied(string marker, RestoreCommand cmd)
+    {
+        try
+        {
+            return File.Exists(marker)
+                && long.TryParse(File.ReadAllText(marker).Trim(), out var ticks)
+                && ticks == cmd.CreatedUtc.Ticks;
+        }
+        catch { return false; }
     }
 
     /// <summary>
@@ -333,6 +406,30 @@ public sealed partial class PostgreSqlSyncProvider
         });
     }
 
+    // ---- 备角色只读收敛（IStandbySafeState）----
+
+    /// <summary>
+    /// IStandbySafeState：备机角色下校验不过的任务不会被启动，其可写实例由引擎经此入口收敛。与校验期、
+    /// StartAsStandbyAsync 同一口径：不是恢复态就把 default_transaction_read_only 置 on——等待种子 / 降级完成期间
+    /// 落到本机的写入会在恢复或 pg_rewind 时被无声抹掉。升主时由 PromoteAsync 撤销。失败只告警（引擎不重试）。
+    /// </summary>
+    public async Task EnterStandbySafeStateAsync(SyncJobDefinition job, CancellationToken ct)
+    {
+        try
+        {
+            var s = Settings(job);
+            await using var admin = await OpenLocal(s, ct);
+            if (string.Equals(await admin.IsInRecoveryAsync(ct), "true", StringComparison.OrdinalIgnoreCase)) return;
+            await ConvergeToStandbyReadOnlyAsync(admin, ct);
+            EventSink.Warn($"任务 {job.Id} 本机实例不是备库（pg_is_in_recovery()=false），已置为只读：任务校验通过并完成初始数据/降级之前，落到本机的写入会在恢复时丢失");
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            EventSink.Warn($"任务 {job.Id} 未能把本机实例收敛为只读: {Trunc(Describe(ex), 160)}");
+        }
+    }
+
     // ---- 实例启停（Windows 服务优先，未注册服务回退 pg_ctl）----
 
     /// <summary>停止本机 PG 实例：Windows 服务优先；未注册服务（便携版/控制台实例，无 sc 权限或未安装）
@@ -375,7 +472,7 @@ public sealed partial class PostgreSqlSyncProvider
     }
 
     /// <summary>服务控制报错是否属于「服务不存在」（sc 1060）——是则可转 pg_ctl 便携路径。</summary>
-    private static bool IsServiceMissing(string err) =>
+    internal static bool IsServiceMissing(string err) =>
         err.Contains("1060") || err.Contains("不存在", StringComparison.Ordinal)
             || err.Contains("not exist", StringComparison.OrdinalIgnoreCase);
 

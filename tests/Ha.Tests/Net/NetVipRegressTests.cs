@@ -109,9 +109,10 @@ public class NetVipRegressTests
         Assert.Contains("192.168.1.250", env.Primary.Active);
     }
 
-    /// <summary>协调倒换是新主先绑定、旧主后才解绑：应答 VIP 的是对端地址解析出的 MAC，属计划内交接，必须放行。</summary>
+    /// <summary>计划内切换的时序是「旧主先解绑、新主后才绑定」：应答 VIP 的即便是对端地址解析出的 MAC，也说明对端仍在以
+    /// 主节点身份运行（让出未发生或已回滚）——此刻绑定就是双 VIP，必须拒绝；对端是否应答 VIP 不再靠解析对端 MAC 来判别。</summary>
     [Fact]
-    public async Task NET02_绑定前_应答方是对端_计划内交接放行()
+    public async Task NET02_绑定前_应答方是对端_说明对端仍是主节点_拒绝绑定()
     {
         var env = new FakeNet();
         var log = new List<string>();
@@ -119,22 +120,46 @@ public class NetVipRegressTests
         env.ProbeReply = _ => new ArpReply(0, Mac("AA-BB-CC-00-00-02"));
         env.PeerReply = peer => peer.ToString() == "192.168.1.20" ? new ArpReply(0, Mac("AA-BB-CC-00-00-02")) : new ArpReply(67, null);
 
-        Assert.Null(await mgr.BindAsync());
-        Assert.Contains("192.168.1.250", env.Primary.Active);
-        Assert.Contains(log, l => l.Contains("计划内交接"));
+        var err = await mgr.BindAsync();
+
+        Assert.NotNull(err);
+        Assert.Contains("已被其它主机占用", err!);
+        Assert.Contains("AA-BB-CC-00-00-02", err!);
+        Assert.DoesNotContain(env.Commands, c => c.Contains("add address"));    // 拒绝绑定：不下发 add
+        Assert.DoesNotContain(log, l => l.Contains("计划内交接"));               // 不再有「计划内交接放行」
+        Assert.Empty(env.SendArpCalls);                                          // 不再为判别应答方去解析对端 MAC
     }
 
-    /// <summary>未注入对端地址时无从判别应答方：只留痕不拒绝（否则所有计划内切换都会被判成冲突）。</summary>
+    /// <summary>未注入对端地址时同样拒绝：有没有对端地址不影响「有主机在应答 VIP」这个事实。</summary>
     [Fact]
-    public async Task NET02_绑定前_未提供对端地址_留痕后继续绑定()
+    public async Task NET02_绑定前_未提供对端地址_有主机应答仍拒绝绑定()
     {
         var env = new FakeNet();
         var log = new List<string>();
         var mgr = env.Manager("192.168.1.250", 24, log);
         env.ProbeReply = _ => new ArpReply(0, Mac("AA-BB-CC-00-00-01"));
 
-        Assert.Null(await mgr.BindAsync());
-        Assert.Contains(log, l => l.Contains("无法判别"));
+        var err = await mgr.BindAsync();
+
+        Assert.NotNull(err);
+        Assert.Contains("已被其它主机占用", err!);
+        Assert.DoesNotContain("192.168.1.250", env.Primary.Active);
+        Assert.DoesNotContain(log, l => l.Contains("无法判别"));
+    }
+
+    /// <summary>强制绑定（人工强制接管 / 收回主角色）越过冲突并留痕——不受对端放行删除的影响。</summary>
+    [Fact]
+    public async Task NET02_绑定前_应答方是对端_强制绑定越过并留痕()
+    {
+        var env = new FakeNet();
+        var log = new List<string>();
+        var mgr = env.Manager("192.168.1.250", 24, log, cluster: new VipClusterAddresses { Peer = new[] { "192.168.1.20" } });
+        env.ProbeReply = _ => new ArpReply(0, Mac("AA-BB-CC-00-00-02"));
+        env.PeerReply = peer => peer.ToString() == "192.168.1.20" ? new ArpReply(0, Mac("AA-BB-CC-00-00-02")) : new ArpReply(67, null);
+
+        Assert.Null(await mgr.BindAsync(force: true));
+        Assert.Contains("192.168.1.250", env.Primary.Active);
+        Assert.Contains(log, l => l.Contains("强制绑定"));
     }
 
     [Fact]
@@ -154,7 +179,7 @@ public class NetVipRegressTests
     [Fact]
     public async Task NET02_绑定前_探测超预算_放行不等满系统超时_迟到结果留痕()
     {
-        var env = new FakeNet();
+        var env = new FakeNet { ProbeBudgetOverride = null }; // 本用例测的就是产品 500ms 预算：回落默认，不放宽
         var log = new List<string>();
         var mgr = env.Manager("192.168.1.250", 24, log);
         env.ProbeReply = _ => { Thread.Sleep(3000); return new ArpReply(0, Mac("AA-BB-CC-00-00-01")); }; // 3 秒后才返回：应答的不是本机
@@ -182,6 +207,127 @@ public class NetVipRegressTests
 
         Assert.Null(await mgr.BindAsync());
         Assert.Contains(log, l => l.Contains("冲突探测不可用"));
+    }
+
+    /// <summary>探测返回 rc=0 却没有可用 MAC（地址长度为 0 或越界）：没有可判定的结果——按无冲突继续并留痕，
+    /// 不去解析对端 MAC、更不能对空 MAC 取值（第二轮审核 CORE2-10：此处原先空引用，绑定直接抛异常）。</summary>
+    [Fact]
+    public async Task CORE2_10_探测成功却无MAC_按无结果留痕继续绑定_不空引用()
+    {
+        var env = new FakeNet();
+        var log = new List<string>();
+        var mgr = env.Manager("192.168.1.250", 24, log, cluster: new VipClusterAddresses { Peer = new[] { "192.168.1.20" } });
+        env.ProbeReply = _ => new ArpReply(0, null);                 // rc=0，MAC=null
+        env.PeerReply = peer => new ArpReply(0, Mac("AA-BB-CC-00-00-02"));
+
+        var err = await mgr.BindAsync();
+
+        Assert.Null(err);
+        Assert.True(mgr.IsHeld());
+        Assert.Contains(log, l => l.Contains("冲突探测返回成功却没有应答方 MAC"));
+        Assert.Empty(env.SendArpCalls); // 没有可比较的 MAC：不去解析对端地址
+    }
+
+    // ========================= R3N-04：DAD 重复态的 VIP 不算持有 =========================
+
+    /// <summary>地址挂在网卡上但被 DAD 判为重复（禁用 DAD 失败且仍有主机在应答 VIP）：内核不收不发，不算「已持有」——
+    /// 否则引擎报「主节点、VIP 本机持有」而业务不通，回绑自愈也不触发。Tentative（检测进行中）、Deprecated 与未知状态仍算持有。</summary>
+    [Fact]
+    public void R3N04_VIP处于DAD重复或无效态_IsHeld为假_其它状态仍为真()
+    {
+        var env = new FakeNet();
+        env.Primary.Active.Add("192.168.1.250");
+        var mgr = env.Manager("192.168.1.250", 24, new List<string>());
+        Assert.True(mgr.IsHeld()); // 未采集到状态：按 Preferred
+
+        env.Primary.Dad["192.168.1.250"] = DuplicateAddressDetectionState.Tentative;
+        Assert.True(mgr.IsHeld());
+        env.Primary.Dad["192.168.1.250"] = DuplicateAddressDetectionState.Deprecated;
+        Assert.True(mgr.IsHeld());
+        env.Primary.Dad["192.168.1.250"] = DuplicateAddressDetectionState.Duplicate;
+        Assert.False(mgr.IsHeld());
+        env.Primary.Dad["192.168.1.250"] = DuplicateAddressDetectionState.Invalid;
+        Assert.False(mgr.IsHeld());
+    }
+
+    /// <summary>重复态不会自行恢复，直接 add 只会报「对象已存在」：回绑时必须先移除再重绑。占用方已消失则恢复持有。</summary>
+    [Fact]
+    public async Task R3N04_重复态的VIP_回绑时先移除再重绑_占用方已消失则恢复持有()
+    {
+        var env = new FakeNet();
+        var log = new List<string>();
+        env.Primary.Active.Add("192.168.1.250");
+        env.Primary.Dad["192.168.1.250"] = DuplicateAddressDetectionState.Duplicate;
+        env.ProbeReply = _ => new ArpReply(67, null); // 此刻没有人应答 VIP
+        var mgr = env.Manager("192.168.1.250", 24, log);
+
+        Assert.Null(await mgr.BindAsync());
+
+        var del = env.Commands.FindIndex(c => c.Contains("delete address"));
+        var add = env.Commands.FindIndex(c => c.Contains("add address"));
+        Assert.True(del >= 0 && add > del, $"必须先移除重复态的地址再重新绑定（命令序列：{string.Join(" | ", env.Commands)}）");
+        Assert.True(mgr.IsHeld());
+        Assert.Contains(log, l => l.Contains("DAD 重复/无效态") && l.Contains("已移除"));
+    }
+
+    /// <summary>移除重复态地址后冲突探测仍看到有主机在应答：那是真占用——拒绝绑定，死地址也已从网卡上清掉。</summary>
+    [Fact]
+    public async Task R3N04_重复态的VIP_移除后探测到占用方仍在_拒绝绑定_死地址已清()
+    {
+        var env = new FakeNet();
+        var log = new List<string>();
+        env.Primary.Active.Add("192.168.1.250");
+        env.Primary.Dad["192.168.1.250"] = DuplicateAddressDetectionState.Duplicate;
+        env.ProbeReply = _ => new ArpReply(0, Mac("AA-BB-CC-00-00-01"));
+        env.PeerReply = _ => new ArpReply(67, null); // 应答方不是对端
+        var mgr = env.Manager("192.168.1.250", 24, log, cluster: new VipClusterAddresses { Peer = new[] { "192.168.1.20" } });
+
+        var err = await mgr.BindAsync();
+
+        Assert.Contains("已被其它主机占用", err!);
+        Assert.False(env.Primary.Has("192.168.1.250"), "重复态的死地址应已从网卡移除");
+        Assert.DoesNotContain(env.Commands, c => c.Contains("add address"));
+        Assert.False(mgr.IsHeld());
+    }
+
+    /// <summary>禁用 DAD 彻底失败时，刚被判重复的地址不加回去：加回去多半再判重复，引擎会每隔一两秒「移除→重绑→再重复」来回抖。
+    /// 返回明确原因，引擎按既有节奏（30 秒）重试。</summary>
+    [Fact]
+    public async Task R3N04_重复态的VIP_禁用DAD失败_不把地址加回去_返回明确原因()
+    {
+        var env = new FakeNet { RejectDadDisable = true };
+        var log = new List<string>();
+        env.Primary.Active.Add("192.168.1.250");
+        env.Primary.Dad["192.168.1.250"] = DuplicateAddressDetectionState.Duplicate;
+        env.ProbeReply = _ => new ArpReply(67, null);
+        var mgr = env.Manager("192.168.1.250", 24, log);
+
+        var err = await mgr.BindAsync();
+
+        Assert.NotNull(err);
+        Assert.Contains("重复地址检测", err!);
+        Assert.DoesNotContain(env.Commands, c => c.Contains("add address"));
+        Assert.False(env.Primary.Has("192.168.1.250"));
+        Assert.Contains(log, l => l.Contains("禁用重复地址检测失败"));
+    }
+
+    /// <summary>冲突拒绝绑定时必须恢复网卡默认的重复地址检测（R3N-08）：禁用（dadtransmits=0，store=active）
+    /// 与探测并行进行，探测判冲突后直接返回的话，该设置会留在协议栈上直到重启——冲突期间这张网卡上新增的
+    /// 任何地址都不做重复地址检测，真正的地址冲突被静默接入。</summary>
+    [Fact]
+    public async Task R3N08_冲突拒绝绑定_恢复网卡默认DAD()
+    {
+        var env = new FakeNet();
+        var log = new List<string>();
+        env.ProbeReply = _ => new ArpReply(0, Mac("AA-BB-CC-00-00-01")); // 有别的主机在应答 VIP
+        env.PeerReply = _ => new ArpReply(67, null);                      // 应答方不是对端
+        var mgr = env.Manager("192.168.1.250", 24, log, cluster: new VipClusterAddresses { Peer = new[] { "192.168.1.20" } });
+
+        var err = await mgr.BindAsync();
+
+        Assert.Contains("已被其它主机占用", err!);
+        Assert.Equal(3, env.Primary.DadTransmits); // 禁用被撤销：网卡 DAD 回到默认值，不是留到重启
+        Assert.DoesNotContain(env.Commands, c => c.Contains("add address"));
     }
 
     // ========================= NET-02：免费 ARP 的返回码语义与日志 =========================
@@ -266,6 +412,34 @@ public class NetVipRegressTests
         await mgr.PendingAnnouncements;
 
         Assert.All(env.SendArpCalls, c => Assert.Equal(IPAddress.Parse("192.168.1.250"), c.Dest));
+    }
+
+    /// <summary>网卡没有网关（单网段直连的双机）：线路级通告改发对端节点地址——对端正是最需要刷新 VIP→MAC 缓存的邻居。
+    /// 此前这种情况静默返回，一次线路级通告都没发出、日志里也没有任何痕迹。</summary>
+    [Fact]
+    public async Task CORE2_24_线路级通告_无网关改发对端节点地址_无对端地址则留痕()
+    {
+        var env = FakeNet.WithVipHeld();
+        env.Primary.Gateways.Clear();
+        var log = new List<string>();
+        var mgr = env.Manager("192.168.1.250", 24, log, cluster: new VipClusterAddresses { Peer = new[] { "192.168.1.20" } });
+        env.ArpReplies = (_, _) => new ArpReply(0, Mac(env.Primary.Mac));
+
+        mgr.BroadcastGratuitousArp(2);
+        await mgr.PendingAnnouncements;
+
+        var toPeer = env.SendArpCalls.Where(c => c.Dest.ToString() == "192.168.1.20").ToList();
+        Assert.Equal(2, toPeer.Count); // 至多 WireAnnounceMaxCount 次
+        Assert.All(toPeer, c => Assert.Equal(IPAddress.Parse("192.168.1.250"), c.Source));
+        Assert.Contains(log, l => l.Contains("没有配置网关") && l.Contains("对端节点"));
+
+        // 连对端地址都没有：留痕后跳过，不静默
+        var log2 = new List<string>();
+        var mgr2 = env.Manager("192.168.1.250", 24, log2);
+        mgr2.BroadcastGratuitousArp(1);
+        await mgr2.PendingAnnouncements;
+        Assert.Contains(log2, l => l.Contains("线路级 ARP 通告跳过"));
+        Assert.All(env.SendArpCalls.Where(c => c.Dest.ToString() != "192.168.1.20"), c => Assert.Equal(IPAddress.Parse("192.168.1.250"), c.Dest));
     }
 
     // ========================= NET-03：VIP 不得是节点/网卡自有地址 =========================
@@ -589,18 +763,25 @@ public class NetVipRegressTests
         public string? FailDeleteOutput;
         public int DadTransmits = 3;
         public bool PersistentDadChanged;
+        /// <summary>各地址的重复地址检测状态（未列出的按 Preferred）。真实系统上 DAD 判重复的地址内核不收不发。</summary>
+        public Dictionary<string, DuplicateAddressDetectionState> Dad = new();
 
         public bool Has(string ip) => Primary.Ip == ip || Persistent.Contains(ip) || Active.Contains(ip);
 
-        public NicSnapshot Snapshot() => new()
+        public NicSnapshot Snapshot()
         {
-            Name = Name, Id = "{" + Name + "}", Index = Index, Status = Up ? OperationalStatus.Up : OperationalStatus.Down,
-            Type = NetworkInterfaceType.Ethernet, Description = Description, IsDhcp = Dhcp, Mac = Mac,
-            Addresses = new[] { Primary }
-                .Concat(Persistent.Select(ip => (ip, Primary.Prefix)))
-                .Concat(Active.Select(ip => (ip, Primary.Prefix))).ToList(),
-            Gateways = Gateways
-        };
+            var addresses = new[] { Primary }
+                .Concat(Persistent.Select(ip => (Ip: ip, Prefix: Primary.Prefix)))
+                .Concat(Active.Select(ip => (Ip: ip, Prefix: Primary.Prefix))).ToList();
+            return new NicSnapshot
+            {
+                Name = Name, Id = "{" + Name + "}", Index = Index, Status = Up ? OperationalStatus.Up : OperationalStatus.Down,
+                Type = NetworkInterfaceType.Ethernet, Description = Description, IsDhcp = Dhcp, Mac = Mac,
+                Addresses = addresses,
+                DadStates = addresses.Select(a => Dad.TryGetValue(a.Ip, out var s) ? s : DuplicateAddressDetectionState.Preferred).ToList(),
+                Gateways = Gateways
+            };
+        }
     }
 
     private sealed class FakeNet
@@ -616,7 +797,16 @@ public class NetVipRegressTests
         public Func<IPAddress, ArpReply>? PeerReply = _ => new ArpReply(67, null);
         public Func<IPAddress, IPAddress, ArpReply>? ArpReplies;
         public bool RejectActiveStore;
+        /// <summary>netsh 拒绝一切 dadtransmits 设置：禁用重复地址检测彻底失败（两种形态都不被接受）。</summary>
+        public bool RejectDadDisable;
         public Func<FakeNic, string> PersistentOutputFormat = En;
+        /// <summary>
+        /// 冲突探测等待预算覆写，经 <see cref="VipEnvironment.ConflictProbeBudgetMsOverride"/> 生效（仅测试钩子）。
+        /// 默认放宽：满载机器上探测的 Task.Run 线程池排队可超产品 500ms 预算，「有应答→拒绝」用例会走成超时放行
+        /// （err 为 null 的环境性假失败，六波全量回归实测）。替身应答本身是同步即回的，放宽后 WhenAny 必然先等到它。
+        /// 唯独「探测超预算放行」用例须置 null 回落产品预算——它测的就是超时行为本身。
+        /// </summary>
+        public int? ProbeBudgetOverride = 60_000;
 
         public static FakeNet WithVipHeld()
         {
@@ -631,6 +821,7 @@ public class NetVipRegressTests
             {
                 Capture = () => OrderNics().Select(n => n.Snapshot()).ToList(),
                 Netsh = Run,
+                ConflictProbeBudgetMsOverride = ProbeBudgetOverride,
                 ResolveNeighbor = (target, index, source) => { Probes.Add((target, index, source)); return ProbeReply!(target); },
                 // 对端地址的 MAC 解析与免费 ARP 都经同一个委托：未单独设置 ArpReplies 时按 PeerReply 应答
                 SendArp = (dest, src) => { SendArpCalls.Add((dest, src)); return ArpReplies is not null ? ArpReplies(dest, src) : PeerReply!(dest); }
@@ -669,6 +860,7 @@ public class NetVipRegressTests
             }
             if (args.Contains("set interface"))
             {
+                if (RejectDadDisable) return Task.FromResult((1, "拒绝访问。"));
                 var nic = Find(SetIfRx.Match(args).Groups[1].Value); // set interface 用裸引号名，不是 name= 形态
                 var persistent = !args.Contains("store=active");
                 if (!persistent && RejectActiveStore) return Task.FromResult((1, "无效参数")); // 极老系统不认 store=active
@@ -682,6 +874,7 @@ public class NetVipRegressTests
                 var ip = AddRx.Match(args).Groups[1].Value;
                 if (nic.Has(ip)) return Task.FromResult((1, "对象已存在。"));
                 nic.Active.Add(ip);
+                nic.Dad[ip] = DuplicateAddressDetectionState.Preferred; // DAD 已禁用：地址直接可用
                 return Task.FromResult((0, "确定。"));
             }
             if (args.Contains("delete address"))
@@ -691,6 +884,7 @@ public class NetVipRegressTests
                 if (nic.FailDeleteOutput is not null) return Task.FromResult((1, nic.FailDeleteOutput));
                 if (!nic.Active.Remove(m.Groups[2].Value) && !nic.Persistent.Remove(m.Groups[2].Value))
                     return Task.FromResult((1, "找不到对象。"));
+                nic.Dad.Remove(m.Groups[2].Value);
                 return Task.FromResult((0, "确定。"));
             }
             return Task.FromResult((0, ""));

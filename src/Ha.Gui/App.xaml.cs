@@ -107,6 +107,8 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        // 操作记录的文件追加在后台排队：退出前给它们最多 1 秒写完，免得最后几条丢掉
+        try { OperationLog.FlushAsync(TimeSpan.FromSeconds(1)).GetAwaiter().GetResult(); } catch { /* 写不完也不挡退出 */ }
         _showSignal?.Dispose();
         _instanceMutex?.Dispose();
         base.OnExit(e);

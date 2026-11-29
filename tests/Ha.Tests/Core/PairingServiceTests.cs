@@ -44,6 +44,50 @@ public sealed class PairingServiceTests : IDisposable
         Assert.True(p.TryConsume(code.ToLowerInvariant()));
     }
 
+    // ---------------- 只读查看当前活跃码（GUIS-08：向导重开「显示配对码」窗口回显用） ----------------
+
+    [Fact]
+    public void Peek_未签发或已消费_返回null()
+    {
+        var p = new PairingService();
+        Assert.Null(p.PeekActiveCode()); // 从未签发
+        var code = p.IssueCode();
+        Assert.NotNull(p.PeekActiveCode());
+        Assert.True(p.TryConsume(code));
+        Assert.Null(p.PeekActiveCode()); // 一次性：用后即焚，不再回显
+    }
+
+    [Fact]
+    public void Peek_不签发不作废不计次_码仍有效()
+    {
+        var p = new PairingService();
+        var code = p.IssueCode();
+        for (var i = 0; i < 3; i++)
+        {
+            var peek = p.PeekActiveCode();
+            Assert.NotNull(peek);
+            Assert.Equal(code, peek!.Code);
+        }
+        Assert.True(p.TryConsume(code), "反复 Peek 不得破坏一次性语义（重开窗口回显是常态操作）");
+    }
+
+    [Fact]
+    public void Peek_带过期与剩余次数_输错后递减_过期后置null()
+    {
+        var now = DateTime.UtcNow;
+        var p = new PairingService(() => now);
+        var code = p.IssueCode();
+        var peek = p.PeekActiveCode()!;
+        Assert.Equal(5, peek.RemainingAttempts);
+        Assert.Equal(now.Add(PairingService.Ttl), peek.ExpiresUtc, TimeSpan.FromSeconds(1));
+
+        Assert.False(p.TryConsume("WRONGCODE")); // 输错一次
+        Assert.Equal(4, p.PeekActiveCode()!.RemainingAttempts);
+
+        now += PairingService.Ttl + TimeSpan.FromSeconds(1);
+        Assert.Null(p.PeekActiveCode()); // 过期即无可用码
+    }
+
     [Fact]
     public void 归一化_展示分隔符可被剥掉()
     {

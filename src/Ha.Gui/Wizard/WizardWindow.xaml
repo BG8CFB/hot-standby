@@ -13,10 +13,12 @@
         </Grid.ColumnDefinitions>
 
         <Border Grid.Column="0" BorderBrush="{StaticResource BrushLine}" BorderThickness="0,0,1,0">
-            <StackPanel Margin="16,20,12,12">
-                <TextBlock Text="配置步骤" FontSize="{StaticResource FsCaption}" Foreground="{StaticResource BrushTextSecondary}" Margin="4,0,0,12" />
-                <StackPanel x:Name="StepRail" />
-            </StackPanel>
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Margin="16,20,12,12">
+                    <TextBlock Text="配置步骤" FontSize="{StaticResource FsCaption}" Foreground="{StaticResource BrushTextSecondary}" Margin="4,0,0,12" />
+                    <StackPanel x:Name="StepRail" />
+                </StackPanel>
+            </ScrollViewer>
         </Border>
 
         <Grid Grid.Column="1" Background="{StaticResource BrushCard}">
@@ -35,7 +37,11 @@
                 </DockPanel>
             </Border>
 
-            <ContentPresenter x:Name="PageHost" Grid.Row="1" Margin="24,12,24,8" />
+            <!-- 窗口被压进低工作区时内容区整体滚动，底部按钮栏（64px 固定行）始终在窗内（R3G-09）；
+                 页面自身的 ScrollViewer 在受限高度下照常工作，不受影响 -->
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <ContentPresenter x:Name="PageHost" Margin="24,12,24,8" />
+            </ScrollViewer>
 
             <Border Grid.Row="2" BorderBrush="{StaticResource BrushLine}" BorderThickness="0,1,0,0" Padding="20,0">
                 <Grid>

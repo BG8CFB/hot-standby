@@ -44,6 +44,7 @@ public sealed class TransitionJournal
     private readonly object _lock = new();
     private readonly Action<string>? _onWriteError;
     private bool _writeErrorLogged;
+    private bool _sealed;
 
     /// <param name="onWriteError">写日志失败时的错误日志出口（每条日志对象至多报一次，不刷屏）；null=不输出。</param>
     public TransitionJournal(Action<string>? onWriteError = null)
@@ -59,6 +60,21 @@ public sealed class TransitionJournal
 
     /// <summary>切换日志文件的完整路径。</summary>
     public string FilePath { get; }
+
+    /// <summary>
+    /// 封存：此后的推进 / 清除一律无操作。引擎停止宽限超时后被遗弃的变更仍可能跑完它的续体——它写的是旧引擎的
+    /// 这份日志对象，封存后它既改不了、也删不掉新引擎正在写的在途记录。
+    /// </summary>
+    public void Seal()
+    {
+        lock (_lock) _sealed = true;
+    }
+
+    /// <summary>同一引擎实例再次启动：重新启用写入（此前被遗弃的变更已随旧执行器线程结束）。</summary>
+    public void Reopen()
+    {
+        lock (_lock) _sealed = false;
+    }
 
     /// <summary>
     /// 读取当前日志。Entry=null 表示没有未完成的变更。Corrupt=true 表示文件存在但读不出来（半截 / 被独占），
@@ -95,6 +111,7 @@ public sealed class TransitionJournal
     {
         lock (_lock)
         {
+            if (_sealed) return;
             var (entry, _) = Read();
             if (entry is null) return;
             entry.Step = step;
@@ -109,6 +126,7 @@ public sealed class TransitionJournal
     {
         lock (_lock)
         {
+            if (_sealed) return;
             try
             {
                 if (File.Exists(FilePath)) File.Delete(FilePath);

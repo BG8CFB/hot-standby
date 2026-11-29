@@ -74,6 +74,26 @@ public sealed class PairingService
         }
     }
 
+    /// <summary>当前活跃配对码的只读快照：码原文、过期时刻（UTC）、剩余可输错次数。</summary>
+    public sealed record PairingCodeInfo(string Code, DateTime ExpiresUtc, int RemainingAttempts);
+
+    /// <summary>
+    /// 只读查看当前活跃配对码（GUIS-08）：不签发、不作废、不计次——向导重开「显示配对码」窗口时回显
+    /// 已签发的码用；重新走 pair.code 会作废旧码，对端正输入到一半的码随之作废，是破坏性副作用。
+    /// null=当前没有可用码（从未签发 / 已过期 / 已被使用 / 输错次数耗尽）。过期判定顺带清理过期态。
+    /// </summary>
+    public PairingCodeInfo? PeekActiveCode()
+    {
+        lock (_gate)
+        {
+            var a = _active;
+            if (a is null) return null;
+            if (_now() >= a.ExpiresUtc) { _active = null; return null; }
+            if (a.Consumed) return null;
+            return new PairingCodeInfo(a.Code, a.ExpiresUtc, MaxFailedAttempts - a.FailedAttempts);
+        }
+    }
+
     /// <summary>归一化：去空白、去展示分隔符、转大写。用户从弹窗复制「XXXX-XXXX」或手输小写都应通过。</summary>
     private static string Normalize(string? code) =>
         (code ?? "").Replace("-", "").Replace(" ", "").Trim().ToUpperInvariant();

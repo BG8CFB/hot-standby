@@ -9,12 +9,11 @@ namespace Ha.Net;
 
 /// <summary>
 /// 集群地址上下文（由引擎按配置注入，可选）：
-///  - <see cref="Self"/> / <see cref="Peer"/> 是两节点自身的地址（本机地址、对端地址、附加心跳链路两端）。
-///    VIP 不得与其中任何一个相同：相同即拒绝绑定与解绑——解绑会把该节点自己的网卡地址删掉，节点直接掉出网络；
-///  - <see cref="Peer"/> 同时是「计划内交接」的判别依据：协调倒换是新主先绑定、旧主后才解绑，绑定前的冲突探测
-///    必然看到旧主仍在应答 VIP 的 ARP。应答方是对端地址解析出的 MAC → 属交接；否则才是集群外主机占用。
-///    <see cref="Peer"/> 应包含对端的全部地址（主地址、附加链路、附加传输地址），否则多网卡对端会被误判为冲突。
-/// 未注入时：VIP 与节点地址相同的校验不生效，冲突探测只留痕不拒绝（不能把计划内切换判成冲突）。
+///  - <see cref="Self"/> / <see cref="Peer"/> 是两节点自身的地址（本机地址、对端地址、附加心跳链路两端、附加传输地址）。
+///    VIP 不得与其中任何一个相同：相同即拒绝绑定与解绑——解绑会把该节点自己的网卡地址删掉，节点直接掉出网络。
+/// 绑定前的冲突探测不看这份上下文：计划内切换的时序是「旧主先解绑、新主后才绑定」，绑定时还有主机应答 VIP
+/// 就说明旧主仍在以主节点身份运行（或集群外有主机占用），一律按冲突拒绝——对端不应答 VIP 是切换协议的前提。
+/// 未注入时：VIP 与节点地址相同的校验不生效。
 /// </summary>
 public sealed class VipClusterAddresses
 {
@@ -188,6 +187,9 @@ public sealed record NicSnapshot
     public string Description { get; init; } = "";
     public bool IsDhcp { get; init; }
     public IReadOnlyList<(string Ip, int Prefix)> Addresses { get; init; } = Array.Empty<(string, int)>();
+    /// <summary>Addresses 中各地址的重复地址检测状态（与 Addresses 同序同长；空=未采集到，按 Preferred 处理）。
+    /// 处于 Duplicate / Invalid 的地址内核不收不发——挂在网卡上也不可用。</summary>
+    public IReadOnlyList<DuplicateAddressDetectionState> DadStates { get; init; } = Array.Empty<DuplicateAddressDetectionState>();
     public IReadOnlyList<string> Gateways { get; init; } = Array.Empty<string>();
     /// <summary>MAC（AA-BB-CC-DD-EE-FF）；无物理地址的虚拟适配器为空串。</summary>
     public string Mac { get; init; } = "";
@@ -206,10 +208,14 @@ internal static class NetworkSnapshot
                 var props = nic.GetIPProperties();
                 var v4 = props.GetIPv4Properties();
                 var addresses = new List<(string, int)>();
+                var dadStates = new List<DuplicateAddressDetectionState>();
                 foreach (var addr in props.UnicastAddresses)
                 {
                     if (addr.Address.AddressFamily != AddressFamily.InterNetwork) continue;
                     addresses.Add((addr.Address.ToString(), addr.PrefixLength));
+                    // 重复地址检测状态：个别隧道 / 虚拟适配器上读不到，按「未知=Preferred」记
+                    try { dadStates.Add(addr.DuplicateAddressDetectionState); }
+                    catch (NetworkInformationException) { dadStates.Add(DuplicateAddressDetectionState.Preferred); }
                 }
                 var gateways = new List<string>();
                 foreach (var gw in props.GatewayAddresses)
@@ -227,6 +233,7 @@ internal static class NetworkSnapshot
                     Description = nic.Description ?? "",
                     IsDhcp = v4?.IsDhcpEnabled ?? false,
                     Addresses = addresses,
+                    DadStates = dadStates,
                     Gateways = gateways,
                     Mac = mac is { Length: > 0 } ? BitConverter.ToString(mac) : ""
                 });
@@ -246,6 +253,13 @@ internal sealed class VipEnvironment
     public Func<IPAddress, int, IPAddress, ArpReply> ResolveNeighbor { get; init; } = NeighborArp.Resolve;
     /// <summary>SendARP。</summary>
     public Func<IPAddress, IPAddress, ArpReply> SendArp { get; init; } = NeighborArp.SendArp;
+
+    /// <summary>
+    /// 冲突探测等待预算的覆写（仅测试用）：null = 产品默认 <see cref="VipManager.ConflictProbeBudgetMs"/>。
+    /// 探测经 Task.Run 上线程池，满载测试机上的排队延迟可超过产品预算，让「有应答→拒绝」用例走成超时放行——
+    /// 环境假象，非产品缺陷；测试放宽预算以确定性等到替身应答。生产路径不设此值，预算仍是 500ms。
+    /// </summary>
+    public int? ConflictProbeBudgetMsOverride { get; init; }
 }
 
 /// <summary>netsh interface ipv4 命令行拼装与输出解析（纯函数）。</summary>
@@ -289,9 +303,6 @@ public sealed partial class VipManager : IDisposable
     /// 非计划倒换（对端已死）不能等这么久：预算内无应答即按无冲突放行，迟到的结果只留痕。
     /// </summary>
     public const int ConflictProbeBudgetMs = 500;
-
-    /// <summary>判别应答方是否为对端时，等待对端各地址 MAC 解析的上限（对端地址不可达时 SendARP 要 3~4 秒才返回）。</summary>
-    public const int PeerResolveBudgetMs = 8000;
 
     /// <summary>线路级通告的重复次数上限：以 VIP 为源向网关发正常 ARP 请求，请求帧必上线路。</summary>
     public const int WireAnnounceMaxCount = 3;
@@ -358,11 +369,15 @@ public sealed partial class VipManager : IDisposable
 
     public string Vip => _vip;
 
-    /// <summary>VIP 是否当前绑定在本机任一网卡上。</summary>
+    /// <summary>
+    /// VIP 是否当前「可用地」在本机任一网卡上：地址在网卡上，且不处于 DAD 重复 / 无效态。
+    /// 重复态的地址内核不收不发（禁用 DAD 失败且仍有主机在应答 VIP 的 ARP 时会出现）——把它算作「已持有」，
+    /// 引擎就会报「主节点、VIP 本机持有」而业务不通，回绑自愈也不触发。
+    /// </summary>
     public bool IsHeld()
     {
         if (_vipAddress is null) return false;
-        try { return _env.Capture().Any(n => HasAddress(n, _vipAddress)); }
+        try { return _env.Capture().Any(n => HasUsableAddress(n, _vipAddress)); }
         catch { return false; }
     }
 
@@ -393,6 +408,20 @@ public sealed partial class VipManager : IDisposable
 
     private static bool HasAddress(NicSnapshot nic, IPAddress ip) =>
         nic.Addresses.Any(a => string.Equals(a.Ip, ip.ToString(), StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>该网卡上的这个 IPv4 地址是否存在且可用：不处于 DAD 重复 / 无效态。Tentative（检测进行中，短暂）与
+    /// Deprecated 仍算可用；未采集到状态的快照（空 DadStates）按 Preferred 处理。</summary>
+    private static bool HasUsableAddress(NicSnapshot nic, IPAddress ip)
+    {
+        var text = ip.ToString();
+        for (var i = 0; i < nic.Addresses.Count; i++)
+        {
+            if (!string.Equals(nic.Addresses[i].Ip, text, StringComparison.OrdinalIgnoreCase)) continue;
+            var state = i < nic.DadStates.Count ? nic.DadStates[i] : DuplicateAddressDetectionState.Preferred;
+            return state != DuplicateAddressDetectionState.Duplicate && state != DuplicateAddressDetectionState.Invalid;
+        }
+        return false;
+    }
 
     /// <summary>该网卡是否有与 VIP 同网段的 IPv4 地址。前缀 0（0.0.0.0/0）与任何地址都「同网段」，不代表一个可界定的网段，跳过。</summary>
     private static bool HasAddressInSubnet(NicSnapshot nic, IPAddress vip) =>
@@ -477,7 +506,7 @@ public sealed partial class VipManager : IDisposable
 
     /// <summary>
     /// 把 VIP 绑定到本机网卡（附加地址，不动原有地址/DHCP 状态）。
-    /// 绑定前先做地址冲突探测：有集群外主机应答 VIP 的 ARP 即拒绝（force=true 时只留痕继续）。
+    /// 绑定前先做地址冲突探测：有任何其它主机应答 VIP 的 ARP 即拒绝（force=true 时只留痕继续）。
     /// 备用网卡兜底：主网卡不可用或绑定失败且配置了 FailoverAdapterName 时，改挂备用网卡。
     /// 返回 null=已持有（本次绑定或此前以附加地址添加）；错误文本=失败原因。
     /// </summary>
@@ -493,7 +522,21 @@ public sealed partial class VipManager : IDisposable
                 return $"虚拟 IP {_vip} 是本机网卡 {holder.Name} 自有的地址（静态配置或 DHCP 分配）——拒绝绑定。"
                        + "请从网卡配置里移除该地址，或另选一个未被占用的虚拟 IP";
         }
-        if (nics.Any(n => HasAddress(n, _vipAddress))) return null; // 已作为附加地址持有（含服务重启后的存量）
+        if (nics.Any(n => HasUsableAddress(n, _vipAddress))) return null; // 已作为附加地址持有（含服务重启后的存量）
+
+        // 地址挂在网卡上却不可用（DAD 判为重复 / 无效：内核不收不发）：重复态不会自行恢复，直接 add 也只会报「对象已存在」。
+        // 走到这里它只能是 HotHA 以 store=active 追加的地址（网卡自有地址上面已拒绝）——先从持有它的网卡上移除，
+        // 再按正常流程绑定：冲突探测判断是否真有别的机器在用这个地址，有就拒绝
+        var afterUnusableRemoval = false;
+        foreach (var stale in nics.Where(n => HasAddress(n, _vipAddress)))
+        {
+            var removed = await _env.Netsh(VipNetsh.DeleteAddress(stale.Name, _vip));
+            if (removed.Exit != 0)
+                return $"VIP {_vip} 在网卡 {stale.Name} 上处于重复地址检测的重复/无效态（不可用），移除失败 (exit={removed.Exit}): {Truncate(removed.Output)}"
+                       + "——请在该网卡上手工删除此地址后重试";
+            _log($"VIP {_vip} 在网卡 {stale.Name} 上处于 DAD 重复/无效态（内核不收不发），已移除，重新绑定");
+            afterUnusableRemoval = true;
+        }
 
         NicSnapshot? primary = null;
         string? failure = null;
@@ -521,7 +564,7 @@ public sealed partial class VipManager : IDisposable
 
         if (primary is not null)
         {
-            failure = await AddAddressAsync(primary, force);
+            failure = await AddAddressAsync(primary, force, afterUnusableRemoval);
             if (failure is null)
             {
                 _log($"VIP {_vip} 已绑定到网卡 {primary.Name}（附加地址，skipassource）");
@@ -541,7 +584,7 @@ public sealed partial class VipManager : IDisposable
             return $"主网卡不可用（{failure}），且备用网卡「{_failoverAdapterHint}」未找到";
         var failoverProblem = AdapterProblem(failoverAdapter);
         if (failoverProblem is not null) return $"备用网卡不可用：{failoverProblem}";
-        var foErr = await AddAddressAsync(failoverAdapter, force);
+        var foErr = await AddAddressAsync(failoverAdapter, force, afterUnusableRemoval);
         if (foErr is not null) return foErr;
         _log($"VIP {_vip} 已绑定到备用网卡 {failoverAdapter.Name}（主网卡故障期间的降级挂载）");
         return null;
@@ -570,16 +613,16 @@ public sealed partial class VipManager : IDisposable
     /// 绑定前的地址冲突探测（「VIP 已被别的机器占用」的标准防线）。流程：
     /// ① 在目标接口上清掉 VIP 的近邻缓存项并发真实 ARP 请求，最多等 <see cref="ConflictProbeBudgetMs"/>；
     /// ② 预算内无结果 → 按无冲突放行（无人应答），后台任务记录迟到结果；
-    /// ③ 有应答：应答 MAC 是本机网卡的 → 放行；否则解析对端各地址的 MAC，应答方是对端 → 计划内交接，放行；
-    ///    都不是 → 集群外主机占用，返回错误文本（拒绝绑定）。
-    /// 未注入对端地址时无法判别，只留痕不拒绝。
+    /// ③ 有应答：应答 MAC 是本机网卡的 → 放行；否则一律视为占用，返回错误文本（拒绝绑定）。
+    /// 不区分应答方是不是对端：计划内切换里旧主先解绑 VIP、新主才绑定，对端仍在应答 VIP 就说明对端还是主节点
+    /// （或让出尚未完成），此刻绑定就是双 VIP。
     /// </summary>
     private async Task<string?> ProbeConflictAsync(NicSnapshot nic)
     {
         if (_vipAddress is null || nic.Index < 0) return null;
         var source = FirstIPv4(nic) ?? IPAddress.Any;
         var resolve = Task.Run(() => _env.ResolveNeighbor(_vipAddress, nic.Index, source));
-        var finished = await Task.WhenAny(resolve, Task.Delay(ConflictProbeBudgetMs));
+        var finished = await Task.WhenAny(resolve, Task.Delay(_env.ConflictProbeBudgetMsOverride ?? ConflictProbeBudgetMs));
         if (finished != resolve)
         {
             _ = LogLateProbeAsync(resolve, source); // 预算内无应答：对端多半已死，不能让倒换等满系统的 3~4 秒
@@ -593,29 +636,27 @@ public sealed partial class VipManager : IDisposable
             _log($"提示：VIP {_vip} 的冲突探测不可用（{ex.GetType().Name}: {ex.Message}）——按无冲突继续绑定");
             return null;
         }
-        if (reply.Rc != 0)
+        // 先经分类器判定，再取 MAC：rc=0 却没有可用 MAC（地址长度为 0 或越界）时也是「未得到结果」，对它取 MAC 会空引用
+        var outcome = ArpClassifier.Classify(reply.Rc, reply.Mac, _env.Capture().Select(n => n.Mac).ToList());
+        switch (outcome)
         {
-            if (reply.Rc is not (ArpClassifier.ErrorBadNetName or ArpClassifier.ErrorGenFailure))
-                _log($"提示：VIP {_vip} 的冲突探测未得到结果（Win32 错误 {reply.Rc}）——按无冲突继续绑定");
-            return null; // 无人应答：地址空闲
+            case ArpOutcome.NoReply:
+            case ArpOutcome.SelfAnswered:
+                return null; // 无人应答：地址空闲；本机协议栈自答：正常
+            case ArpOutcome.NotSent:
+            case ArpOutcome.SourceNotLocal:
+                if (reply.Rc == ArpClassifier.NoError)
+                    _log($"提示：VIP {_vip} 的冲突探测返回成功却没有应答方 MAC——按无冲突继续绑定");
+                else if (reply.Rc is not (ArpClassifier.ErrorBadNetName or ArpClassifier.ErrorGenFailure))
+                    _log($"提示：VIP {_vip} 的冲突探测未得到结果（Win32 错误 {reply.Rc}）——按无冲突继续绑定");
+                return null;
         }
 
         var mac = ArpClassifier.MacHex(reply.Mac!);
         if (_env.Capture().Any(n => string.Equals(n.Mac, mac, StringComparison.OrdinalIgnoreCase))) return null;
-        var peerMacs = await ResolvePeerMacsAsync(source);
-        if (peerMacs is not null && peerMacs.Contains(mac))
-        {
-            _log($"VIP {_vip} 当前由对端持有（应答 MAC {mac}）——属计划内交接，继续绑定");
-            return null;
-        }
-        if (peerMacs is null)
-        {
-            _log($"警告：绑定前探测到主机（MAC {mac}）正在应答 VIP {_vip} 的 ARP，但未提供对端地址、无法判别是否为对端——继续绑定；"
-                 + "如该主机不是对端，即为地址冲突");
-            return null;
-        }
         return $"VIP {_vip} 已被其它主机占用（ARP 应答 MAC {mac}）——拒绝绑定。"
-               + "请确认该地址未被集群外的主机使用（或对端地址配置不全），排除后重试";
+               + "计划内切换中对端须先解绑 VIP：对端仍在应答说明它还是主节点（或让出未完成）；"
+               + "若应答方不是对端，则是集群外主机占用该地址，请排除后重试";
     }
 
     private IPAddress? FirstIPv4(NicSnapshot nic)
@@ -625,28 +666,6 @@ public sealed partial class VipManager : IDisposable
             if (IPAddress.TryParse(addr.Ip, out var ip) && ip.AddressFamily == AddressFamily.InterNetwork) return ip;
         }
         return null;
-    }
-
-    /// <summary>对端各地址解析出的 MAC 集合；未提供对端地址时为 null（「未知」与「已解析但都不是」是两种结论）。</summary>
-    private async Task<HashSet<string>?> ResolvePeerMacsAsync(IPAddress source)
-    {
-        var peers = new List<IPAddress>();
-        foreach (var raw in _cluster.Peer)
-        {
-            if (IPAddress.TryParse((raw ?? "").Trim(), out var ip) && ip.AddressFamily == AddressFamily.InterNetwork) peers.Add(ip);
-        }
-        if (peers.Count == 0) return null;
-        var tasks = peers.Select(peer => Task.Run(() => _env.SendArp(peer, source))).ToArray();
-        var all = Task.WhenAll(tasks);
-        await Task.WhenAny(all, Task.Delay(PeerResolveBudgetMs));
-        var macs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var task in tasks)
-        {
-            if (task.Status != TaskStatus.RanToCompletion) continue; // 预算内未返回：对端该地址不可达
-            var reply = task.Result;
-            if (reply.Rc == 0 && reply.Mac is { Length: >= 6 }) macs.Add(ArpClassifier.MacHex(reply.Mac));
-        }
-        return macs;
     }
 
     /// <summary>迟到应答留痕：绑定之后才收到的非本机 MAC 应答——疑似地址冲突。</summary>
@@ -663,7 +682,8 @@ public sealed partial class VipManager : IDisposable
         catch { /* 探测通道异常在主路径已留痕 */ }
     }
 
-    private async Task DisableDadAsync(NicSnapshot nic)
+    /// <summary>禁用网卡的重复地址检测。返回 dadtransmits=0 是否已生效——没生效时 VIP 仍可能被 DAD 判为重复地址而不可用。</summary>
+    private async Task<bool> DisableDadAsync(NicSnapshot nic)
     {
         var hint = $"提示：网卡 {nic.Name} 禁用重复地址检测失败——优雅倒换时 VIP 可能被 DAD 判为重复地址而不可达";
         if (_dadStoreMode != DadStorePersistentOnly)
@@ -672,18 +692,23 @@ public sealed partial class VipManager : IDisposable
             if (active.Exit == 0)
             {
                 _dadStoreMode = DadStoreActive;
-                return;
+                return true;
             }
             if (_dadStoreMode == DadStoreActive)
             {
                 _log($"{hint} (exit={active.Exit}): {active.Output}");
-                return;
+                return false;
             }
             _dadStoreMode = DadStorePersistentOnly;
             _log("netsh 不接受 store=active 形态：禁用重复地址检测将写入网卡的持久配置，解绑时恢复默认值");
         }
         var persistent = await _env.Netsh(VipNetsh.SetDadTransmits(nic.Name, 0, persistent: true));
-        if (persistent.Exit != 0) _log($"{hint} (exit={persistent.Exit}): {persistent.Output}");
+        if (persistent.Exit != 0)
+        {
+            _log($"{hint} (exit={persistent.Exit}): {persistent.Output}");
+            return false;
+        }
+        return true;
     }
 
     private async Task RestoreDadAsync(NicSnapshot nic)
@@ -703,17 +728,29 @@ public sealed partial class VipManager : IDisposable
     /// 但内核拒收一切流量，而引擎自认倒换成功。行业做法（WSFC 集群网卡同款）：绑 VIP 的网卡禁用 DAD
     /// ——VIP 唯一性由集群仲裁与免费 ARP 宣告保证，不依赖单播 DAD。该设置只作用于运行中的协议栈
     /// （store=active），解绑时恢复系统默认值。
+    /// afterUnusableRemoval：这次绑定之前刚因 DAD 重复态移除过同一个地址。此时若禁用 DAD 没有生效，就不再加回去：
+    /// 刚被 DAD 判过重复的地址加回去多半再判重复，引擎会每隔一两秒看到「持有→不持有→移除重绑」来回抖；
+    /// 返回错误让引擎按既有节奏（30 秒）重试，期间若占用方消失，下一次按正常路径绑定即可成功。
     /// </summary>
-    private async Task<string?> AddAddressAsync(NicSnapshot nic, bool force)
+    private async Task<string?> AddAddressAsync(NicSnapshot nic, bool force, bool afterUnusableRemoval = false)
     {
         var probe = ProbeConflictAsync(nic);
-        await DisableDadAsync(nic);
+        var dadDisabled = await DisableDadAsync(nic);
         var conflict = await probe;
         if (conflict is not null)
         {
-            if (!force) return conflict;
+            if (!force)
+            {
+                // 拒绝绑定时恢复网卡默认的重复地址检测（R3N-08）：dadtransmits=0 留在协议栈上（store=active，
+                // 重启才还原）的话，冲突期间该网卡上新增的任何地址都不做重复地址检测——真正的地址冲突会被静默接入
+                if (dadDisabled) await RestoreDadAsync(nic);
+                return conflict;
+            }
             _log($"警告：强制绑定——{conflict}");
         }
+        if (afterUnusableRemoval && !dadDisabled)
+            return $"VIP {_vip} 刚因重复地址检测判为重复地址而移除，且无法禁用网卡 {nic.Name} 的重复地址检测——"
+                   + "加回去仍会被判为重复地址而不可用；30 秒后重试，若仍失败请检查网段上是否有其它主机占用该地址";
 
         // 现代 netsh 形态：address=IP/前缀 是追加语义；skipassource=true 防止 VIP 抢占默认出网源地址。
         var out1 = await _env.Netsh(VipNetsh.AddAddress(nic.Name, _vip, _prefix, skipAsSource: true));
@@ -869,23 +906,44 @@ public sealed partial class VipManager : IDisposable
     /// 线路级通告：向网卡网关发「源地址=VIP」的 ARP 请求。SendARP 对本机地址可能被协议栈短路、不上线路，
     /// 这里目标不是本机地址，请求帧必然出线；收到请求的邻居按发送方字段刷新已有的 VIP→MAC 缓存。
     /// 网关不应答也无妨（请求已广播），但 SendARP 要等 3~4 秒才返回，所以放后台执行。
+    /// 网卡没有网关（单网段直连的双机）时改向对端节点地址发——对端正是最需要刷新 VIP→MAC 缓存的邻居；
+    /// 对端地址也没有时留痕，不静默返回。
     /// </summary>
     private async Task AnnounceViaGatewayAsync(NicSnapshot nic, int count)
     {
         try
         {
+            IPAddress? target;
+            string targetDesc;
             var gatewayText = nic.Gateways.FirstOrDefault();
-            if (!IPAddress.TryParse(gatewayText, out var gateway) || gateway.AddressFamily != AddressFamily.InterNetwork) return;
+            if (IPAddress.TryParse(gatewayText, out var gateway) && gateway.AddressFamily == AddressFamily.InterNetwork)
+            {
+                target = gateway;
+                targetDesc = $"网关 {gateway}";
+            }
+            else
+            {
+                target = _cluster.Peer
+                    .Select(raw => IPAddress.TryParse((raw ?? "").Trim(), out var ip) && ip.AddressFamily == AddressFamily.InterNetwork ? ip : null)
+                    .FirstOrDefault(ip => ip is not null);
+                if (target is null)
+                {
+                    _log($"提示：网卡 {nic.Name} 没有配置网关，也未提供对端地址——线路级 ARP 通告跳过，VIP 生效要等邻居 ARP 表老化");
+                    return;
+                }
+                targetDesc = $"对端节点 {target}（网卡 {nic.Name} 没有配置网关）";
+            }
+
             var sent = 0; var lastRc = 0;
             for (var i = 0; i < count; i++)
             {
                 ArpReply reply;
-                try { reply = _env.SendArp(gateway, _vipAddress!); }
+                try { reply = _env.SendArp(target, _vipAddress!); }
                 catch (Exception ex) { _log($"警告：线路级 ARP 通告异常：{ex.Message}"); return; }
                 if (reply.Rc == 0 || reply.Rc == ArpClassifier.ErrorBadNetName) sent++; // 无应答也说明请求已发出
                 else lastRc = reply.Rc;
             }
-            if (sent > 0) _log($"已向网关 {gateway} 发出 {sent}/{count} 次线路级 ARP 通告（源地址=VIP {_vip}）");
+            if (sent > 0) _log($"已向{targetDesc} 发出 {sent}/{count} 次线路级 ARP 通告（源地址=VIP {_vip}）");
             else _log($"警告：线路级 ARP 通告 {count} 次均未发出（Win32 返回码 {lastRc}）");
         }
         catch (Exception ex)

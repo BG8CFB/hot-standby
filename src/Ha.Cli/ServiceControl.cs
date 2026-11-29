@@ -37,7 +37,7 @@ internal interface IServiceController : IDisposable
 
     void Continue();
 
-    /// <summary>等待进入指定状态；超时返回 false，不抛。</summary>
+    /// <summary>等待进入指定状态；超时返回 false，不抛。等待期间服务被删除（或本就不存在）同样返回 false。</summary>
     bool WaitFor(SvcState state, TimeSpan timeout);
 }
 
@@ -52,11 +52,20 @@ internal interface IServiceControllerFactory
 internal sealed class WindowsServiceController : IServiceController
 {
     private readonly ServiceController _sc;
+    private readonly Func<string, (int ExitCode, string Output)> _runSc;
+    private readonly string _name;
     private bool _notInstalled;
 
-    public WindowsServiceController(string serviceName) => _sc = new ServiceController(serviceName);
+    public WindowsServiceController(string serviceName, Func<string, (int ExitCode, string Output)> runSc)
+    {
+        _sc = new ServiceController(serviceName);
+        _runSc = runSc;
+        // 服务名构造时缓存：ServiceName getter 对不存在的服务会重开句柄并抛 InvalidOperationException，
+        // 失败路径上不能碰它
+        _name = serviceName;
+    }
 
-    public string ServiceName => _sc.ServiceName;
+    public string ServiceName => _name;
 
     public SvcState GetState()
     {
@@ -68,7 +77,7 @@ internal sealed class WindowsServiceController : IServiceController
         catch (InvalidOperationException ex)
         {
             // 服务未注册时读 Status 抛 InvalidOperationException，但权限不足等失败也是同一异常类型——
-            // 以服务列表里是否确有该服务来区分，不能把「查不了」当成「未安装」
+            // 以 SCM 里是否确有该服务来区分，不能把「查不了」当成「未安装」
             if (_notInstalled || !IsRegistered())
             {
                 _notInstalled = true;
@@ -78,8 +87,15 @@ internal sealed class WindowsServiceController : IServiceController
         }
     }
 
-    private bool IsRegistered() => ServiceController.GetServices()
-        .Any(s => string.Equals(s.ServiceName, ServiceName, StringComparison.OrdinalIgnoreCase));
+    /// <summary>服务是否注册在 SCM。用 sc.exe query 判定：0=存在、1060=不存在，其余退出码是「查不了」
+    /// （权限不足、SCM 忙等），如实抛出而不是当成未安装——把查不了当未安装会越过「服务须停止」的闸门。</summary>
+    private bool IsRegistered()
+    {
+        var (code, output) = _runSc("query " + ServiceName);
+        if (code == 0) return true;
+        if (code == 1060) return false;
+        throw new InvalidOperationException($"sc.exe query {ServiceName} 返回 {code}，无法判定服务是否安装：{output}");
+    }
 
     public void Start() => _sc.Start();
 
@@ -96,6 +112,12 @@ internal sealed class WindowsServiceController : IServiceController
         }
         catch (System.ServiceProcess.TimeoutException)
         {
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            // 等待期间服务被删除（含标记延迟删除）时 WaitForStatus 抛同族异常；按「未到达」处理，
+            // 由调用方输出「未进入目标状态」的现场，不在这里冒泡成未预期异常
             return false;
         }
     }
@@ -129,7 +151,7 @@ internal sealed class WindowsServiceController : IServiceController
 
 internal sealed class WindowsServiceFactory : IServiceControllerFactory
 {
-    public IServiceController Open(string serviceName) => new WindowsServiceController(serviceName);
+    public IServiceController Open(string serviceName) => new WindowsServiceController(serviceName, RunSc);
 
     public (int ExitCode, string Output) RunSc(string arguments)
     {

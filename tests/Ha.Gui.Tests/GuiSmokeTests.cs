@@ -7,6 +7,7 @@ using Ha.Gui.Services;
 using Ha.Gui;
 using Ha.Gui.Controls;
 using Ha.Gui.Dialogs;
+using Ha.Gui.Settings;
 using Ha.Gui.Wizard;
 
 using static Ha.Gui.Tests.WizardThread;
@@ -42,72 +43,78 @@ public class GuiSmokeTests
     /// 网络页控件值与配置一致、手动回切模式下门控时长置灰（原 PolicyPage 冒烟的 P1 承接）。
     /// HOTHA_CONFIG_DIR 指向临时目录——不依赖 %ProgramData% 是否已有 cluster.json。</summary>
     [Fact]
-    public void ServerProperties_有配置时加载值一致_手动模式门控置灰()
+    public void SettingsForms_有配置时加载值一致_手动模式门控置灰()
     {
-        var dir = Path.Combine(Path.GetTempPath(), "hotha-gui-props-" + Guid.NewGuid().ToString("N")[..8]);
-        Directory.CreateDirectory(dir);
-        var oldCfgDir = Environment.GetEnvironmentVariable("HOTHA_CONFIG_DIR");
-        Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", dir);
-        try
+        using var scenario = new Scenario();
+        scenario.WriteConfig(new ClusterConfig
         {
-            Ha.Core.Support.ConfigStore.Save(new ClusterConfig
-            {
-                Name = "gui-props-test",
-                Failback = new FailbackConfig { Policy = "Manual", PeerStableSec = 111, ResyncGateSec = 222, VerifyBeforeSwitch = false, DeviationFiles = 7 },
-                Heartbeat = new HeartbeatConfig { WitnessAddress = "192.0.2.9", WitnessAddresses = new List<string> { "192.0.2.10" }, ProbeTimeoutMs = 1500 }
-            });
-            var (sel, peerStable, verify, deviation, witness, extras, gateEnabled) = StaContext.Invoke(() =>
-            {
-                var dlg = new ServerPropertiesDialog(new Ha.Core.Contracts.ClusterStatusSnapshot());
-                return (((ComboBoxItem)Field<ComboBox>(dlg, "CbFailbackPolicy").SelectedItem).Tag.ToString(),
-                    Field<TextBox>(dlg, "TbPeerStableSec").Text,
-                    Field<System.Windows.Controls.CheckBox>(dlg, "ChkVerifyBeforeSwitch").IsChecked == true,
-                    Field<TextBox>(dlg, "TbDeviationFiles").Text,
-                    Field<TextBox>(dlg, "TbWitnessAddress").Text,
-                    Field<TextBox>(dlg, "TbWitnessAddresses").Text,
-                    Field<TextBox>(dlg, "TbPeerStableSec").IsEnabled);
-            });
-            Assert.Equal("Manual", sel);
-            Assert.Equal("111", peerStable);
-            Assert.False(verify);
-            Assert.Equal("7", deviation);
-            Assert.Equal("192.0.2.9", witness);
-            Assert.Equal("192.0.2.10", extras);
-            Assert.False(gateEnabled);   // 手动模式下门控时长无意义 → 置灰
-        }
-        finally
+            Name = "gui-props-test",
+            Failback = new FailbackConfig { Policy = "Manual", PeerStableSec = 111, ResyncGateSec = 222, VerifyBeforeSwitch = false, DeviationFiles = 7 },
+            Heartbeat = new HeartbeatConfig { WitnessAddress = "192.0.2.9", WitnessAddresses = new List<string> { "192.0.2.10" }, ProbeTimeoutMs = 1500, IntervalMs = 1500 },
+        });
+        var (manual, peerStable, verify, deviation, witness, extras, gateEnabled, intervalText, intervalErrors) = StaContext.Invoke(() =>
         {
-            Environment.SetEnvironmentVariable("HOTHA_CONFIG_DIR", oldCfgDir);
-            try { Directory.Delete(dir, true); } catch { /* 尽力清理 */ }
-        }
+            var cfg = Ha.Core.Support.ConfigStore.TryLoad()!;
+            var witnessForm = new WitnessSettings(scenario.Window);
+            var failbackForm = new FailbackSettings(scenario.Window);
+            var networkForm = new NetworkSettings(scenario.Window);
+            witnessForm.LoadFrom(cfg);
+            failbackForm.LoadFrom(cfg);
+            networkForm.LoadFrom(cfg);
+            return (((bool?)Field<RadioButton>(failbackForm, "RbManual").IsChecked) == true,
+                Field<Ha.Gui.Dialogs.NumberBox>(failbackForm, "NumStable").Text,
+                Field<System.Windows.Controls.CheckBox>(failbackForm, "ChkVerify").IsChecked == true,
+                Field<Ha.Gui.Dialogs.NumberBox>(failbackForm, "NumDeviation").Text,
+                Field<TextBox>(witnessForm, "TbWitness").Text,
+                Field<TextBox>(witnessForm, "TbWitnesses").Text,
+                Field<Grid>(failbackForm, "AutoGates").IsEnabled,
+                Field<Ha.Gui.Dialogs.NumberBox>(networkForm, "NumInterval").Text,
+                networkForm.Validate().Count);
+        });
+        Assert.True(manual);                    // 手动回切
+        Assert.Equal("111", peerStable);
+        Assert.False(verify);
+        Assert.Equal("7", deviation);
+        Assert.Equal("192.0.2.9", witness);
+        Assert.Equal("192.0.2.10", extras);
+        Assert.False(gateEnabled);             // 手动模式下门控时长无意义 → 置灰
+        Assert.Equal("1.5", intervalText);     // 1500 毫秒按一位小数回填，不再存不回去
+        Assert.Equal(0, intervalErrors);
     }
 
     [Fact]
     public void TaskEditor_默认构造不崩溃_初始态为不可提交()
     {
-        var (formValid, btnEnabled) = StaContext.Invoke(() =>
+        var (openedClean, okEnabled, name, valid, errors) = StaContext.InvokeAsync(async () =>
         {
             var dlg = new TaskEditorDialog();
-            return ((bool)Field<object>(dlg, "_formValid"), Field<Button>(dlg, "BtnOk").IsEnabled);
+            var clean = dlg.VisibleErrors.Count == 0 && dlg.TopErrorValue == "";
+            var enabled = Field<Button>(dlg, "BtnOk").IsEnabled;
+            var defaultName = dlg.NameValue;
+            var ok = await dlg.ValidateAllAsync();
+            return (clean, enabled, defaultName, ok, dlg.VisibleErrors.ToList());
         });
-        // 任务名为空 → 校验必须拦截（同时证明 Validate 在初始化完成后正常工作）
-        Assert.False(formValid);
-        Assert.False(btnEnabled);
+        Assert.True(openedClean, "打开就带着报错");
+        Assert.True(okEnabled);
+        Assert.Equal("文件目录同步", name);     // 默认名与现有任务重名时自动编号
+        Assert.False(valid);                    // 源目录没填 → 校验必须拦截
+        Assert.Contains(errors, e => e.Key == TaskField.FileSource && e.Message == "请选择要同步的源目录");
     }
 
     [Fact]
     public void TaskEditor_补全必填项后_校验放行且按钮启用()
     {
-        var (formValid, btnEnabled) = StaContext.Invoke(() =>
+        var (valid, okEnabled, errors) = StaContext.InvokeAsync(async () =>
         {
             var dlg = new TaskEditorDialog();
             Field<TextBox>(dlg, "TbName").Text = "冒烟任务";
             Field<TextBox>(dlg, "FileSource").Text = Environment.SystemDirectory; // 必然存在的目录
-            StaContext.Pump();
-            return ((bool)Field<object>(dlg, "_formValid"), Field<Button>(dlg, "BtnOk").IsEnabled);
+            var ok = await dlg.ValidateAllAsync();
+            return (ok, Field<Button>(dlg, "BtnOk").IsEnabled, dlg.VisibleErrors.ToList());
         });
-        Assert.True(formValid);
-        Assert.True(btnEnabled);
+        Assert.True(valid);
+        Assert.True(okEnabled);
+        Assert.Empty(errors);
     }
 
     /// <summary>MySQL bin 目录「留空=按 PATH 自动探测」的表单语义（2026-10-25 修复）：
@@ -116,44 +123,39 @@ public class GuiSmokeTests
     [Fact]
     public void TaskEditor_MySqlBinDir_留空放行_填不存在路径拦截_三浏览按钮就位()
     {
-        var (defaultNameValid, emptyOk, badPath, goodPath, browseButtons, hint1) = StaContext.Invoke(() =>
+        var (nameOk, emptyOk, badPath, goodPath, browseButtons, badErrors) = StaContext.InvokeAsync(async () =>
         {
             var dlg = new TaskEditorDialog();
-            // 切到 MySQL 类型（类型卡片 Click）。回归点①：切完类型自动填的默认名必须过
-            // 自家名称校验（曾为「MySQL 数据同步」含空格，创建流程当场卡死）
-            Field<Button>(dlg, "KindMySql").RaiseEvent(new System.Windows.RoutedEventArgs(Button.ClickEvent));
-            StaContext.Pump();
-            var nameErr = Field<TextBlock>(dlg, "HintText").Text.Contains("空格");
+            // 切到 MySQL 类型。回归点①：切完类型自动填的默认名必须过自家名称校验（规则：不含空格）
+            Field<RadioButton>(dlg, "KindMySql").IsChecked = true;
+            var defaultNameValid = TaskEditorRules.NameError(dlg.NameValue, Array.Empty<string>(), null) is null && dlg.VisibleErrors.Count == 0;
 
-            // 赋值须与控件默认值不同才会触发 TextChanged→Validate（WPF 同值赋值无事件）
-            Field<TextBox>(dlg, "TbName").Text = "bin-dir-semantic";
+            // 赋值须与控件默认值不同才会触发 TextChanged（WPF 同值赋值无事件）
             Field<TextBox>(dlg, "MyHost").Text = "192.168.1.10";
             Field<TextBox>(dlg, "MyUser").Text = "syncuser";
-            StaContext.Pump();
+            Field<PasswordBox>(dlg, "MyPassword").Password = "pw";
 
             Field<TextBox>(dlg, "MyBinDir").Text = @"C:\hotha-definitely\not-exist\bin";
-            StaContext.Pump();
-            var ok2 = (bool)Field<object>(dlg, "_formValid");
+            var ok2 = await dlg.ValidateAllAsync();
+            var badErrors = dlg.VisibleErrors.ToList();
 
-            Field<TextBox>(dlg, "MyBinDir").Text = ""; // 非空→空：有变化，Validate 重算
-            StaContext.Pump();
-            var ok1 = (bool)Field<object>(dlg, "_formValid");
-            var h1 = Field<TextBlock>(dlg, "HintText").Text;
+            Field<TextBox>(dlg, "MyBinDir").Text = ""; // 非空→空：留空 = 自动查找，不得拦截
+            var ok1 = await dlg.ValidateAllAsync();
 
             Field<TextBox>(dlg, "MyBinDir").Text = Environment.SystemDirectory;
-            StaContext.Pump();
-            var ok3 = (bool)Field<object>(dlg, "_formValid");
+            var ok3 = await dlg.ValidateAllAsync();
 
             var btns = dlg.FindName("BtnBrowseMyBin") is Button
                     && dlg.FindName("BtnBrowseSqlBackup") is Button
                     && dlg.FindName("BtnBrowsePgBin") is Button
                     && dlg.FindName("BtnBrowseSource") is Button
                     && dlg.FindName("BtnBrowseTarget") is Button;
-            return (!nameErr, ok1, ok2, ok3, btns, h1);
+            return (defaultNameValid, ok1, ok2, ok3, btns, badErrors);
         });
-        Assert.True(defaultNameValid, "切类型的默认名含空格：创建流程被自家校验卡死");
-        Assert.True(emptyOk, $"留空时的错误文案: {hint1}");   // 留空=PATH 探测，不得拦截
+        Assert.True(nameOk, "切类型的默认名必须通过名称校验");
+        Assert.True(emptyOk, "留空 = 自动查找，不得拦截");
         Assert.False(badPath);  // 显式填写时的存在性校验保留
+        Assert.Contains(badErrors, e => e.Key == TaskField.MySqlBinDir && e.Message.Contains("不存在"));
         Assert.True(goodPath);
         Assert.True(browseButtons);
     }
@@ -161,23 +163,28 @@ public class GuiSmokeTests
     [Fact]
     public void Maintenance_构造不崩溃_时长校验生效()
     {
-        // 回归：曾因 Style 引用不存在的 TxtBox 键，构造即 XamlParseException（未实例化窗口=测试盲区）
-        var (initOk, zero, huge, restored) = StaContext.Invoke(() =>
+        // 回归：曾因 Style 引用不存在的 TxtBox 键，构造即 XamlParseException（未实例化窗口 = 测试盲区）
+        var (initOk, zero, huge, restored, errorShown, errorCleared) = StaContext.Invoke(() =>
         {
             var dlg = new MaintenanceDialog();
-            var ok = Field<Button>(dlg, "BtnOk").IsEnabled;
-            Field<TextBox>(dlg, "TbMinutes").Text = "0";
-            var bad1 = Field<Button>(dlg, "BtnOk").IsEnabled;
-            Field<TextBox>(dlg, "TbMinutes").Text = "9999";
-            var bad2 = Field<Button>(dlg, "BtnOk").IsEnabled;
-            Field<TextBox>(dlg, "TbMinutes").Text = "720";
-            var good = Field<Button>(dlg, "BtnOk").IsEnabled;
-            return (ok, bad1, bad2, good);
+            var ok = dlg.Submit();
+            Field<RadioButton>(dlg, "RbCustom").IsChecked = true;
+            Field<Ha.Gui.Dialogs.NumberBox>(dlg, "NumMinutes").Text = "0";
+            var bad1 = dlg.Submit();
+            var shown = dlg.MinutesError;
+            Field<Ha.Gui.Dialogs.NumberBox>(dlg, "NumMinutes").Text = "9999";
+            var bad2 = dlg.Submit();
+            Field<Ha.Gui.Dialogs.NumberBox>(dlg, "NumMinutes").Text = "720";
+            var good = dlg.Submit();
+            var cleared = dlg.MinutesError;
+            return (ok, bad1, bad2, good, shown, cleared);
         });
-        Assert.True(initOk);      // 默认 60 分钟 → 可提交
-        Assert.False(zero);       // 0 越界拦截
-        Assert.False(huge);       // 1440 以上拦截
-        Assert.True(restored);    // 改回合法值恢复
+        Assert.Equal(60, initOk);   // 默认 1 小时 → 可提交
+        Assert.Null(zero);          // 0 越界拦截
+        Assert.Null(huge);          // 1440 以上拦截
+        Assert.Equal(720, restored);
+        Assert.Contains("请输入 1 到 1440", errorShown);
+        Assert.Equal("", errorCleared);
     }
 
     [Fact]
@@ -303,15 +310,21 @@ public class GuiSmokeTests
         StaContext.Invoke(() =>
         {
             var view = TaskEditorDialog.ForView(job);
-            Assert.Equal("关闭(C)", Field<Button>(view, "BtnOk").Content as string);
-            Assert.False(Field<StackPanel>(view, "GeneralPanel").IsEnabled);
-            Assert.False(Field<StackPanel>(view, "DataPanel").IsEnabled);
+            Assert.Equal("关闭", Field<Button>(view, "BtnOk").Content as string);
+            Assert.Equal(System.Windows.Visibility.Collapsed, Field<Button>(view, "BtnCancel").Visibility);
+            Assert.True(Field<TextBox>(view, "TbName").IsReadOnly);
+            Assert.True(Field<TextBox>(view, "MyHost").IsReadOnly);
             Assert.True(Field<Button>(view, "BtnOk").IsEnabled); // 查看态恒可关
+            Assert.False(Field<Ha.Gui.Controls.CommandButton>(view, "BtnTest").IsEnabled); // 只读，不能测试连接
 
             var mod = TaskEditorDialog.ForModify(job, new[] { "other" });
             Assert.True(Field<TextBox>(mod, "TbName").IsReadOnly);
-            Assert.False(Field<Button>(mod, "KindMySql").IsEnabled);
-            Assert.False(Field<Button>(mod, "KindFiles").IsEnabled);
+            Assert.Equal(System.Windows.Visibility.Visible, Field<Ha.Gui.Controls.Icon>(mod, "NameLock").Visibility);
+            Assert.False(Field<RadioButton>(mod, "KindMySql").IsEnabled);
+            Assert.False(Field<RadioButton>(mod, "KindFiles").IsEnabled);
+            // 不能再点，但选中的那一张仍然高亮（修改态要能看出是哪种类型）
+            Assert.True(Field<RadioButton>(mod, "KindMySql").IsChecked);
+            Assert.False(Field<RadioButton>(mod, "KindFiles").IsChecked);
         });
     }
 

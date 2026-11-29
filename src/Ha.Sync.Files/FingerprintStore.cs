@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using Ha.Core.Support;
 
@@ -49,7 +50,10 @@ public sealed class FingerprintStore
     };
 
     private readonly object _lock = new();
-    private readonly Dictionary<string, (long Size, DateTime MtimeUtc)> _map = new(StringComparer.OrdinalIgnoreCase);
+    // ConcurrentDictionary（R3F-17）：View 把它直接暴露给锁外读取，而备侧 Watcher 线程会并发调用 Remove——
+    // 普通 Dictionary 一写多读不受支持（改链表时并发 TryGetValue 可能漏判）。复合变更仍在 _lock 内，
+    // 并发安全只针对「锁外只读 + Watcher 的单键 Remove」这一种实际并发布局
+    private readonly ConcurrentDictionary<string, (long Size, DateTime MtimeUtc)> _map = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTime> _synced = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>对端版本基线：与 _map 同键；缺项=与本地已同步版本相同。</summary>
     private readonly Dictionary<string, (long Size, DateTime MtimeUtc)> _peer = new(StringComparer.OrdinalIgnoreCase);
@@ -80,9 +84,26 @@ public sealed class FingerprintStore
         _jobId = jobId;
         _sourceDir = sourceDir;
         var dir = baseDir ?? DefaultBaseDir();
-        _path = Path.Combine(dir, "filesync", jobId + ".fp.json");
+        _path = Path.Combine(dir, "filesync", SafeFileStem(jobId) + ".fp.json");
         IsFresh = !File.Exists(_path);
         Load();
+    }
+
+    /// <summary>
+    /// jobId 到文件名主体：只保留字母、数字、下划线、连字符、点，其余一律换成下划线，空结果回落 job。
+    /// 配置校验（ValidateSettings / ValidateJobSet）已拒绝不合法的 Id；这里是纵深防御——含路径分隔符或 `..` 的 Id
+    /// 直接拼进文件名会让台账越出 filesync 目录。清洗后的文件里记着原始 JobId，加载时不一致按空台账处理。
+    /// </summary>
+    internal static string SafeFileStem(string? jobId)
+    {
+        var sb = new System.Text.StringBuilder();
+        foreach (var c in (jobId ?? "").Trim())
+        {
+            var ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+            sb.Append(ok ? c : '_');
+        }
+        var stem = sb.ToString().TrimEnd('.');
+        return stem.Length == 0 || stem is "." or ".." ? "job" : stem;
     }
 
     /// <summary>记录一次推送/拉取成功：该路径的当前版本已在两侧一致。清空校验指纹（新内容未校验）。
@@ -182,7 +203,7 @@ public sealed class FingerprintStore
     {
         lock (_lock)
         {
-            if (!_map.Remove(relativePath)) return false;
+            if (!_map.TryRemove(relativePath, out _)) return false;
             _sha.Remove(relativePath);
             _synced.Remove(relativePath);
             _peer.Remove(relativePath);
@@ -231,7 +252,7 @@ public sealed class FingerprintStore
             foreach (var key in _map.Keys.ToList())
             {
                 if (liveLocalFiles.Contains(key) || liveRemoteFiles.Contains(key)) continue;
-                _map.Remove(key);
+                _map.TryRemove(key, out _);
                 _sha.Remove(key);
                 _synced.Remove(key);
                 _peer.Remove(key);
@@ -307,6 +328,8 @@ public sealed class FingerprintStore
             if (!File.Exists(_path)) return;
             var fmt = JsonSerializer.Deserialize<StoreFile>(File.ReadAllText(_path), JsonOpts);
             if (fmt is null) return;
+            // 文件里记的是别的任务（Id 清洗后撞名的两个任务共用一个文件名）：不能拿它的台账当自己的
+            if (!string.Equals(fmt.JobId, _jobId, StringComparison.Ordinal)) return;
             // 同 Id 换绑源目录：旧台账与现目录无对应关系，作废重建（代价=多推一轮，安全方向）
             if (!string.Equals(fmt.SourceDir, _sourceDir, StringComparison.OrdinalIgnoreCase)) return;
             foreach (var kv in fmt.Files)

@@ -1,0 +1,44 @@
+<settings:SettingsForm x:Class="Ha.Gui.Settings.AlertSettings"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:Ha.Gui.Controls"
+             xmlns:dlg="clr-namespace:Ha.Gui.Dialogs"
+             xmlns:settings="clr-namespace:Ha.Gui.Settings">
+    <!-- 设置 ▸ 告警通知：系统盘告警阈值；外部通知（事件钩子）在配置目录里维护 -->
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Styles.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Icons.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Dialogs/DialogResources.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </UserControl.Resources>
+
+    <StackPanel>
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="320" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="系统盘使用率告警阈值" Style="{StaticResource FieldLabel}" />
+                <dlg:NumberBox x:Name="NumDisk" Min="0" Max="100" Step="5" Unit="%" />
+                <ctl:ValidationHint x:Name="DiskHint" Target="{Binding ElementName=NumDisk}" />
+            </StackPanel>
+            <TextBlock Grid.Column="2" Style="{StaticResource FieldHint}" Margin="0,22,0,0" VerticalAlignment="Top"
+                       Text="两台服务器各自的系统盘用到这个比例时告警，事件页会出现警告。0 表示关闭。" />
+        </Grid>
+
+        <TextBlock Text="外部通知" Style="{StaticResource SectionTitle}" Margin="0,24,0,4" />
+        <TextBlock Style="{StaticResource FieldHint}" TextWrapping="Wrap" Margin="0,0,0,8"
+                   Text="集群发生接管、降级、网络隔离等关键事件时，可以让 HotHA 执行一条你指定的命令（例如发短信、写工单）。这个设置在配置目录里的集群配置文件中维护，用「打开配置目录」找到它。" />
+        <ctl:CommandButton x:Name="BtnOpenDir" Style="{StaticResource BtnSecondary}" Content="打开配置目录" HorizontalAlignment="Left"
+                           Click="BtnOpenDir_Click" Hint="在资源管理器里打开集群配置所在的目录" />
+        <Expander Style="{StaticResource Fold}" Header="说明" Margin="0,12,0,0">
+            <TextBlock Style="{StaticResource FieldHint}" Margin="0,8,0,0" TextWrapping="Wrap"
+                       Text="手工修改配置文件后，要重启 HotHA 服务才生效。之后在控制台的设置页或同步任务页保存时，手工修改的内容会保留。" />
+        </Expander>
+    </StackPanel>
+</settings:SettingsForm>

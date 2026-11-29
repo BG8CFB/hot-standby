@@ -129,8 +129,10 @@ public sealed class FileSyncRegressMirrorTests
         Assert.True(h.Peer.Has(Path.Combine(h.Dest, "stale.txt")));
     }
 
+    /// <summary>完全镜像清除来历不明的文件，但不是直接删：先移进对端的冲突隔离目录再清除（R3F-03——回切场景下
+    /// 来历不明的文件正是原主没来得及推出去的新文件）。来历不明目录之下不动（可能是目录联接），只报告。</summary>
     [Fact]
-    public async Task 完全镜像清除来历不明文件_来历不明目录只报告不递归删()
+    public async Task 完全镜像清除来历不明文件_先隔离到冲突目录_来历不明目录只报告不递归删()
     {
         await using var h = new Harness();
         var t0 = new DateTime(2026, 6, 1, 10, 0, 0, DateTimeKind.Utc);
@@ -144,10 +146,14 @@ public sealed class FileSyncRegressMirrorTests
         Assert.True(h.Peer.Has(Path.Combine(h.Dest, "stale.txt")));
 
         Assert.Null(await h.Provider.FullMirrorAsync(job, CancellationToken.None));
-        Assert.False(h.Peer.Has(Path.Combine(h.Dest, "stale.txt")));                 // 来历不明的文件被清除
+        Assert.False(h.Peer.Has(Path.Combine(h.Dest, "stale.txt")));                 // 原位置清除
+        // 清除前先隔离：对端冲突目录里留着它最后的那一版
+        var quarantined = h.Peer.PeerPaths.Single(p => p.Contains(FileSyncSettings.ConflictDirName) && h.Peer.Text(p) is not null);
+        Assert.Equal("old", h.Peer.Text(quarantined));
+        Assert.Matches($@"{FileSyncSettings.ConflictDirName}\\\d{{8}}_\d{{6}}\\stale\.txt$", quarantined);
         Assert.True(h.Peer.Has(Path.Combine(h.Dest, "unknownDir", "inner.txt")));    // 来历不明目录之下不动（可能是目录联接）
         Assert.Equal(0, h.Peer.DirDeleteCalls);
-        var evt = await h.WaitForEventAsync(m => m.Contains("来历不明"), TimeSpan.FromSeconds(3));
+        var evt = await h.WaitForEventAsync(m => m.Contains("来历不明") && m.Contains("unknownDir"), TimeSpan.FromSeconds(3));
         Assert.Contains("unknownDir", evt);
     }
 

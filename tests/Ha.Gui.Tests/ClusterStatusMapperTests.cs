@@ -188,6 +188,35 @@ public class ClusterStatusMapperTests
     }
 
     [Fact]
+    public void 延迟告警与等待对端时链路带按中间态着色_不显示绿色数据已同步()
+    {
+        // R3GP-01：链路带的中间态集合漏了 LagWarning / WaitingPeer——数据库任务延迟超线时整条带仍绿着说「数据已同步」
+        var snap = Samples.Protecting();
+        snap.Jobs.RemoveAll(j => j.JobId == "files-biz"); // 文件任务没有时间维度延迟，留下会让「已同步」混进样本
+        foreach (var j in snap.Jobs) j.LagSeconds = 47;
+        var view = Map(snap, Samples.Config());
+        Assert.Contains(view.Jobs, j => j.Condition == JobCondition.LagWarning); // 前置：任务确实处于延迟告警
+        Assert.Equal("同步延迟告警", view.Link.SyncText);
+        Assert.Equal(StatusTone.Warning, view.Link.SyncTone);
+
+        // 待配对窗口：任务全部「等待对端」——协商中不画数据箭头，链路带 Muted，绝不显示「数据已同步」
+        //（WaitingPeer 只在 PendingPair 引擎态产生，该态下心跳行本就是 Muted，不与黄色中间态同拍出现；
+        // 把它并入中间态集合是口径完整性：一旦将来引擎态与任务态解耦，也不会退回绿色）
+        snap = Samples.Protecting();
+        snap.EngineState = "PendingPair";
+        snap.MyRole = NodeRole.Unknown;
+        view = Map(snap, Samples.Config());
+        Assert.All(view.Jobs, j => Assert.Equal(JobCondition.WaitingPeer, j.Condition));
+        Assert.Equal("等待对端", view.Link.SyncText);
+        Assert.Equal(StatusTone.Muted, view.Link.SyncTone);
+
+        // 全部任务真正追平：才回到绿色
+        view = Map(Samples.Protecting(), Samples.Config());
+        Assert.Equal("数据已同步", view.Link.SyncText);
+        Assert.Equal(StatusTone.Success, view.Link.SyncTone);
+    }
+
+    [Fact]
     public void 映射结果里不出现英文枚举名与内部名词()
     {
         // 快照里全是英文枚举名，映射后任何一个字符串都不该把它们带到界面上

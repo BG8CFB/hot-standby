@@ -4,6 +4,11 @@
     <TargetFrameworks>net10.0-windows;net48;net462</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <!-- 产物名 = hotha.exe（文档与帮助文本一直以 hotha 称呼命令行工具；此前产物是 Ha.Cli.exe，
+         名实不符且双击快捷方式即闪退。RootNamespace 钉住 Ha.Cli：默认会跟随 AssemblyName 变成
+         hotha，影响以后新增代码文件的命名空间归属） -->
+    <AssemblyName>hotha</AssemblyName>
+    <RootNamespace>Ha.Cli</RootNamespace>
     <!-- 单文件/自包含/RID 属性移至 publish-all.cmd 按轨传入（理由同 Ha.Agent.csproj 注释） -->
     <DebugType>embedded</DebugType>
   </PropertyGroup>

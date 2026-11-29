@@ -115,6 +115,10 @@ public class MainWindowEntryTests
 
             // 服务连不上 → 走本机落盘；这条操作记录要出现在事件页上（旧实现只在服务在线时才渲染本地留痕）
             scenario.Window.Commands.ToggleJobEnabled!.Execute("files-biz");
+            // 命令链的收尾刷新含一次真正的异步跳转（配置读取在线程池上，R3G-10）：泵到这条链落地，
+            // 再做一次显式刷新让事件页并入操作记录（期间 _polling 守卫会让紧跟着的刷新空跑）
+            var deadline = DateTime.Now + TimeSpan.FromSeconds(5);
+            while (Field<bool>(scenario.Window, "_polling") && DateTime.Now < deadline) StaContext.Pump();
             await scenario.Window.RefreshNowAsync();
 
             var events = Field<EventsPage>(scenario.Window, "_events");
@@ -150,7 +154,7 @@ public class MainWindowEntryTests
     // ============ GUI-38 ============
 
     [Fact]
-    public void 链路带把同步中_已同步_同步中断分开说()
+    public void 链路带把同步中_待同步_已同步_同步中断分开说()
     {
         var snap = Samples.Protecting();
         var cfg = Samples.Config();
@@ -163,12 +167,19 @@ public class MainWindowEntryTests
         jobs["files-biz"].InitialSyncDone = false;
         var syncing = ClusterStatusMapper.Map(snap, cfg, null, NicSnapshot.Empty, DateTime.Now, "HA-A").Link;
         Assert.Equal("同步中", syncing.SyncText);
-        Assert.Equal(StatusTone.Primary, syncing.SyncTone);
+        Assert.Equal(StatusTone.Warning, syncing.SyncTone);   // 同步中是中间态：黄色，不再绿（R3G-03）
 
         jobs["files-biz"].State = "Error";
         var broken = ClusterStatusMapper.Map(snap, cfg, null, NicSnapshot.Empty, DateTime.Now, "HA-A").Link;
         Assert.Equal("同步中断", broken.SyncText);
         Assert.Equal(StatusTone.Danger, broken.SyncTone);
+
+        // 待同步（还没做初始全量同步）：中间态，不能显示成绿色「数据已同步」（R3G-03）
+        jobs["files-biz"].State = "idle";
+        jobs["files-biz"].InitialSyncDone = false;
+        var pending = ClusterStatusMapper.Map(snap, cfg, null, NicSnapshot.Empty, DateTime.Now, "HA-A").Link;
+        Assert.Equal("待同步", pending.SyncText);
+        Assert.Equal(StatusTone.Warning, pending.SyncTone);
     }
 
     // ============ GUI-43：托盘与菜单同一个退出确认 ============
@@ -192,6 +203,45 @@ public class MainWindowEntryTests
         var tip = TrayTip(new ClusterStatusSnapshot { EngineRunning = false, EngineState = "Stopped" }, null);
         Assert.DoesNotContain("已已", tip);
         Assert.Contains("未保护·引擎已停止", tip);
+    }
+
+    [Fact]
+    public void 页面构造期绑定的命令引用必须已经建好()
+    {
+        With("保护中", scenario =>
+        {
+            var window = scenario.Window;
+            var c = window.Commands;
+            var tasks = Field<TasksPage>(window, "_tasks");
+            // 回归（2026-11-29 VM 实测）：页面构造早于 BuildCommands 时，「添加任务」菜单项与
+            // 「自动扫描数据库」按钮的 Command 定格为 null——WPF 对 null command 静默不执行，
+            // 点击后菜单关掉但什么都不发生。Command 属性是值拷贝，必须在构造页面之前建好命令。
+            var addBtn = Field<DropDownButton>(tasks, "AddButton");
+            var items = addBtn.Menu!.Items.OfType<MenuItem>().ToList();
+            Assert.Equal(new[] { "文件目录", "MySQL", "PostgreSQL", "SQL Server" }, items.Select(m => m.Header as string));
+            Assert.NotNull(c.AddJob);
+            Assert.All(items, m => Assert.Same(c.AddJob, m.Command));
+            var scanBtn = Field<System.Windows.Controls.Primitives.ButtonBase>(tasks, "ScanButton");
+            Assert.NotNull(c.ScanDb);
+            Assert.Same(c.ScanDb, scanBtn.Command);
+
+            // 同一构造顺序下受害的还有：任务详情区的 9 个操作按钮、总览页节点卡的右键菜单。
+            // Assert.Same(null, null) 会通过，所以先断言命令本身非 null，再断言控件真的接到了它。
+            var actionButtons = Field<System.Collections.Generic.List<CommandButton>>(tasks, "_actionButtons");
+            Assert.Equal(9, actionButtons.Count);
+            System.Windows.Input.ICommand?[] detailCommands = { c.EditJob, c.VerifyJob, c.StopVerify, c.PauseJob, c.ResumeJob, c.ToggleJobEnabled, c.ResyncJob, c.DeleteJob };
+            Assert.All(detailCommands, cmd => Assert.NotNull(cmd));
+            Assert.All(actionButtons, b => Assert.Contains(b.Command, detailCommands));
+
+            var overview = Field<OverviewPage>(window, "_overview");
+            var nodeMenu = overview.SelfCard.ContextMenu;
+            Assert.NotNull(nodeMenu);
+            System.Windows.Input.ICommand?[] nodeCommands = { c.Diagnose, c.OpenLogs, c.OpenResourceMonitor };
+            Assert.All(nodeCommands, cmd => Assert.NotNull(cmd));
+            // 「详情」是本地命令不算；走 ShellCommands 的那三项必须真的接到
+            Assert.All(nodeMenu.Items.OfType<MenuItem>().Where(m => (m.Header as string) != "详情").Select(m => m.Command),
+                cmd => Assert.Contains(cmd, nodeCommands));
+        });
     }
 
     private static string TrayTip(ClusterStatusSnapshot snap, ServiceFailure? failure)
@@ -219,24 +269,44 @@ public class MainWindowEntryTests
             Assert.NotNull(c.Refresh);
             Assert.Equal(c.Refresh, Field<CommandButton>(window, "_btnRefresh").Command);
             Assert.Equal("刷新状态（F5）", Field<CommandButton>(window, "_btnRefresh").Hint);
-            // 系统 ▸ 选项 → 设置 ▸ 控制台
+            // 系统 ▸ 选项 → 设置 ▸ 控制台（这一组本身就是表单）
             Assert.Contains("控制台", settings);
-            Assert.Contains(SettingsActions(window, "console"), a => a.OpenKey == "console");
+            window.OpenSetting("console");
+            Assert.Equal(PageKind.Settings, window.CurrentPage);
+            Assert.Equal("console", Settings(window).SelectedGroupId);
+            Assert.IsType<Ha.Gui.Settings.ConsoleSettings>(Settings(window).FormOf("console"));
             // 系统 ▸ 退出 → 更多 ▸ 退出
             Assert.Contains("退出", more);
             // 向导 ▸ 配置向导 → 更多 ▸ 配置集群（未配置时告警条也给入口）
             Assert.Contains("配置集群", more);
             // 主机 ▸ 登录（连接自检）→ 更多 ▸ 连接诊断
             Assert.Contains("连接诊断", more);
-            // 主机 ▸ 属性 → 节点卡「详情」+ 设置页
+            // 主机 ▸ 属性 → 节点卡「详情」+ 设置页（心跳与网络分组是表单）
             Assert.True(Field<OverviewPage>(window, "_overview").SelfCard.ContextMenu is not null);
-            Assert.Contains("编辑心跳与网络", SettingsActions(window, "network").Select(a => a.Text));
+            window.OpenSetting("cluster");
+            Assert.Equal(PageKind.Settings, window.CurrentPage);
+            Assert.Equal("network", Settings(window).SelectedGroupId);
+            Assert.Equal("心跳与网络", Settings(window).Header);
+            Assert.NotNull(Settings(window).FormOf("network"));
             // 主机 ▸ 清除配置 → 设置 ▸ 备份与危险操作
             Assert.Contains(SettingsActions(window, "backup"), a => a.Dangerous && a.Command == c.ClearConfig);
-            // 主机 ▸ 通信 → 设置 ▸ 心跳与网络 ▸ 对端节点
-            Assert.Contains(SettingsActions(window, "network"), a => a.OpenKey == "peer");
-            // 私有网增删改 → 设置 ▸ 心跳与网络（集群参数对话框里的链路列表）
-            Assert.Contains(SettingsActions(window, "network"), a => a.OpenKey == "cluster");
+            // 主机 ▸ 通信 → 设置 ▸ 心跳与网络 ▸ 对端节点（地址与两个端口就在表单里，带「测试连接」）
+            window.OpenSetting("peer");
+            Assert.Equal("network", Settings(window).SelectedGroupId);
+            var network = Settings(window).FormOf("network")!;
+            Assert.NotNull(network.FindName("TbPeerAddr"));
+            Assert.NotNull(network.FindName("NumPeerPort"));
+            Assert.NotNull(network.FindName("BtnTestPeer"));
+            // 私有网增删改 → 设置 ▸ 心跳与网络 的附加心跳链路列表（行内添加 / 编辑 / 删除）
+            Assert.NotNull(network.FindName("LinkList"));
+            Assert.NotNull(network.FindName("BtnLinkAdd"));
+            Assert.NotNull(network.FindName("BtnLinkEdit"));
+            Assert.NotNull(network.FindName("BtnLinkRemove"));
+            // 受控服务 → 设置 ▸ 受控服务（清单与自愈都在表单里，带「选择服务…」）
+            window.OpenSetting("services");
+            Assert.Equal("services", Settings(window).SelectedGroupId);
+            Assert.NotNull(Settings(window).FormOf("services")!.FindName("ServiceList"));
+            Assert.NotNull(Settings(window).FormOf("services")!.FindName("BtnPick"));
             // 数据 ▸ 传输暂停 / 恢复 → 命令栏
             Assert.Equal(c.PauseAll, Field<CommandButton>(window, "_btnPause").Command);
             // 数据 ▸ 完全镜像 / 校验 → 任务详情
@@ -294,6 +364,8 @@ public class MainWindowEntryTests
             Assert.True(scenario.Window.Commands.ElectSource!.CanExecute(null));
         });
     }
+
+    private static SettingsPage Settings(MainWindow window) => Field<SettingsPage>(window, "_settings");
 
     private static IReadOnlyList<SettingsAction> SettingsActions(MainWindow window, string groupId)
     {

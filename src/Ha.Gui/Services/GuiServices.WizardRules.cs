@@ -80,7 +80,9 @@ public sealed class WizardState
         Vip = cfg.Vip.Ip ?? "";
         VipPrefix = cfg.Vip.PrefixLength.ToString(CultureInfo.InvariantCulture);
         VipAdapter = cfg.Vip.AdapterName;
-        AutoFailback = cfg.Failback.IsAuto;
+        // 与引擎同一口径（IsAutoEffective = Policy=Auto 或 PreventAutoFallback=false）：存量配置可能
+        // 只带旧布尔位表达自动回切，只读 Policy 会显示成手动、引擎却在自动回切（R3G-01）
+        AutoFailback = cfg.Failback.IsAutoEffective(cfg.Vip);
         StopWhenIsolated = cfg.Heartbeat.StopAppsWhenIsolated;
         GuardedServices.Clear();
         foreach (var name in cfg.GuardedServices) GuardedServices.Add(new GuardedServiceEntry(name, null));
@@ -328,18 +330,23 @@ public static class WizardRules
         // 对端地址选填：填了就写入，对端加入时仍会按加入来源核对 / 回写；留空 = 待配对。
         // Self.PeerAddress 是同一对端地址的冗余副本（引擎与连接设置都按双写一致读取）。
         // 对端名没填或只是旧地址的占位（影子名）时跟着换成新地址；真实的机器名保留。
+        // 首配（latest 为 null）时无条件换成新值：NodeInfo.Name 的默认值是 Environment.MachineName，
+        // new ClusterConfig() 的 Peer.Name 于是等于本机名，与 Self.Name 同名过不了「两节点不能同名」校验；
+        // 向导没有对端名输入框，这里留空（或地址占位）等对端加入时回写真实名字。
         var peer = state.PeerHeartbeatAddress.Trim();
         var oldPeer = cfg.Peer.PeerAddress ?? "";
         cfg.Peer.PeerAddress = peer;
         cfg.Peer.LocalAddress = peer;
         cfg.Self.PeerAddress = peer;
-        if (string.IsNullOrWhiteSpace(cfg.Peer.Name) || cfg.Peer.Name == oldPeer) cfg.Peer.Name = peer;
+        if (latest is null || string.IsNullOrWhiteSpace(cfg.Peer.Name) || cfg.Peer.Name == oldPeer) cfg.Peer.Name = peer;
         cfg.Peer.HeartbeatPort = port;
 
         cfg.Vip.Ip = state.Vip.Trim();
         cfg.Vip.PrefixLength = int.Parse(state.VipPrefix.Trim(), CultureInfo.InvariantCulture);
         cfg.Vip.AdapterName = string.IsNullOrWhiteSpace(state.VipAdapter) ? null : state.VipAdapter;
         cfg.Failback.Policy = state.AutoFailback ? "Auto" : "Manual";
+        // 旧布尔位与 Policy 双写（引擎 IsAutoEffective 取两者之或，单写 Policy 改不动存量配置的行为）
+        cfg.Vip.PreventAutoFallback = !state.AutoFailback;
         cfg.GuardedServices = state.GuardedServices.Select(g => g.ServiceName).ToList();
         cfg.SyncJobs = MergeJobs(cfg.SyncJobs, state.OriginalJobs, state.Jobs);
         return cfg;
@@ -390,7 +397,8 @@ public static class WizardRules
             || (existing.Vip.AdapterName ?? "") != (next.Vip.AdapterName ?? "")) list.Add("虚拟 IP");
         if (!SameJobs(existing.SyncJobs, next.SyncJobs)) list.Add("同步任务");
         if (!existing.GuardedServices.SequenceEqual(next.GuardedServices)) list.Add("受控服务");
-        if (existing.Failback.IsAuto != next.Failback.IsAuto) list.Add("回切策略");
+        // 按引擎的有效口径比较：本次保存会不会改变引擎的实际回切行为（R3G-01）
+        if (existing.Failback.IsAutoEffective(existing.Vip) != next.Failback.IsAutoEffective(next.Vip)) list.Add("回切策略");
         if (existing.Heartbeat.StopAppsWhenIsolated != next.Heartbeat.StopAppsWhenIsolated) list.Add("网络隔离时停止受控服务");
         return list;
     }

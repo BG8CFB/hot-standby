@@ -1,0 +1,41 @@
+<settings:SettingsForm x:Class="Ha.Gui.Settings.ConsoleSettings"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:Ha.Gui.Controls"
+             xmlns:dlg="clr-namespace:Ha.Gui.Dialogs"
+             xmlns:settings="clr-namespace:Ha.Gui.Settings">
+    <!-- 设置 ▸ 控制台：控制台自己的偏好，不依赖集群配置 -->
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Styles.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Icons.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Dialogs/DialogResources.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </UserControl.Resources>
+
+    <StackPanel>
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="320" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="状态刷新间隔" Style="{StaticResource FieldLabel}" />
+                <dlg:NumberBox x:Name="NumPoll" Min="1" Max="10" Step="1" Unit="秒" />
+                <ctl:ValidationHint x:Name="PollHint" Target="{Binding ElementName=NumPoll}" />
+                <TextBlock Style="{StaticResource FieldHint}" Text="每隔多久向后台服务取一次状态，日志查看器与资源监控也按它刷新。" />
+            </StackPanel>
+            <StackPanel Grid.Column="2">
+                <TextBlock Text="事件页保留条数" Style="{StaticResource FieldLabel}" />
+                <ComboBox x:Name="CbLimit" Style="{StaticResource ComboIn}" />
+                <TextBlock Style="{StaticResource FieldHint}" Text="事件页最多显示这么多条，超出的旧事件被挤出去。日志查看器不受影响。" />
+            </StackPanel>
+        </Grid>
+        <CheckBox x:Name="ChkAutoStart" Style="{StaticResource CheckIn}" Margin="0,16,0,0" Content="开机自动启动控制台（最小化到通知区域）" />
+        <TextBlock Style="{StaticResource FieldHint}" Text="以当前登录的管理员身份登记一个计划任务：不弹 UAC、不保存密码。卸载 HotHA 时一并移除。" />
+        <ctl:ValidationHint x:Name="AutoStartHint" Target="{Binding ElementName=ChkAutoStart}" />
+    </StackPanel>
+</settings:SettingsForm>

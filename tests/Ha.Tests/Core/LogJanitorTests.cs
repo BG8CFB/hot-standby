@@ -104,4 +104,20 @@ public class LogJanitorTests : IDisposable
         Assert.True(File.Exists(Path.Combine(_dir, "hotha-20260101.log")));
         Assert.Equal(0, LogJanitor.Cleanup(Path.Combine(_dir, "no-such"), 14));
     }
+
+    /// <summary>宿主接线守卫（AGT-27）：CleanupIfDue 此前写了没有任何调用方——只在启动时 Cleanup 一次，
+    /// 常驻服务连续运行数月等于长期不清。HaAgentService 必须存在周期调用点（源码检索守卫，
+    /// 防止接线被无声删掉回到「写了没接线」）。</summary>
+    [Fact]
+    public void 宿主存在周期清理接线_源码守卫()
+    {
+        // 从测试程序集向上找仓库根（HotHA.slnx 为标记），测试始终在仓库内运行
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "HotHA.slnx")))
+            dir = dir.Parent!;
+        Assert.NotNull(dir);
+        var program = Path.Combine(dir.FullName, "src", "Ha.Agent", "Program.cs");
+        Assert.True(File.Exists(program), $"未找到 {program}");
+        Assert.Contains("CleanupIfDue(", File.ReadAllText(program));
+    }
 }

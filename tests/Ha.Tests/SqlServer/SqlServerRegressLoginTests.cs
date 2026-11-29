@@ -152,7 +152,7 @@ public sealed class SqlServerRegressLoginTests : SqlServerEnvBase
         // SID/哈希非法不生成口令语句
         Assert.Empty(LoginSync.BuildAlterLoginSql(primary with { PasswordHashHex = "zz" }, unknown with { Disabled = true, DefaultDatabase = "db2", DefaultLanguage = "EN" }));
 
-        Assert.Equal(@"SELECT sp.name AS name, sp.type_desc AS type_desc, CONVERT(varchar(256), sp.sid, 2) AS sid_hex, sp.is_disabled AS is_disabled, ISNULL(sp.default_database_name, '') AS default_database_name, ISNULL(sp.default_language_name, '') AS default_language_name, ISNULL(CONVERT(varchar(512), sl.password_hash, 2), '') AS password_hash_hex FROM sys.server_principals sp LEFT JOIN sys.sql_logins sl ON sl.principal_id = sp.principal_id WHERE sp.name IN ('o''brien', 'u')",
+        Assert.Equal(@"SELECT sp.name AS name, sp.type AS type_code, sp.type_desc AS type_desc, CONVERT(varchar(256), sp.sid, 2) AS sid_hex, sp.is_disabled AS is_disabled, ISNULL(sp.default_database_name, '') AS default_database_name, ISNULL(sp.default_language_name, '') AS default_language_name, ISNULL(CONVERT(varchar(512), sl.password_hash, 2), '') AS password_hash_hex, ISNULL(CONVERT(int, sl.is_policy_checked), 0) AS is_policy_checked, ISNULL(CONVERT(int, sl.is_expiration_checked), 0) AS is_expiration_checked FROM sys.server_principals sp LEFT JOIN sys.sql_logins sl ON sl.principal_id = sp.principal_id WHERE sp.name IN ('o''brien', 'u')",
             LoginSync.BuildSelectPeerLoginStatesSql(new List<string> { "o'brien", "u" }));
         Assert.True(LoginSync.IsSa("SA"));
         Assert.False(LoginSync.IsSa("sa2"));

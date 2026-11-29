@@ -1,0 +1,111 @@
+<settings:SettingsForm x:Class="Ha.Gui.Settings.ServicesSettings"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:Ha.Gui.Controls"
+             xmlns:dlg="clr-namespace:Ha.Gui.Dialogs"
+             xmlns:settings="clr-namespace:Ha.Gui.Settings">
+    <!-- 设置 ▸ 受控服务：切换时随主备角色一起启停的 Windows 服务，以及它们的自愈（巡检拉起） -->
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Styles.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Icons.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Dialogs/DialogResources.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </UserControl.Resources>
+
+    <StackPanel>
+        <TextBlock Text="受控服务" Style="{StaticResource SectionTitle}" Margin="0,0,0,4" />
+        <TextBlock Style="{StaticResource FieldHint}" Margin="0,0,0,8"
+                   Text="成为主节点时按这个顺序启动它们，转为备节点时停止。数据库等底层服务排在前面的，依赖它的应用排在后面。可以留空。" />
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="8" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <Border BorderBrush="{StaticResource BrushLine}" BorderThickness="1" CornerRadius="6" SnapsToDevicePixels="True">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="28" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Border BorderBrush="{StaticResource BrushLine}" BorderThickness="0,0,0,1">
+                        <Grid Margin="12,0,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="52" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="220" />
+                                <ColumnDefinition Width="96" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="顺序" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                            <TextBlock Grid.Column="1" Text="服务显示名" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                            <TextBlock Grid.Column="2" Text="服务名" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                            <TextBlock Grid.Column="3" Text="当前状态" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                        </Grid>
+                    </Border>
+                    <Grid Grid.Row="1" MinHeight="56">
+                        <ListBox x:Name="ServiceList" Style="{StaticResource ListPlain}" ItemContainerStyle="{StaticResource RowEvent}"
+                                 SelectionChanged="ServiceList_SelectionChanged" MaxHeight="180" HorizontalContentAlignment="Stretch">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid Margin="12,0,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="52" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="220" />
+                                            <ColumnDefinition Width="96" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="{Binding Order}" VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="1" Text="{Binding DisplayName}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Grid.Column="2" Text="{Binding ServiceName}" VerticalAlignment="Center" FontFamily="Consolas" FontSize="12" />
+                                        <TextBlock Grid.Column="3" Text="{Binding Status}" VerticalAlignment="Center" />
+                                    </Grid>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                        <TextBlock x:Name="ServiceEmpty" Style="{StaticResource TextCaption}" Text="还没有受控服务。点右侧「选择服务」添加。"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+                    </Grid>
+                </Grid>
+            </Border>
+            <StackPanel Grid.Column="2" VerticalAlignment="Top">
+                <ctl:CommandButton x:Name="BtnPick" Style="{StaticResource BtnSecondary}" Content="选择服务…" Click="BtnPick_Click" Margin="0,0,0,8" />
+                <ctl:CommandButton x:Name="BtnUp" Style="{StaticResource BtnSecondary}" Content="上移" Click="BtnUp_Click" Margin="0,0,0,8" />
+                <ctl:CommandButton x:Name="BtnDown" Style="{StaticResource BtnSecondary}" Content="下移" Click="BtnDown_Click" Margin="0,0,0,8" />
+                <ctl:CommandButton x:Name="BtnRemove" Style="{StaticResource BtnGhost}" Content="移除" Click="BtnRemove_Click" />
+            </StackPanel>
+        </Grid>
+
+        <TextBlock Text="受控服务自愈" Style="{StaticResource SectionTitle}" Margin="0,24,0,4" />
+        <CheckBox x:Name="ChkMonitor" Style="{StaticResource CheckIn}" Margin="0,0,0,12"
+                  Content="启用：主节点上定期检查这些服务，停了就自动拉起" Checked="Monitor_Changed" Unchecked="Monitor_Changed" />
+        <Grid x:Name="MonitorFields" IsEnabled="False">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="巡检周期" Style="{StaticResource FieldLabel}" />
+                <dlg:NumberBox x:Name="NumInterval" Min="10" Max="3600" Step="5" Unit="秒" />
+                <ctl:ValidationHint x:Name="IntervalHint" Target="{Binding ElementName=NumInterval}" />
+            </StackPanel>
+            <StackPanel Grid.Column="2">
+                <TextBlock Text="窗口内最多自动重启次数" Style="{StaticResource FieldLabel}" />
+                <dlg:NumberBox x:Name="NumLimit" Min="1" Max="99" Step="1" Unit="次" />
+                <ctl:ValidationHint x:Name="LimitHint" Target="{Binding ElementName=NumLimit}" />
+            </StackPanel>
+            <StackPanel Grid.Column="4">
+                <TextBlock Text="统计窗口" Style="{StaticResource FieldLabel}" />
+                <dlg:NumberBox x:Name="NumWindow" Min="60" Max="86400" Step="60" Unit="秒" />
+                <ctl:ValidationHint x:Name="WindowHint" Target="{Binding ElementName=NumWindow}" />
+            </StackPanel>
+        </Grid>
+        <TextBlock Style="{StaticResource FieldHint}" Margin="0,6,0,0"
+                   Text="在统计窗口内拉起次数超过上限，说明在本机重启已经无效：让出主节点，由另一台服务器接管。" />
+    </StackPanel>
+</settings:SettingsForm>

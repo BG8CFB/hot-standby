@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using Ha.Core.Models;
 using Ha.Core.Support;
 
@@ -24,63 +25,101 @@ public sealed partial class SqlServerSyncProvider
             try
             {
                 ct.ThrowIfCancellationRequested();
-                var reseeding = File.Exists(Path.Combine(taskDir, BackupLayout.ReseedingFlagFileName));
+                var flagPath = Path.Combine(taskDir, BackupLayout.ReseedingFlagFileName);
+                var reseeding = File.Exists(flagPath);
+                if (reseeding && ReseedingFlagIsStale(flagPath, DateTime.UtcNow))
+                {
+                    // 上一轮种子没收干净的标志（对端还原阶段被服务停止取消、删除对端文件失败）会让本机永远暂停应用，
+                    // 而状态文件还报「健康」。标志带置位时刻：过期的视为残留，摘掉后照常应用
+                    var setAt = ReadTextSafe(flagPath) ?? "?";
+                    TryDeleteFile(flagPath);
+                    reseeding = false;
+                    EventSink.Warn($"任务 [{job.Name}] 的重新种子标志已过期（置位于 {setAt}），按残留处理并清除，本机恢复应用日志。"
+                        + "若主节点确有种子在途，它会重新置位");
+                }
                 if (wasReseeding && !reseeding) nextDbStateCheck = DateTime.MinValue; // 种子刚结束：立刻重新核对库状态
                 wasReseeding = reseeding;
-                if (DateTime.UtcNow >= nextDbStateCheck)
+                // 核对库状态与重放日志都在数据库操作互斥量内：接管前追赶（CatchUpAsync）与本循环并发对同一库发 RESTORE LOG
+                // 会各取到同一个「下一个文件」，一条成功、另一条报错，计划内切换因此可能被误判「未追平」而取消
+                await rt.DbGate.WaitAsync(ct).ConfigureAwait(false);
+                try
                 {
-                    // 首轮与每隔一段时间：核对本机库不可写（回归的旧主、被人工恢复的备库在这里被纠正）
-                    nextDbStateCheck = DateTime.UtcNow + StandbyDbStateRefresh;
-                    await EnsureStandbyNotWritableAsync(job, rt, taskDir, ct).ConfigureAwait(false);
-                }
-                ct.ThrowIfCancellationRequested();
-                SyncCursorWithMarker(rt, taskDir);
-
-                bool caughtUp;
-                if (reseeding)
-                {
-                    // 主侧清旧链与还原种子之间有窗口：这时重放会把旧链文件应用到新种子上，暂停
-                    caughtUp = true;
-                    lock (_gate)
+                    if (DateTime.UtcNow >= nextDbStateCheck)
                     {
-                        rt.Status.State = "Syncing";
-                        rt.Status.Lag = "主节点正在重新种子，本机暂停应用…";
-                        rt.Status.LastError = null;
-                        rt.Status.QueueDepth = 0;
-                        rt.Status.LagSeconds = null;
+                        // 首轮与每隔一段时间：核对本机库不可写（回归的旧主、被人工恢复的备库在这里被纠正）
+                        nextDbStateCheck = DateTime.UtcNow + StandbyDbStateRefresh;
+                        await EnsureStandbyNotWritableAsync(job, rt, taskDir, ct).ConfigureAwait(false);
                     }
-                }
-                else
-                {
-                    caughtUp = await ApplyPendingAsync(rt, null, ct, ignoreWatermark: false).ConfigureAwait(false);
-                    var cursor = SnapshotLastApplied(rt);
-                    var watermark = ReadWatermark(taskDir);
-                    var pending = ListLogBackups(taskDir, cursor, watermark);
-                    // LagSeconds 口径（备侧端到端滞后）：有积压时取「积压队头文件的生成年龄」（滞后的诚实下界）；
-                    // 追平后取「最后应用文件的生成年龄」——主侧每 interval 秒必产出新 .trn（空事务也产文件），
-                    // 因此追平态下该值正常应≈备份间隔+轮询间隔，持续增大即代表链路断了（主死/网断/推送停）
-                    var lagSec = pending.Count > 0 ? AgeOf(pending[0]) : (cursor.Length > 0 ? AgeOf(cursor) : null);
-                    lock (_gate)
+                    ct.ThrowIfCancellationRequested();
+                    SyncCursorWithMarker(rt, taskDir);
+
+                    bool caughtUp;
+                    if (reseeding)
                     {
-                        rt.Status.LastError = null;
-                        rt.Status.LagSeconds = lagSec;
-                        rt.Status.QueueDepth = pending.Count;
-                        if (caughtUp)
-                        {
-                            rt.Status.State = "CaughtUp";
-                            rt.Status.Lag = "已追平";
-                            rt.Status.LastSyncUtc = DateTime.UtcNow;
-                        }
-                        else
+                        // 主侧清旧链与还原种子之间有窗口：这时重放会把旧链文件应用到新种子上，暂停。
+                        // 如实报告 reseeding（而不是健康）：主侧没有种子在途时据此发现这是残留标志
+                        caughtUp = true;
+                        lock (_gate)
                         {
                             rt.Status.State = "Syncing";
+                            rt.Status.Lag = "主节点正在重新种子，本机暂停应用…";
+                            rt.Status.LastError = null;
+                            rt.Status.QueueDepth = 0;
+                            rt.Status.LagSeconds = null;
                         }
                     }
-                    ReportForeignFiles(job, rt, taskDir, watermark);
-                    // 备侧：只清已应用过的；未应用的日志是还可能用上的数据，不按时间清
-                    CleanupTaskDir(taskDir, retention, name => string.CompareOrdinal(name, cursor) <= 0, seedInFlight: false);
+                    else if (SnapshotCachedDbState(rt) is DbState.Online or DbState.ReadOnly)
+                    {
+                        // 本机库不在还原态（排空后只读降级的旧主、被人工恢复的备库）：不是可续接的副本，日志备份无处可应用，
+                        // 逐个重放只会收获 3117。应用游标已在核对时作废、对端状态报 not_restoring，这里只如实说明在等重新种子
+                        caughtUp = false;
+                        lock (_gate)
+                        {
+                            rt.Status.State = "Idle";
+                            rt.Status.Lag = "本机库不在还原态（只读/在线），无法应用日志备份，等待主节点重新种子";
+                            rt.Status.LastError = null;
+                            rt.Status.LagSeconds = null;
+                            rt.Status.QueueDepth = ListLogBackups(taskDir, "", null).Count;
+                        }
+                    }
+                    else
+                    {
+                        caughtUp = await ApplyPendingAsync(rt, null, ct, ignoreWatermark: false).ConfigureAwait(false);
+                        var cursor = SnapshotLastApplied(rt);
+                        var watermark = ReadWatermark(taskDir);
+                        var pending = ListLogBackups(taskDir, cursor, watermark);
+                        // LagSeconds 口径（备侧端到端滞后）：有积压时取「积压队头文件的生成年龄」（滞后的诚实下界）；
+                        // 追平后取「最后应用文件的生成年龄」——主侧每 interval 秒必产出新 .trn（空事务也产文件），
+                        // 因此追平态下该值正常应≈备份间隔+轮询间隔，持续增大即代表链路断了（主死/网断/推送停）
+                        var lagSec = pending.Count > 0 ? AgeOf(pending[0]) : (cursor.Length > 0 ? AgeOf(cursor) : null);
+                        lock (_gate)
+                        {
+                            rt.Status.LastError = null;
+                            rt.Status.LagSeconds = lagSec;
+                            rt.Status.QueueDepth = pending.Count;
+                            if (caughtUp)
+                            {
+                                rt.Status.State = "CaughtUp";
+                                rt.Status.Lag = "已追平";
+                                rt.Status.LastSyncUtc = DateTime.UtcNow;
+                            }
+                            else
+                            {
+                                rt.Status.State = "Syncing";
+                            }
+                        }
+                        ReportForeignFiles(job, rt, taskDir, watermark);
+                        // 备侧：只清已应用过的；未应用的日志是还可能用上的数据，不按时间清。
+                        // 主侧种子在途（重新种子标志还在）时不动种子类文件：跨保留期的续传素材正在被用
+                        CleanupTaskDir(taskDir, retention, name => string.CompareOrdinal(name, cursor) <= 0,
+                            seedInFlight: File.Exists(flagPath));
+                    }
+                    WritePeerState(rt, taskDir, reseeding ? PeerState.Health.Reseeding : StandbyHealth(rt, caughtUp), SnapshotChainBrokenReason(rt));
                 }
-                WritePeerState(rt, taskDir, StandbyHealth(rt, caughtUp), SnapshotChainBrokenReason(rt));
+                finally
+                {
+                    rt.DbGate.Release();
+                }
                 EmitLagWarnIfNeeded(job, rt, lagWarnSec);
             }
             catch (OperationCanceledException) { break; }
@@ -92,6 +131,28 @@ public sealed partial class SqlServerSyncProvider
             try { await Task.Delay(StandbyPollInterval, ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { break; }
         }
+    }
+
+    /// <summary>重新种子标志的有效期：标志带置位时刻，超过它就视为上一轮种子留下的残留（正常一轮「清旧链 + 对端还原」远短于此）。</summary>
+    internal static TimeSpan ReseedingFlagMaxAge = TimeSpan.FromHours(2);
+
+    /// <summary>
+    /// 重新种子标志是否过期。标志内容是置位时刻（UTC，O 格式）；解析不了时退回看文件修改时间；
+    /// 两个时间都拿不到按未过期处理（保守：多等一轮有效期，不与应用中的种子还原撞车）。
+    /// </summary>
+    internal static bool ReseedingFlagIsStale(string flagPath, DateTime nowUtc)
+    {
+        DateTime? setUtc = null;
+        var text = ReadTextSafe(flagPath);
+        if (text is not null && DateTime.TryParse(text.Trim(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsed))
+            setUtc = parsed.ToUniversalTime();
+        if (setUtc is null)
+        {
+            try { setUtc = File.GetLastWriteTimeUtc(flagPath); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        return setUtc is { } at && nowUtc - at > ReseedingFlagMaxAge;
     }
 
     /// <summary>
@@ -120,6 +181,11 @@ public sealed partial class SqlServerSyncProvider
     private string SnapshotChainBrokenReason(JobRuntime rt)
     {
         lock (_gate) return rt.ChainBrokenReason;
+    }
+
+    private DbState? SnapshotCachedDbState(JobRuntime rt)
+    {
+        lock (_gate) return rt.CachedDbState;
     }
 
     /// <summary>备侧循环失败处理：断链类降标记并给针对性提示；瞬时错误只记状态，下一轮（2s）自动重试。</summary>
@@ -297,6 +363,7 @@ public sealed partial class SqlServerSyncProvider
     /// 备角色启动时核对落盘的应用游标是否可信：文件名时间戳不得晚于「现在 + 5 分钟」，且不得超过主侧声明的推送水位。
     /// 不可信（目录里被放过伪造文件、或游标被人为改过）就回到空游标：已应用过的日志会被引擎以 4326 跳过，很快追回；
     /// 照单全收则此后所有真实日志都因文件名小于游标而永不应用。
+    /// 本机自己声明的游标（降级时推到本机旧链末尾，见 AppliedMarkerLocalSource）不校验水位：未送达对端的日志本机库同样包含。
     /// </summary>
     private string SanitizeAppliedCursor(string taskDir, string marker)
     {
@@ -304,7 +371,7 @@ public sealed partial class SqlServerSyncProvider
         string? why = null;
         if (LogBackupFile.TryGetTimestamp(marker, out var ts) && ts > DateTime.UtcNow.AddMinutes(5))
             why = "文件名时间戳在未来";
-        else
+        else if (!AppliedMarkerIsLocal(taskDir))
         {
             var watermark = ReadWatermark(taskDir);
             if (watermark.Length > 0 && string.CompareOrdinal(marker, watermark) > 0)
@@ -334,7 +401,7 @@ public sealed partial class SqlServerSyncProvider
         try
         {
             var rows = await Sql.QueryAsync(TargetOf(instance), ConnectionStringOf(job, instance),
-                $"SELECT state_desc, is_read_only FROM sys.databases WHERE name = {SqlText.QuoteStringLiteral(Cfg(job, SettingsKeys.Database))}",
+                $"SELECT state, is_read_only, state_desc FROM sys.databases WHERE name = {SqlText.QuoteStringLiteral(Cfg(job, SettingsKeys.Database))}",
                 ct).ConfigureAwait(false);
             var state = DbStateOf(rows);
             lock (_gate)
@@ -350,15 +417,26 @@ public sealed partial class SqlServerSyncProvider
         }
     }
 
-    /// <summary>sys.databases 查询行 → 库状态。没有行=库不存在；is_read_only 为 True/1 视为只读。</summary>
+    /// <summary>
+    /// sys.databases 查询行 → 库状态。没有行=库不存在；is_read_only 为 True/1 视为只读。
+    /// 状态优先看数值列 state（0=ONLINE，1=RESTORING，其余=其它）：文本列 state_desc 是否随实例语言本地化没有官方保证，
+    /// 而备角色不变量、接管幂等、冻结判定全押在这个判定上。数值列拿不到（旧测试桩只给文本列）时退回按文本判定。
+    /// </summary>
     internal static DbState DbStateOf(IReadOnlyList<Dictionary<string, string>> rows)
     {
         if (rows.Count == 0) return DbState.Missing;
-        var state = rows[0].TryGetValue("state_desc", out var s) ? s.Trim().ToUpperInvariant() : "";
-        var readOnly = (rows[0].TryGetValue("is_read_only", out var r) ? r.Trim() : "") is "True" or "1";
-        if (state == "RESTORING") return DbState.Restoring;
-        if (state == "ONLINE") return readOnly ? DbState.ReadOnly : DbState.Online;
-        return DbState.Other;
+        var row = rows[0];
+        var codeText = row.TryGetValue("state", out var c) ? c.Trim() : "";
+        var descText = row.TryGetValue("state_desc", out var s) ? s.Trim().ToUpperInvariant() : "";
+        DbState state;
+        if (int.TryParse(codeText, NumberStyles.None, CultureInfo.InvariantCulture, out var code))
+            state = code == 0 ? DbState.Online : code == 1 ? DbState.Restoring : DbState.Other;
+        else if (descText == "RESTORING") state = DbState.Restoring;
+        else if (descText == "ONLINE") state = DbState.Online;
+        else state = DbState.Other;
+        if (state == DbState.Online && (row.TryGetValue("is_read_only", out var r) ? r.Trim() : "") is "True" or "1")
+            return DbState.ReadOnly;
+        return state;
     }
 
     /// <summary>
@@ -385,6 +463,8 @@ public sealed partial class SqlServerSyncProvider
         var target = TargetOf(instance);
         var cs = ConnectionStringOf(job, instance);
         var dbq = SqlText.QuoteIdentifier(db);
+        // 纠正之后库实际处于的状态（尾日志取成=还原态；退到只读=只读）：缓存与对端状态都按实际结果写
+        var resultingState = DbState.ReadOnly;
         if (dbState == DbState.Online)
         {
             var tailDir = Path.Combine(taskDir, BackupLayout.LocalTailDirName);
@@ -395,6 +475,7 @@ public sealed partial class SqlServerSyncProvider
                 Directory.CreateDirectory(tailDir);
                 await Sql.ExecAsync(target, cs,
                     $"BACKUP LOG {dbq} TO DISK={SqlText.QuotePath(tailPath)} WITH NORECOVERY, NO_TRUNCATE", ct).ConfigureAwait(false);
+                resultingState = DbState.Restoring;
                 if (!announced)
                     EventSink.Warn($"任务 [{job.Name}] 本机数据库 {db} 处于 ONLINE 状态而本节点是备节点（回归的旧主或被人工恢复的备库），不是对端的有效副本："
                         + $"已用本机尾部日志把它置为还原态，本机尚未送达对端的写入封存于 {tailPath}（仅供人工核对抢救，不会进入对端），等待主节点重新种子");
@@ -432,10 +513,10 @@ public sealed partial class SqlServerSyncProvider
         lock (_gate)
         {
             rt.StandbyNotWritableAnnounced = true;
-            rt.CachedDbState = dbState == DbState.Online ? DbState.Restoring : DbState.ReadOnly;
+            rt.CachedDbState = resultingState;
         }
         WritePeerState(rt, taskDir, PeerState.Health.NotRestoring,
-            $"本机库处于 {(dbState == DbState.Online ? "ONLINE" : "只读")} 状态（回归的旧主或被人工恢复的备库），不是有效副本，等待主节点重新种子");
+            $"本机库处于 {(resultingState == DbState.Restoring ? "还原态" : "只读")} 状态（回归的旧主或被人工恢复的备库），不是有效副本，等待主节点重新种子");
     }
 
     /// <summary>

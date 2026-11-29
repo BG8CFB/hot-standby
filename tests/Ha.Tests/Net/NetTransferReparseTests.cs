@@ -166,4 +166,50 @@ public sealed class NetTransferReparseTests : IAsyncLifetime
         Assert.False(FileSystemCompat.IsNameSurrogateLink(_root));
         Assert.False(FileSystemCompat.IsNameSurrogateLink(Path.Combine(_root, "not-exist")));
     }
+
+    private static void MklinkJunction(string link, string target)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        psi.FileName = ProcessCompat.SystemToolPath("cmd.exe");
+        ProcessCompat.SetArguments(psi, new[] { "/c", "mklink", "/J", link, target });
+        using var mklink = System.Diagnostics.Process.Start(psi)!;
+        mklink.StandardOutput.ReadToEnd();
+        mklink.StandardError.ReadToEnd();
+        Assert.True(mklink.WaitForExit(10000) && mklink.ExitCode == 0, "测试前置：mklink /J 失败");
+        Assert.True(Directory.Exists(link), "测试前置：目录联接未建立");
+    }
+
+    /// <summary>
+    /// 清单条目带重解析点标志（第二轮审核 R3F-02）：对端目录里只要有一个目录联接，客户端此前就得去列举它、被重解析点防线拒绝（400），
+    /// 对端清单恒不完整——备侧对账恒 Error、自动回切偏差校验恒阻断、删除传播恒暂停。/list 必须把「这是重解析点」告诉客户端；
+    /// 普通文件与普通目录不带该标志（本类 fixture 自带的 _root\link 也是一个联接，须一并排除）。
+    /// </summary>
+    [Fact]
+    public async Task R3F02_list回报目录联接带重解析点标志_普通条目不带()
+    {
+        var link = Path.Combine(_root, "r3f02-link"); // 自建自清：不依赖其它用例留下的 _link
+        MklinkJunction(link, _victim);
+        try
+        {
+            using var client = new TransferClient("127.0.0.1", _port, Token);
+            var items = await client.ListOnPeerAsync(_root, CancellationToken.None);
+
+            var entry = Assert.Single(items, i => string.Equals(i.FullPath, Path.GetFullPath(link), StringComparison.OrdinalIgnoreCase));
+            Assert.True(entry.IsDirectory);
+            Assert.True(entry.IsReparsePoint, "目录联接必须带 IsReparsePoint，客户端据此不展开它");
+            var junctions = new[] { Path.GetFullPath(link), Path.GetFullPath(_link) };
+            Assert.All(items.Where(i => !junctions.Contains(i.FullPath)),
+                i => Assert.False(i.IsReparsePoint, i.FullPath));
+        }
+        finally
+        {
+            try { Directory.Delete(link); } catch { /* 只摘联接 */ }
+        }
+    }
 }

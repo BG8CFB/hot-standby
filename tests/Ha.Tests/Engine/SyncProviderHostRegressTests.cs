@@ -282,7 +282,7 @@ public class SyncProviderHostRegressTests : IDisposable
     {
         var host = Host(); // 工厂解析不出任何 Provider
         var unready0 = host.ReplicaUnready();
-        Assert.Contains(unready0, u => u.Reason.Contains("尚未构建完成"));
+        Assert.Contains(unready0, u => u.Reason.Contains("从未构建")); // 从未触发构建与「构建中」是两种结论（ENG2-03）
 
         var cfg = new ClusterConfig { SyncJobs = { Job("j1", "oracle") } };
         await host.RebuildAsync(cfg, NodeRole.Standby, CancellationToken.None);
@@ -349,6 +349,23 @@ public class SyncProviderHostRegressTests : IDisposable
         Assert.Null(await host.PauseJobAsync("j1"));
         Assert.Null(await host.ResumeJobAsync("j1", NodeRole.Standby)); // 暂停过的任务可以恢复
         Assert.Contains("未处于暂停状态", await host.ResumeJobAsync("j1", NodeRole.Standby)); // 再恢复：拒绝二次启动
+    }
+
+    /// <summary>R3E-16：ResumeAllAsync 对未暂停的任务不得再次 StartAsync——「PauseAll → ResumeJob(X) → ResumeAll」
+    /// 序列里 X 已被单独恢复，全量恢复再对它 Start 会给它起第二个监控循环（StartAsync 不要求可重入，
+    /// 与 ResumeJobAsync 的「未暂停不重复启动」同一防护）。</summary>
+    [Fact]
+    public async Task R3E16_恢复全部_跳过已被单独恢复的任务_不二次启动()
+    {
+        var p = new Prog { Name = "db1" };
+        var host = Host((SyncKind.MySql, p));
+        var cfg = new ClusterConfig { SyncJobs = { Job("j1", "db1"), Job("j2", "db2") } };
+        await host.RebuildAsync(cfg, NodeRole.Standby, CancellationToken.None);
+        await host.PauseAllAsync();
+        Assert.Null(await host.ResumeJobAsync("j1", NodeRole.Standby)); // j1 先被单独恢复
+        p.Calls.Clear();
+        await host.ResumeAllAsync(NodeRole.Standby);
+        Assert.Single(p.Calls.Where(c => c.StartsWith("Start:"))); // 全量恢复只应补启动 j2：j1 不得被再次 Start
     }
 
     // ---------------- 计划内切换钩子 ----------------

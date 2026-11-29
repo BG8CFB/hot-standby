@@ -183,6 +183,48 @@ public sealed class TransferResumeTests : IAsyncLifetime
         Assert.False(File.Exists(remote + ".hotha.tmp"));
     }
 
+    /// <summary>
+    /// 续传的前提「半成品是本版本的前缀」只由头 1MB 哈希证明（R3F-06）：上次中断留下的 tmp 是内容 A 的前缀，
+    /// 之后源文件在「头 1MB 之后、断点之前」被原地改写（内容 B，头 1MB 不变）。探测吻合 → 续传 →
+    /// 「旧前缀 + 新尾部」的全文件哈希必不符 → 400。改写必须落在断点之前：落在断点之后的话拼接结果恰好等于 B，
+    /// 校验通过，测不到「前提被证伪」。此前服务端保留这个 tmp：下次探测条件仍成立，每轮原样失败、
+    /// 每轮白传剩余字节，文件永远同步不下来。修复后续传被拒时半成品一并删除，整传一次即成功。
+    /// </summary>
+    [Fact]
+    public async Task R3F06_续传拼接后哈希不符_半成品不再保留_整传一次成功()
+    {
+        var a = MakeData(9 * 1024 * 1024, 31);
+        var b = ((byte[])a.Clone());
+        Array.Copy(MakeData(4 * 1024 * 1024, 32), 0, b, 1100 * 1024, 4 * 1024 * 1024); // 改写 1.1MB 起的 4MB：头 1MB 不变，1.2MB 断点之前已有差异
+        var local = Local("r3f06.bin");
+        await FileCompat.WriteAllBytesAsync(local, b);
+        var remote = Peer("r3f06.bin");
+
+        // ① 中断的旧推送留下 1.2MB 的 tmp（内容 A 的前缀）
+        RawTcpTruncatedPut(_port, Token, remote, a, 1200 * 1024 + 777);
+        await Task.Delay(200);
+        var part = await _client.GetPeerPartStatAsync(remote, CancellationToken.None);
+        Assert.NotNull(part);
+        Assert.Equal(HexCompat.ToHexString(HashCompat.Sha256HashData(HeadOf(b))), part!.HeadSha256); // 头 1MB 吻合：客户端会续传
+
+        // ② 续传：服务端用「旧前缀 + 请求体」算全文件哈希 → 不符 → 400，半成品不得保留成永久失败的前提
+        var ex = await Assert.ThrowsAsync<PeerRejectedException>(() =>
+            _client.PushStreamToPeerAsync(local, remote, chunkBytes: 0, chunkGate: null, sourceMtimeUtc: null,
+                sendChecksum: true, CancellationToken.None, resumeFrom: part.Size));
+        Assert.Equal(400, ex.StatusCode);
+        // 应答文案与实际行为对齐（R3FN-02）：这条路径的半成品已删除，不得再说「已保留供断点续传」误导排障
+        Assert.Contains("已删除", ex.Message);
+        Assert.DoesNotContain("已保留", ex.Message);
+        Assert.False(File.Exists(remote + ".hotha.tmp"), "续传前提已被证伪：半成品应被删除");
+        Assert.False(File.Exists(remote));
+
+        // ③ 整传一次 → 成功
+        await _client.PushStreamToPeerAsync(local, remote, chunkBytes: 0, chunkGate: null, sourceMtimeUtc: null,
+            sendChecksum: true, CancellationToken.None, resumeFrom: 0);
+        Assert.Equal(b, await FileCompat.ReadAllBytesAsync(remote));
+        Assert.False(File.Exists(remote + ".hotha.tmp"));
+    }
+
     [Fact]
     public async Task 无半成品时探测为空_整传正常()
     {

@@ -22,9 +22,12 @@ namespace Ha.Sync.SqlServer;
 /// </summary>
 internal static class LoginSync
 {
-    /// <summary>主侧读取可同步登录名（排除 ##系统内部## 主体）。</summary>
+    /// <summary>
+    /// 主侧读取可同步登录名（排除 ##系统内部## 主体）。主体类型同时取单字符列 type（S/U/G）与文本列 type_desc：
+    /// 文本列是否随实例语言本地化没有官方保证，判定按 type 列、文本列只在它缺失时兜底。
+    /// </summary>
     public const string SelectLoginsSql =
-        "SELECT p.name AS name, p.type_desc AS type_desc, "
+        "SELECT p.name AS name, p.type AS type_code, p.type_desc AS type_desc, "
         + "CONVERT(varchar(256), p.sid, 2) AS sid_hex, p.is_disabled AS is_disabled, "
         + "ISNULL(p.default_database_name, '') AS default_database_name, "
         + "ISNULL(p.default_language_name, '') AS default_language_name, "
@@ -42,7 +45,10 @@ internal static class LoginSync
     public const string SelectPeerLoginNamesSql =
         "SELECT name, type_desc FROM sys.server_principals WHERE type IN ('S','U','G') AND name NOT LIKE '##%##'";
 
-    /// <summary>一个待同步的服务器级登录名（字段均为字符串：SID/哈希为 hex，不含 0x 前缀）。</summary>
+    /// <summary>
+    /// 一个待同步的服务器级登录名（字段均为字符串：SID/哈希为 hex，不含 0x 前缀）。
+    /// TypeDesc 为规范关键字（SQL_LOGIN / WINDOWS_LOGIN / WINDOWS_GROUP），由 type 列得出、文本列兜底。
+    /// </summary>
     public sealed record LoginInfo(
         string Name, string TypeDesc, string SidHex, string PasswordHashHex,
         bool Disabled, string DefaultDatabase, string DefaultLanguage);
@@ -50,7 +56,13 @@ internal static class LoginSync
     /// <summary>对端一个已存在登录名的现状（与 LoginInfo 同维度，用于比对）。</summary>
     public sealed record PeerLoginState(
         string Name, string TypeDesc, string SidHex, string PasswordHashHex,
-        bool Disabled, string DefaultDatabase, string DefaultLanguage);
+        bool Disabled, string DefaultDatabase, string DefaultLanguage)
+    {
+        /// <summary>对端登录名当前的 CHECK_POLICY 状态：导入哈希口令必须先关掉它，导完后照原样恢复。</summary>
+        public bool PolicyChecked { get; init; }
+        /// <summary>对端登录名当前的 CHECK_EXPIRATION 状态（只有 CHECK_POLICY 开着时才有意义），导入后照原样恢复。</summary>
+        public bool ExpirationChecked { get; init; }
+    }
 
     /// <summary>
     /// 一次同步的结果计数（Summary 进状态文本；冲突/失败另行经 EventSink 告警）。
@@ -81,14 +93,16 @@ internal static class LoginSync
         + string.Join(", ", names.Select(n => SqlText.QuoteStringLiteral(n))) + ")";
 
     /// <summary>
-    /// 对端「已存在登录名的现状」查询：SID、密码哈希、禁用态、默认库/语言、主体类型
+    /// 对端「已存在登录名的现状」查询：SID、密码哈希、禁用态、默认库/语言、主体类型、密码策略开关
     /// （sys.sql_logins 的 password_hash 需 sysadmin / CONTROL SERVER 才读得到，与本模块其余操作同级）。
     /// </summary>
     public static string BuildSelectPeerLoginStatesSql(IReadOnlyList<string> names) =>
-        "SELECT sp.name AS name, sp.type_desc AS type_desc, CONVERT(varchar(256), sp.sid, 2) AS sid_hex, "
+        "SELECT sp.name AS name, sp.type AS type_code, sp.type_desc AS type_desc, CONVERT(varchar(256), sp.sid, 2) AS sid_hex, "
         + "sp.is_disabled AS is_disabled, ISNULL(sp.default_database_name, '') AS default_database_name, "
         + "ISNULL(sp.default_language_name, '') AS default_language_name, "
-        + "ISNULL(CONVERT(varchar(512), sl.password_hash, 2), '') AS password_hash_hex "
+        + "ISNULL(CONVERT(varchar(512), sl.password_hash, 2), '') AS password_hash_hex, "
+        + "ISNULL(CONVERT(int, sl.is_policy_checked), 0) AS is_policy_checked, "
+        + "ISNULL(CONVERT(int, sl.is_expiration_checked), 0) AS is_expiration_checked "
         + "FROM sys.server_principals sp LEFT JOIN sys.sql_logins sl ON sl.principal_id = sp.principal_id "
         + "WHERE sp.name IN (" + string.Join(", ", names.Select(n => SqlText.QuoteStringLiteral(n))) + ")";
 
@@ -115,12 +129,16 @@ internal static class LoginSync
             if (name.Length == 0) continue;
             map[name] = new PeerLoginState(
                 name,
-                row.TryGetValue("type_desc", out var type) ? type! : "",
+                TypeKeyword(row),
                 row.TryGetValue("sid_hex", out var sid) ? sid! : "",
                 row.TryGetValue("password_hash_hex", out var hash) ? hash! : "",
                 (row.TryGetValue("is_disabled", out var disabledValue) ? disabledValue! : "") is "True" or "1",
                 row.TryGetValue("default_database_name", out var db) ? db! : "",
-                row.TryGetValue("default_language_name", out var lang) ? lang! : "");
+                row.TryGetValue("default_language_name", out var lang) ? lang! : "")
+            {
+                PolicyChecked = (row.TryGetValue("is_policy_checked", out var policy) ? policy! : "") is "True" or "1",
+                ExpirationChecked = (row.TryGetValue("is_expiration_checked", out var expiration) ? expiration! : "") is "True" or "1",
+            };
         }
         return map;
     }
@@ -132,22 +150,43 @@ internal static class LoginSync
     public static LoginInfo? FromRow(Dictionary<string, string> row)
     {
         var name = row.TryGetValue("name", out var nameValue) ? nameValue! : "";
-        var type = row.TryGetValue("type_desc", out var typeValue) ? typeValue! : "";
+        var type = TypeKeyword(row);
         var sid = row.TryGetValue("sid_hex", out var sidValue) ? sidValue! : "";
         var hash = row.TryGetValue("password_hash_hex", out var hashValue) ? hashValue! : "";
         if (name.Length == 0 || !IsHex(sid))
             return null;
-        var isSql = type.Equals("SQL_LOGIN", StringComparison.OrdinalIgnoreCase);
-        var isWindows = type.Equals("WINDOWS_LOGIN", StringComparison.OrdinalIgnoreCase)
-                     || type.Equals("WINDOWS_GROUP", StringComparison.OrdinalIgnoreCase);
-        if (!isSql && !isWindows)
+        if (type.Length == 0)
+            return null; // 主体类型判不出来（既没有 type 列、文本列也不是已知关键字）：不凭空生成脚本
+        if (type != "SQL_LOGIN" && !IsWindowsType(type))
             return null;
-        if (isSql && !IsHex(hash)) // SQL 登录必须带密码哈希（空=不可脚本化）
+        if (type == "SQL_LOGIN" && !IsHex(hash)) // SQL 登录必须带密码哈希（空=不可脚本化）
             return null;
         var disabled = (row.TryGetValue("is_disabled", out var disabledValue) ? disabledValue! : "") is "True" or "1";
         return new LoginInfo(name, type, sid, hash, disabled,
             row.TryGetValue("default_database_name", out var dbValue) ? dbValue! : "",
             row.TryGetValue("default_language_name", out var langValue) ? langValue! : "");
+    }
+
+    /// <summary>
+    /// 主体类型 → 规范关键字（SQL_LOGIN / WINDOWS_LOGIN / WINDOWS_GROUP）。
+    /// 优先看单字符列 type_code（S / U / G，sys.server_principals.type 的取值，不随实例语言变）；
+    /// 没有该列时退回文本列 type_desc。两者都认不出返回空串。
+    /// </summary>
+    internal static string TypeKeyword(IReadOnlyDictionary<string, string> row)
+    {
+        if (row.TryGetValue("type_code", out var code))
+        {
+            switch (code.Trim().ToUpperInvariant())
+            {
+                case "S": return "SQL_LOGIN";
+                case "U": return "WINDOWS_LOGIN";
+                case "G": return "WINDOWS_GROUP";
+                case "": break; // 列在但为空（Windows 主体的 LEFT JOIN 行等）：退回文本列
+                default: return ""; // 证书映射登录等：本模块不处理
+            }
+        }
+        var desc = row.TryGetValue("type_desc", out var text) ? text.Trim().ToUpperInvariant() : "";
+        return desc is "SQL_LOGIN" or "WINDOWS_LOGIN" or "WINDOWS_GROUP" ? desc : "";
     }
 
     /// <summary>
@@ -183,20 +222,31 @@ internal static class LoginSync
     /// 同名同 SID 的登录名：按主侧现状生成对端需要的 ALTER 语句（按执行顺序）。
     ///  - 密码哈希不同 → ALTER LOGIN … WITH PASSWORD = 0x… HASHED（官方文档：HASHED 用于服务器间登录名同步）；
     ///    对端口令哈希未知（查询没返回该列）时不改口令——宁可不动也不能凭空断定对端口令过期；
+    ///    对端登录名开着 CHECK_POLICY 时 HASHED 被拒（15025），先关掉，导入后按主侧的策略开关恢复；
     ///  - 禁用态不同 → DISABLE / ENABLE；
     ///  - 默认库 / 默认语言不同 → ALTER LOGIN … WITH DEFAULT_DATABASE = …, DEFAULT_LANGUAGE = …。
-    /// sa 恒不产生口令变更。返回空列表表示对端已一致。
+    /// sa 恒不产生任何语句（口令、禁用态、默认库、默认语言都不碰：对端 sa 是运维自己掌握的后门，且本模块正是用它连接对端）。
+    /// 返回空列表表示对端已一致。
     /// </summary>
     public static List<string> BuildAlterLoginSql(LoginInfo primary, PeerLoginState peer)
     {
         var statements = new List<string>();
+        if (IsSa(primary.Name))
+            return statements;
         var name = Bracket(primary.Name);
-        if (!IsWindows(primary) && !IsSa(primary.Name) && peer.PasswordHashHex.Length > 0
+        if (!IsWindows(primary) && peer.PasswordHashHex.Length > 0
             && !string.Equals(peer.PasswordHashHex, primary.PasswordHashHex, StringComparison.OrdinalIgnoreCase)
             && IsHex(primary.PasswordHashHex))
         {
             statements.Add($"ALTER LOGIN {name} WITH CHECK_POLICY = OFF, CHECK_EXPIRATION = OFF");
             statements.Add($"ALTER LOGIN {name} WITH PASSWORD = 0x{primary.PasswordHashHex} HASHED");
+            if (peer.PolicyChecked)
+            {
+                // 只恢复对端原本开着的：对端本来关着策略的登录名不替用户打开
+                statements.Add(peer.ExpirationChecked
+                    ? $"ALTER LOGIN {name} WITH CHECK_POLICY = ON, CHECK_EXPIRATION = ON"
+                    : $"ALTER LOGIN {name} WITH CHECK_POLICY = ON");
+            }
         }
         if (peer.Disabled != primary.Disabled)
             statements.Add(primary.Disabled ? $"ALTER LOGIN {name} DISABLE" : $"ALTER LOGIN {name} ENABLE");
@@ -225,9 +275,9 @@ internal static class LoginSync
     public static bool IsSa(string loginName) =>
         string.Equals(loginName, "sa", StringComparison.OrdinalIgnoreCase);
 
-    private static bool IsWindows(LoginInfo login) =>
-        login.TypeDesc.Equals("WINDOWS_LOGIN", StringComparison.OrdinalIgnoreCase)
-        || login.TypeDesc.Equals("WINDOWS_GROUP", StringComparison.OrdinalIgnoreCase);
+    private static bool IsWindows(LoginInfo login) => IsWindowsType(login.TypeDesc);
+
+    private static bool IsWindowsType(string type) => type is "WINDOWS_LOGIN" or "WINDOWS_GROUP";
 
     /// <summary>非空且全为 hex 字符（CONVERT(…,2) 的产物恒满足；白名单校验属纵深防御）。</summary>
     internal static bool IsHex(string? value) =>

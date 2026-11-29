@@ -1,7 +1,8 @@
 <UserControl x:Class="Ha.Gui.Controls.TasksPage"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             xmlns:ctl="clr-namespace:Ha.Gui.Controls">
+             xmlns:ctl="clr-namespace:Ha.Gui.Controls"
+             xmlns:dlg="clr-namespace:Ha.Gui.Dialogs">
     <!--
       同步任务页（规格 1/2 §3.4）：左边任务表（名称 / 类型 / 状态 / 延迟 / 队列 / 最后同步，行高 36，
       选中 = 选中色底 + 左侧 3px 主色条），右边任务详情与操作。窗口宽度不到 1200 时详情移到列表下方（高 240）。
@@ -80,6 +81,10 @@
                     <!-- 任务行 -->
                     <ListBox x:Name="TaskList" Grid.Row="1" Style="{StaticResource ListPlain}" ItemContainerStyle="{StaticResource RowTask}"
                              Padding="0,4,0,4" SelectionChanged="TaskList_SelectionChanged">
+                        <ListBox.Resources>
+                            <!-- 延迟列：服务端状态原文里的旧说法按规格术语显示，悬停提示仍是原文 -->
+                            <dlg:StatusDisplayConverter x:Key="StatusDisplay" />
+                        </ListBox.Resources>
                         <ListBox.ItemTemplate>
                             <DataTemplate>
                                 <Grid>
@@ -94,7 +99,7 @@
                                     <TextBlock Text="{Binding Name}" FontSize="13" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" />
                                     <TextBlock Grid.Column="1" Text="{Binding KindText}" FontSize="12" Foreground="{StaticResource BrushTextSecondary}" VerticalAlignment="Center" />
                                     <ctl:StatusBadge Grid.Column="2" Text="{Binding StatusText}" Tone="{Binding Tone}" Glyph="{Binding Glyph}" VerticalAlignment="Center" HorizontalAlignment="Left" />
-                                    <TextBlock Grid.Column="3" Text="{Binding LagText}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip="{Binding LagText}" />
+                                    <TextBlock Grid.Column="3" Text="{Binding LagText, Converter={StaticResource StatusDisplay}}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip="{Binding LagText}" />
                                     <TextBlock Grid.Column="4" Text="{Binding QueueText}" FontSize="12" VerticalAlignment="Center" />
                                     <TextBlock Grid.Column="5" Text="{Binding LastSyncText}" FontSize="12" Foreground="{StaticResource BrushTextSecondary}" VerticalAlignment="Center" />
                                 </Grid>
@@ -125,6 +130,11 @@
                             <TextBlock x:Name="JobKind" Style="{StaticResource TextCaption}" Margin="0,4,0,0" />
                             <TextBlock x:Name="JobFacts" FontSize="13" Foreground="{StaticResource BrushText}" Margin="0,8,0,0" TextWrapping="Wrap" />
                             <TextBlock x:Name="JobDetail" FontSize="13" Foreground="{StaticResource BrushTextSecondary}" Margin="0,4,0,0" TextWrapping="Wrap" />
+                            <!-- 后台服务给出的完整状态文字：文件任务的「与主端一致」「落后 N 项」「等待业务低峰窗口」、
+                                 数据库任务的「切换排空中」「等待全量重新同步」等都在这里原文显示（表格里的延迟列是省略显示的） -->
+                            <TextBlock x:Name="JobStatus" Style="{StaticResource TextBody}" Margin="0,8,0,0" TextWrapping="Wrap" Visibility="Collapsed" />
+                            <!-- 状态文字需要解释时的几句说明（来历不明的文件、冲突文件夹、低峰窗口） -->
+                            <StackPanel x:Name="NotesList" />
 
                             <StackPanel x:Name="ErrorSection" Visibility="Collapsed" Margin="0,12,0,0">
                                 <DockPanel>

@@ -90,6 +90,12 @@ public sealed class PerItemBackoff
             return due ?? new List<string>();
         }
     }
+
+    /// <summary>当前全部待重试路径的快照。</summary>
+    public List<string> Paths()
+    {
+        lock (_lock) return _items.Keys.ToList();
+    }
 }
 
 /// <summary>

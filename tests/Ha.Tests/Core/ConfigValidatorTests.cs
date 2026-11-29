@@ -60,6 +60,48 @@ public class ConfigValidatorTests
         AssertSingle(c => c.Vip = new VipConfig { Ip = "fe80::1", PrefixLength = 129 }, "0~128");
     }
 
+    [Fact]
+    public void 见证确认次数_须在1到60_零与负值被拒()
+    {
+        // ENG2-12：≤0 会让「见证连续可达满 N 窗」的判定恒真——见证不可达也放行接管
+        AssertSingle(c => c.Heartbeat.WitnessConfirmCount = 0, "见证确认次数须在 1~60");
+        AssertSingle(c => c.Heartbeat.WitnessConfirmCount = -1, "见证确认次数须在 1~60");
+        AssertSingle(c => c.Heartbeat.WitnessConfirmCount = 61, "见证确认次数须在 1~60");
+        var ok = Valid();
+        ok.Heartbeat.WitnessConfirmCount = 1;
+        Assert.Empty(ConfigValidator.NormalizeAndValidate(ok).Errors);
+        var max = Valid();
+        max.Heartbeat.WitnessConfirmCount = 60;
+        Assert.Empty(ConfigValidator.NormalizeAndValidate(max).Errors);
+    }
+
+    [Fact]
+    public void 计划内切换排空预算_缺省30与60_预排空可为0_终排空至少5秒_上限1800()
+    {
+        var (normalized, errors) = ConfigValidator.NormalizeAndValidate(Valid());
+        Assert.Empty(errors);
+        Assert.Equal(30, normalized.Switchover.PreDrainBudgetSec); // 默认值与现状一致：预排空 30s
+        Assert.Equal(60, normalized.Switchover.DrainBudgetSec);     // 终排空 60s
+
+        var nullSection = Valid();
+        nullSection.Switchover = null!;
+        var (renormalized, nullErrors) = ConfigValidator.NormalizeAndValidate(nullSection);
+        Assert.Empty(nullErrors);
+        Assert.Equal(60, renormalized.Switchover.DrainBudgetSec);   // 子对象为 null：归一为缺省，不让引擎 NRE
+
+        var skip = Valid();
+        skip.Switchover.PreDrainBudgetSec = 0;                      // 0=跳过预排空
+        Assert.Empty(ConfigValidator.NormalizeAndValidate(skip).Errors);
+
+        AssertSingle(c => c.Switchover.PreDrainBudgetSec = -1, "预排空预算须在 0~1800");
+        AssertSingle(c => c.Switchover.PreDrainBudgetSec = 1801, "预排空预算须在 0~1800");
+        AssertSingle(c => c.Switchover.DrainBudgetSec = 4, "排空预算须在 5~1800");
+        AssertSingle(c => c.Switchover.DrainBudgetSec = 1801, "排空预算须在 5~1800");
+        var top = Valid();
+        top.Switchover.DrainBudgetSec = 1800;
+        Assert.Empty(ConfigValidator.NormalizeAndValidate(top).Errors);
+    }
+
     [Theory]
     [InlineData("999.1.1.1", "虚拟 IP 格式无效")]
     [InlineData("", "虚拟 IP 格式无效")]

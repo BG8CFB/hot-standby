@@ -92,7 +92,7 @@ public partial class SwitchStep : WizardPage
 
     private Task PickAsync()
     {
-        var dialog = new SelectNtServiceDialog(State.GuardedServices.Select(g => g.ServiceName)) { Owner = Window.GetWindow(this) };
+        var dialog = new SelectServiceDialog(State.GuardedServices.Select(g => g.ServiceName)) { Owner = Window.GetWindow(this) };
         if (dialog.ShowDialog() != true || dialog.Result is null) return Task.CompletedTask;
         // 对话框按选择顺序返回；已经在清单里的不重复加
         foreach (var name in dialog.Result)

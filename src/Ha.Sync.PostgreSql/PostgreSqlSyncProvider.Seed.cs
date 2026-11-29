@@ -145,9 +145,27 @@ public sealed partial class PostgreSqlSyncProvider
             };
             await FileCompat.WriteAllTextAsync(Path.Combine(seedDir, RestoreCmdFile), cmd.Serialize(), ct);
 
-            // 3) 逐文件推对端（命令文件最后推：目录树先就位，备侧不会消费半截种子）
+            // 3) 逐文件推对端。命令文件最后推：目录树先就位，备侧不会消费半截种子。重推前先删对端的旧命令文件——
+            //    目录是逐文件覆盖的，旧的若还在，推到一半断链时备侧会把「新旧混合」的目录当成完整种子消费。
+            //    推送中标记先于数据落位、命令文件落位之后才撤：备侧见到它就不清理种子目录（清理与推送并发同样会推出残缺种子）
             SetStatus(st, "Syncing", lag: "正在推送种子到备节点…");
-            await PushDirectoryAsync(transfer, seedDir, SeedDir(job.Id), RestoreCmdFile, ct);
+            var remoteSeedDir = SeedDir(job.Id);
+            try { await transfer.DeleteOnPeerAsync(Path.Combine(remoteSeedDir, RestoreCmdFile), ct); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { /* 删不掉旧命令文件：推送本身多半也会失败，按失败退避 */ }
+            var localPushing = Path.Combine(seedDir, PushingMarker);
+            await FileCompat.WriteAllTextAsync(localPushing, "", ct);
+            try
+            {
+                await transfer.MkdirOnPeerAsync(remoteSeedDir, ct);
+                await transfer.PushToPeerAsync(localPushing, PushingMarkerPath(job.Id), ct);
+                await PushDirectoryAsync(transfer, seedDir, remoteSeedDir, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { RestoreCmdFile, PushingMarker }, ct);
+                try { await transfer.DeleteOnPeerAsync(PushingMarkerPath(job.Id), ct); }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    EventSink.Warn($"任务 {job.Id} 撤销对端的推送中标记失败（{Trunc(Describe(ex), 120)}）：备侧两倍备份超时后会自行按残留处理");
+                }
+            }
+            finally { TryDeleteFileQuiet(localPushing); }
 
             // 推送成功即复位退避并落盘（引擎 reconcile 以 NodeStateStore 为准；备侧消费失败由其自身退避重试）
             lock (_lock) { st.SeedFailures = 0; st.SeedNote = null; }
@@ -217,12 +235,17 @@ public sealed partial class PostgreSqlSyncProvider
 
         await using var admin = await OpenLocal(s, ct);
 
-        // 2) 本机有备机连入：健康
-        if ((await GetReplicationRowsAsync(admin, ct)).Count > 0)
+        // 2) 本机有备机连入（state=streaming 的 walsender）：健康
+        if (await HasStreamingSenderAsync(admin, ct))
         {
             lock (_lock) { st.SeedFailures = 0; st.PeerStuckSeen = 0; }
             return new SeedPlan(false, true, "备节点流复制正常，无需全量种子");
         }
+
+        // 2.5) 对端已明确标记「需要全量种子」（pg_rewind 失败 / 重指后起不来，实例保持停止）：此时对端 PG 连不上是
+        //      必然的，按「未知」一轮轮等下去就是死路（只有人工把旧主重新拉起来变回可写才肯推）。见到标记即走种子路径
+        if (await StatOnPeerQuiet(transfer, AwaitReseedMarkerPath(jobId), ct) is not null)
+            return BackoffGate(st, new SeedPlan(true, false, "对端已标记需要全量种子（pg_rewind 失败或重指后未能启动），推送种子"));
 
         // 3) 对端实况
         var kind = await ProbePeerAsync(s, ct);
@@ -263,7 +286,12 @@ public sealed partial class PostgreSqlSyncProvider
         return plan;
     }
 
-    /// <summary>对端实例实况。PrimaryLike=可写实例（空库/旧主）；StuckStandby=恢复态但接收器没在流复制；抛出=连不上。</summary>
+    /// <summary>本机 pg_stat_replication 是否有 state=streaming 的备机连入。backup（本机 pg_basebackup 的 walsender）
+    /// 与 startup/catchup（还在建立连接/追赶）都不算：前者会把「正在做基础备份」当成「备机已在」，后者是卡住备库的瞬态。</summary>
+    private static async Task<bool> HasStreamingSenderAsync(PgAdminClient admin, CancellationToken ct) =>
+        (await GetReplicationRowsAsync(admin, ct)).Any(r => TryGet(r, "state").Equals("streaming", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>对端实例实况。PrimaryLike=可写实例（空库/旧主）；StuckStandby=恢复态但接收器没在 streaming；抛出=连不上。</summary>
     private async Task<PeerKind> ProbePeerAsync(PgJobSettings s, CancellationToken ct)
     {
         await using var peer = await OpenPeer(s, ct);
@@ -272,11 +300,10 @@ public sealed partial class PostgreSqlSyncProvider
             return PeerKind.PrimaryLike;
         var row = await peer.GetWalReceiverRowAsync(ct);
         var status = row is not null && row.TryGetValue("status", out var rs) ? rs : "";
-        // streaming=健康；startup/catchup=正在建立连接（主库刚重启、备库刚起），同样不动它；
-        // 接收器进程不在或已停止=备库停在某个旧位点追不上（分叉后的伪备库、认证被拒、WAL 已被回收）
-        return status.Length > 0 && !status.Equals("stopped", StringComparison.OrdinalIgnoreCase)
-            ? PeerKind.StreamingStandby
-            : PeerKind.StuckStandby;
+        // 只有「连上在收」（streaming / catchup）是健康。startup 是正在重试连接的卡住备库（槽被回收、口令错、
+        // pg_hba 拒绝）每 5s 重连时的一瞬：把它当健康会在这一瞬跳过种子，恢复变成概率事件——归入 StuckStandby 走两轮
+        // 防抖（主库刚重启、备库刚起的瞬态窗口两轮内自愈）。接收器进程不在或已停止同样是 StuckStandby
+        return PgReplicationLogic.IsReceiving(status) ? PeerKind.StreamingStandby : PeerKind.StuckStandby;
     }
 
     /// <summary>对端同路径命令文件是否还在（查询失败按「不在」处理，交给后面的对端实况探测定夺）。</summary>
@@ -324,16 +351,19 @@ public sealed partial class PostgreSqlSyncProvider
     /// <summary>路径所在盘的总容量字节（未知返回 null）。</summary>
     internal static long? DriveSizeBytes(string path) => DiskSpace(path).Total;
 
-    /// <summary>递归推送目录到对端同路径；excludeTop 顶层文件最后推（先建目录树，再落命令文件防半截消费）。</summary>
+    /// <summary>递归推送目录到对端同路径；excludeTop 里的顶层文件（命令文件）最后推（先建目录树，再落命令文件防半截消费），
+    /// skip 里的顶层文件（已单独推过的推送中标记）不再推。</summary>
     private static async Task PushDirectoryAsync(ISyncTransfer t, string srcDir, string remoteDir,
-        string excludeTop, CancellationToken ct)
+        HashSet<string> excludeTop, CancellationToken ct)
     {
         await t.MkdirOnPeerAsync(remoteDir, ct);
         var last = new List<string>();
         foreach (var f in Directory.GetFiles(srcDir))
         {
-            if (Path.GetFileName(f).Equals(excludeTop, StringComparison.OrdinalIgnoreCase)) { last.Add(f); continue; }
-            await t.PushToPeerAsync(f, Path.Combine(remoteDir, Path.GetFileName(f)), ct);
+            var name = Path.GetFileName(f);
+            if (name.Equals(PushingMarker, StringComparison.OrdinalIgnoreCase)) continue;
+            if (excludeTop.Contains(name)) { last.Add(f); continue; }
+            await t.PushToPeerAsync(f, Path.Combine(remoteDir, name), ct);
         }
         foreach (var d in Directory.GetDirectories(srcDir))
             await PushDirectoryAsync(t, d, Path.Combine(remoteDir, Path.GetFileName(d)), excludeTop, ct);

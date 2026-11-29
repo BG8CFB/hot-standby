@@ -64,7 +64,7 @@ public sealed class SqlServerRegressValidation2Tests : SqlServerEnvBase
     }
 
     [Fact]
-    public void ForeignLogBackupsQuery_OnlyCountsBackupsAfterOurLatestOne_AndEscapesLikeWildcards()
+    public void ForeignLogBackupsQuery_OnlyCountsBackupsAfterOurLatestOne()
     {
         var sql = SqlServerSyncProvider.BuildForeignLogBackupsSql("app_db", @"D:\bak_100%\x", 24);
 
@@ -72,8 +72,123 @@ public sealed class SqlServerRegressValidation2Tests : SqlServerEnvBase
         Assert.Contains("bs.type = 'L'", sql);
         Assert.Contains("bs.is_copy_only = 0", sql);
         Assert.Contains("MAX(bs.backup_finish_date)", sql); // 以本模块最近一次日志备份为界
-        Assert.Contains(@"D:\bak[_]100[%]\x\%", sql);        // _ % [ 转义；末尾的 % 是通配符，不能被转义
         Assert.Contains("DATEADD(hour, -24, GETDATE())", sql);
+        Assert.Equal(2, System.Text.RegularExpressions.Regex.Matches(sql, @"ESCAPE '!'").Count); // 两处 LIKE（认自己的 / 排除自己的）用同一个转义符
+    }
+
+    [Theory]
+    [InlineData(@"D:\bak_100%\x")]        // 路径里允许出现与通配符同形的 _ % [
+    [InlineData(@"D:\HotHA")]
+    [InlineData(@"\\nas\share!x[y]_z")]   // UNC + 转义符本身出现在路径里
+    [InlineData(@"D:/bak/")]              // 正斜杠与尾分隔符：产品拼设备名时不规范化
+    public void ForeignLogBackupsQuery_PrefixPattern_MatchesOwnBackupsUnderAnyTaskDirectory_AndNothingElse(string root)
+    {
+        // 模式与转义符从生成的 SQL 里取，按 SQL Server LIKE 语义求值：只比对字符串看不出「末尾的 % 是不是通配符」
+        var sql = SqlServerSyncProvider.BuildForeignLogBackupsSql("app_db", root, 24);
+        var like = System.Text.RegularExpressions.Regex.Match(sql, @"LIKE N?'((?:[^']|'')*)'\s+ESCAPE\s+'(?<esc>[^'])'");
+        Assert.True(like.Success, sql);
+        var pattern = like.Groups[1].Value.Replace("''", "'");
+        var escape = like.Groups["esc"].Value[0];
+
+        // 备份设备名 = 产品拼任务目录的同一规则（Path.Combine(BackupDir, 任务目录名, 文件名)）
+        var ownFile = Path.Combine(BackupLayout.TaskDir(root, "app_db", "6ad336719b06"), "log_20261128_010203004.trn");
+        Assert.True(ownFile.StartsWith(root.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase), ownFile);
+
+        foreach (var device in new[] { ownFile, ownFile.ToUpperInvariant(), Path.ChangeExtension(ownFile, ".bak"), Path.Combine(root, "log_20261128_010203004.trn") })
+            Assert.True(FakeSqlLike.Matches(device, pattern, escape), "本模块备份目录下的文件必须被认出来：" + device + " ｜ 模式 " + pattern);
+        // 模式是备份根目录的前缀：根目录之外（名字前缀相似的兄弟目录、别的盘）一律不匹配
+        var siblingRoot = root.TrimEnd('\\', '/') + "2";
+        foreach (var device in new[] { Path.Combine(siblingRoot, "app_db-6ad336719b06", "log_20261128_010203004.trn"), @"E:\bak_100%\x\app_db-6ad336719b06\log_20261128_010203004.trn" })
+            Assert.False(FakeSqlLike.Matches(device, pattern, escape), "不得匹配：" + device + " ｜ 模式 " + pattern);
+
+        // 针对含通配符同形字符的根：_ % [ ! 都必须是字面量，转义符不能是路径分隔符 \
+        var tricky = SqlServerSyncProvider.BuildForeignLogBackupsSql("app_db", @"D:\bak_100%\x", 24);
+        var trickyLike = System.Text.RegularExpressions.Regex.Match(tricky, @"LIKE N?'((?:[^']|'')*)'\s+ESCAPE\s+'(?<esc>[^'])'");
+        var trickyPattern = trickyLike.Groups[1].Value.Replace("''", "'");
+        var trickyEscape = trickyLike.Groups["esc"].Value[0];
+        Assert.NotEqual('\\', trickyEscape);
+        foreach (var device in new[]
+                 {
+                     @"D:\bak_100%\x\app_db-6ad336719b06\log_20261128_010203004.trn",
+                     @"d:\bak_100%\x\其它任务\log_1.trn",
+                 })
+            Assert.True(FakeSqlLike.Matches(device, trickyPattern, trickyEscape), "本模块自己的备份必须被认出来：" + device + " ｜ 模式 " + trickyPattern);
+        foreach (var device in new[]
+                 {
+                     @"D:\bak_100%\x2\app_db-6ad336719b06\log_20261128_010203004.trn", // 兄弟目录（前缀相似的另一个目录）
+                     @"D:\bakX100%\x\app_db-6ad336719b06\log_20261128_010203004.trn", // _ 不是通配符
+                     @"D:\bak100%\x\app_db-6ad336719b06\log_20261128_010203004.trn",   // % 不是通配符
+                     @"D:\ba[k]_100%\x\app_db-6ad336719b06\log_20261128_010203004.trn", // [ 是字面量，不是字符类
+                     @"D:\ba!_100%\x\app_db-6ad336719b06\log_20261128_010203004.trn", // ! 不是转义符以外的任何东西
+                     @"E:\bak_100%\x\app_db-6ad336719b06\log_20261128_010203004.trn",
+                 })
+            Assert.False(FakeSqlLike.Matches(device, trickyPattern, trickyEscape), "不得匹配：" + device + " ｜ 模式 " + trickyPattern);
+    }
+
+    [Theory]
+    [InlineData("]", "[]]", true)]          // ] 紧跟 [ 是类内首成员：含 ] 的字符类
+    [InlineData("x", "[]]", false)]
+    [InlineData("a", "[^]]", true)]         // 取反类同样把首 ] 当成员：非 ] 字符
+    [InlineData("]", "[^]]", false)]
+    [InlineData("[]", "[]", true)]          // 未闭合（串尾没有第二个 ]）：[ 与 ] 各自按字面量，不随类吞掉
+    [InlineData("[", "[]", false)]          // 单个 [ 只满足一半：字面量 [] 需要两个字符
+    [InlineData("a", "[]", false)]
+    [InlineData("[^]", "[^]", true)]        // 未闭合的 [ 后，^ 与 ] 回到普通字符
+    [InlineData("a", "[^]", false)]
+    [InlineData("[", "[[]", true)]          // [ 作为类内首成员
+    [InlineData("a", "[a-z]", true)]
+    [InlineData("m", "[a-z]", true)]
+    [InlineData("7", "[a-z]", false)]
+    public void FakeSqlLike_CharClassFirstBracketAndUnclosedFollowSqlServerSemantics(string input, string pattern, bool expected) =>
+        Assert.Equal(expected, FakeSqlLike.Matches(input, pattern, '!'));
+
+    [Fact]
+    public async Task OwnLogBackups_AreNeverReportedAsForeign_SoValidationKeepsPassingAfterServiceRestart()
+    {
+        // 服务重启 / 热重载后引擎对主侧任务重新 ValidateSettings：本模块自己近 24h 的日志备份若被当成「外部备份」，任务就再也起不来
+        var a = Node("A");
+        StandardPeer();
+        var job = a.Job(configure: j => j.Settings[SettingsKeys.LogBackupIntervalSec] = "1");
+        Assert.Null(await Provider.InitialSyncAsync(job, NodeRole.Primary, CancellationToken.None));
+        await Provider.StartAsync(job, NodeRole.Primary, CancellationToken.None);
+        Assert.True(await UntilAsync(() => a.Db.LogBackupHistory.Count >= 3), "主循环没有做日志备份");
+        await Provider.StopAsync(job);
+
+        var error = Provider.ValidateSettings(a.Job(), onPrimary: true);
+
+        Assert.Null(error);
+    }
+
+    [Fact]
+    public async Task ForeignLogBackups_OnlyThoseAfterOurLatestOneAreReported_AndCopyOnlyIsIgnored()
+    {
+        var a = Node("A");
+        StandardPeer();
+        var job = a.Job(configure: j => j.Settings[SettingsKeys.LogBackupIntervalSec] = "1");
+        Assert.Null(await Provider.InitialSyncAsync(job, NodeRole.Primary, CancellationToken.None));
+        await Provider.StartAsync(job, NodeRole.Primary, CancellationToken.None);
+        Assert.True(await UntilAsync(() => a.Db.LogBackupHistory.Count >= 3));
+        await Provider.StopAsync(job);
+        void History(string device, DateTime finishUtc, bool copyOnly = false)
+        {
+            lock (a.Db.HistoryLock)
+                a.Db.LogBackupHistory.Add(new FakeLogBackupHistory("appdb", device, finishUtc) { CopyOnly = copyOnly, UserName = "SA" });
+        }
+
+        History(@"D:\other\appdb_old.trn", DateTime.UtcNow.AddMinutes(-30)); // 早于本模块最近一次备份：已被之后的日志链接管
+        Assert.Null(Provider.ValidateSettings(a.Job(), onPrimary: true));
+        History(@"D:\other\appdb_copyonly.trn", DateTime.UtcNow, copyOnly: true); // COPY_ONLY 不截断日志链
+        Assert.Null(Provider.ValidateSettings(a.Job(), onPrimary: true));
+
+        History(@"D:\other\appdb.trn", DateTime.UtcNow); // 别的日志备份作业，晚于本模块最近一次备份
+        var error = Provider.ValidateSettings(a.Job(), onPrimary: true);
+
+        Assert.Contains("不由本模块产生的日志备份", error);
+        Assert.Contains("由 SA 备份到 D:\\other\\appdb.trn", error);
+        Assert.DoesNotContain("appdb_old", error);
+        Assert.DoesNotContain("appdb_copyonly", error);
+        Assert.Contains("COPY_ONLY", error);
+        Assert.DoesNotContain(a.TaskDir(), error); // 本模块自己的备份不在名单里
     }
 
     [Fact]

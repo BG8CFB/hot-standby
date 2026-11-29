@@ -16,14 +16,18 @@ namespace Ha.Sync.PostgreSql;
 /// CatchUp：备库回放位点 ≥ 本轮开始时主库写位点，且已回放全部已接收 WAL 即追平（持续有写入的库也能追平）；
 ///       对端不可达（故障接管场景）时回退本机 received vs replay 收敛判定。
 /// Promote：pg_is_in_recovery()=false 直接成功（幂等）；PG12+ SELECT pg_promote(wait := true) 并核对返回值与恢复态，10/11 pg_ctl promote。
-/// Demote：pg_rewind 指向新主（要求 wal_log_hints=on 或 initdb checksums；失败=标记 InitialSyncDone=false 等重种子）
-///       → 还原本机配置文件 → 重建 standby 标识 + primary_conninfo + primary_slot_name → 启动并确认进入恢复态。
+/// Demote：pg_rewind 指向新主（要求 wal_log_hints=on 或 initdb checksums；失败=标记 InitialSyncDone=false、实例保持停止、
+///       在种子目录留「等待全量种子」标记等主侧推送）→ 还原本机配置文件 → 重建 standby 标识 + primary_conninfo +
+///       primary_slot_name → 启动并确认「恢复态 ∧ 接收器 streaming」才算持有完整副本。pg_rewind 成功之前失败一律回撤就绪：
+///       此时的本机仍是带着接管窗口写入的旧主，不得被判成可接管。
+/// 主库不变量：主角色下实例必须可写——default_transaction_read_only=on 而并非计划内切换冻结（解除冻结失败、冻结后服务
+///       被杀）由监视循环自动撤销并告警。备角色不变量：实例只读（default_transaction_read_only=on），升主时撤销。
 /// 安全约束：密码只进连接串与 PGPASSWORD 环境变量，绝不写入日志/状态/异常消息。
 /// 文件布局：本文件（状态/路径/设置/校验/对端探测）、.Seed（主侧种子）、.Standby（备侧恢复）、.Role（升主/降级/追平/滞后门控）、
 ///       .Monitor（监视循环）、.Switchover（计划内切换钩子）。
 /// </summary>
 public sealed partial class PostgreSqlSyncProvider : ISyncProvider, Ha.Core.Contracts.IPeerReplicaProbe,
-    Ha.Core.Contracts.IReplicaLagProbe, Ha.Core.Contracts.IPlannedSwitchoverHook
+    Ha.Core.Contracts.IReplicaLagProbe, Ha.Core.Contracts.IPlannedSwitchoverHook, Ha.Core.Contracts.IStandbySafeState
 {
     public string Id => "postgresql";
     public string DisplayName => "PostgreSQL 数据同步";
@@ -32,8 +36,18 @@ public sealed partial class PostgreSqlSyncProvider : ISyncProvider, Ha.Core.Cont
     /// <summary>种子目录里的恢复命令文件：主侧最后推送，备侧见到即执行数据目录恢复。</summary>
     internal const string RestoreCmdFile = "hotha-restore.json";
 
-    /// <summary>data 目录内的标记：种子已拷入并配置完毕（恢复流程中断后重入时据此跳过拷贝阶段）。</summary>
+    /// <summary>data 目录内的标记：种子已拷入并配置完毕（恢复流程中断后重入时据此跳过拷贝阶段）。
+    /// 内容是所用种子的生成时刻（Ticks）：与命令文件的 CreatedUtc 不一致说明主侧重推了新种子，拷贝阶段要重做。</summary>
     internal const string SeedAppliedMarker = "hotha-seed-applied";
+
+    /// <summary>备侧的「等待全量种子」标记文件名：本机需要整份基础备份、且实例停着连不上（pg_rewind 失败 /
+    /// 重指后起不来 / 恢复的终止型失败）。主侧 PlanSeedAsync 见到它即走种子路径——此时探测对端 PG 必然是「连不上」，
+    /// 按未知处理会让旧主永远等不到种子。恢复成功 / 降级重指成功时清除。</summary>
+    internal const string AwaitReseedMarker = "hotha-await-reseed";
+
+    /// <summary>主侧推送中的标记：推送开始时先落位、命令文件落位之后撤销。备侧见到它就不清理种子目录——
+    /// 备侧清理与新一次推送并发会推出一份「残缺数据 + 命令文件」的目录。</summary>
+    internal const string PushingMarker = "hotha-pushing";
 
     // ---- 等待类常量：生产值；测试基类临时收紧、Dispose 还原 ----
 
@@ -98,6 +112,13 @@ public sealed partial class PostgreSqlSyncProvider : ISyncProvider, Ha.Core.Cont
         public DateTime? LastStreamingSeenUtc;
         /// <summary>计划内切换：本机写入已冻结（default_transaction_read_only=on）。</summary>
         public bool Frozen;
+        /// <summary>降级在 pg_rewind 成功之前失败（停库超时、data 目录解析不出等）：本机仍是旧主但已是备角色，
+        /// 以备角色启动时重试降级（rewind 比全量重种子便宜得多），而不是退化成等种子。rewind 本身失败不设它。</summary>
+        public bool RejoinPending;
+        /// <summary>主侧：最近一次「主库非冻结只读 → 恢复可写」自愈尝试的时刻（限频）。</summary>
+        public DateTime LastReadOnlyHealUtc = DateTime.MinValue;
+        /// <summary>备侧：主侧的推送中标记被连续观察到的起点（超过基础备份超时的两倍仍在本机仍在推，视为中断的残留）。</summary>
+        public DateTime? PushingSinceUtc;
         /// <summary>限频：对端探测失败告警 / 复制槽保留 WAL 告警 / 复制槽检查异常。</summary>
         public DateTime LastPeerWarnUtc = DateTime.MinValue;
         public DateTime LastSlotWarnUtc = DateTime.MinValue;
@@ -115,8 +136,10 @@ public sealed partial class PostgreSqlSyncProvider : ISyncProvider, Ha.Core.Cont
             return _states.TryGetValue(jobId, out var st) ? Clone(st.Status) : new SyncJobStatus { JobId = jobId };
     }
 
-    /// <summary>接管前置校验：PG 的 InitialSyncDone 是本节点视角（备侧种子恢复完成且流复制已建立/主侧种子推送完成均置位；
-    /// pg_rewind 后启动失败、种子恢复未确认时回置 false 等重种子）——备角色下标记为 true 即本机持有完整副本，可直接判据。</summary>
+    /// <summary>接管前置校验：PG 的 InitialSyncDone 是本节点视角，置位的来源只有「本机观测到自己是恢复态且接收器
+    /// streaming」（种子恢复成功 / pg_rewind 重指后建立流复制 / 监视循环对预置流备的追认）或主侧推送完成；
+    /// 降级在 rewind 成功前失败、重指后未建立流复制、种子恢复未确认时回置 false——备角色下标记为 true 即本机持有
+    /// 完整副本，可直接判据。</summary>
     public string? ReplicaReady(SyncJobDefinition job)
     {
         var st = StateFor(job.Id);
@@ -206,6 +229,53 @@ public sealed partial class PostgreSqlSyncProvider : ISyncProvider, Ha.Core.Cont
 
     /// <summary>人工「完全镜像」的请求标记：种子送达对端前服务重启也不丢请求。</summary>
     internal static string ResyncMarkerPath(string jobId) => Path.Combine(ConfigRoot, "pg-resync-" + jobId + ".pending");
+
+    /// <summary>「等待全量种子」标记：与种子目录并列（`pg-seed\<job>.await-reseed`），不放进种子目录——终止型失败会
+    /// 整个删掉种子目录再留标记，放在里面就得重建目录；恢复成功删种子目录后另行删除它。主侧用同一路径经传输通道探测对端。</summary>
+    internal static string AwaitReseedMarkerPath(string jobId) => Path.Combine(ConfigRoot, "pg-seed", jobId + ".await-reseed");
+
+    /// <summary>种子目录里的推送中标记路径。</summary>
+    private static string PushingMarkerPath(string jobId) => Path.Combine(SeedDir(jobId), PushingMarker);
+
+    /// <summary>写「等待全量种子」标记（尽力而为：写不进去只是主侧要按对端实况探测）。</summary>
+    private static void MarkAwaitingReseed(string jobId)
+    {
+        try
+        {
+            var path = AwaitReseedMarkerPath(jobId);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, DateTime.UtcNow.ToString("o"));
+        }
+        catch { /* 写不进去：主侧按对端实况探测，实例停着时只能等人工把实例拉起来 */ }
+    }
+
+    /// <summary>「等待全量种子」标记的孤儿清理窗：与 MySQL 的 hold/force 标记同一口径（7 天）。</summary>
+    internal static readonly TimeSpan StaleArtifactAge = TimeSpan.FromDays(7);
+
+    /// <summary>pg-seed 根目录下超过 maxAge 的「等待全量种子」标记按孤儿清掉：节点经人工处置直接以主角色运行
+    /// （或任务已删除）后标记永久残留，新主下次 reconcile 见标记会多推一次本可避免的全量种子。重试期间标记
+    /// 不断被重写（每次终止型失败都会重新落），不会被误判。返回删除数。</summary>
+    internal static int SweepStaleAwaitReseedMarkers(string dir, TimeSpan maxAge, DateTime? nowUtc = null)
+    {
+        var deleted = 0;
+        try
+        {
+            if (!Directory.Exists(dir)) return 0;
+            var now = nowUtc ?? DateTime.UtcNow;
+            foreach (var f in Directory.EnumerateFiles(dir, "*.await-reseed"))
+            {
+                try
+                {
+                    if (now - File.GetLastWriteTimeUtc(f) < maxAge) continue;
+                    File.Delete(f);
+                    deleted++;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* 单个删不掉：下次再清 */ }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* 目录不可读：下次再清 */ }
+        return deleted;
+    }
 
     // ---- 设置解析与连接 ----
 

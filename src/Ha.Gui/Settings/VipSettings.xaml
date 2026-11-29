@@ -1,0 +1,92 @@
+<settings:SettingsForm x:Class="Ha.Gui.Settings.VipSettings"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:Ha.Gui.Controls"
+             xmlns:dlg="clr-namespace:Ha.Gui.Dialogs"
+             xmlns:settings="clr-namespace:Ha.Gui.Settings">
+    <!-- 设置 ▸ 虚拟 IP：对外服务地址、绑定网卡与冗余 -->
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Styles.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Icons.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Dialogs/DialogResources.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </UserControl.Resources>
+
+    <StackPanel>
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="150" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="虚拟 IP 地址" Style="{StaticResource FieldLabel}" />
+                <TextBox x:Name="TbVip" Style="{StaticResource InputBox}" MaxLength="64" />
+                <ctl:ValidationHint x:Name="VipHint" Target="{Binding ElementName=TbVip}" />
+                <TextBlock Style="{StaticResource FieldHint}" Text="客户端访问这个地址。主机故障时它会自动漂移到另一台，客户端不用改配置。" />
+            </StackPanel>
+            <StackPanel Grid.Column="2">
+                <TextBlock Text="子网前缀" Style="{StaticResource FieldLabel}" />
+                <dlg:NumberBox x:Name="NumPrefix" Min="8" Max="32" Step="1" Unit="位" />
+                <ctl:ValidationHint x:Name="PrefixHint" Target="{Binding ElementName=NumPrefix}" />
+            </StackPanel>
+        </Grid>
+        <Grid Margin="0,12,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="绑定网卡" Style="{StaticResource FieldLabel}" />
+                <ComboBox x:Name="CbAdapter" Style="{StaticResource ComboIn}" />
+                <ctl:ValidationHint x:Name="AdapterHint" Target="{Binding ElementName=CbAdapter}" />
+                <TextBlock Style="{StaticResource FieldHint}" Text="虚拟 IP 加在这块网卡上。「自动选择」= 与心跳地址同网段的那块。" />
+            </StackPanel>
+            <StackPanel Grid.Column="2">
+                <TextBlock Text="备用网卡" Style="{StaticResource FieldLabel}" />
+                <ComboBox x:Name="CbFailover" Style="{StaticResource ComboIn}" />
+                <ctl:ValidationHint x:Name="FailoverHint" Target="{Binding ElementName=CbFailover}" />
+                <TextBlock Style="{StaticResource FieldHint}" Text="绑定网卡出故障时改挂到这块网卡上；要与虚拟 IP 同网段且使用固定地址。" />
+            </StackPanel>
+        </Grid>
+        <Grid Margin="0,12,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="320" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="网卡故障确认时间" Style="{StaticResource FieldLabel}" />
+                <dlg:NumberBox x:Name="NumNicDelay" Min="0" Max="600000" Step="500" Unit="毫秒" />
+                <ctl:ValidationHint x:Name="NicDelayHint" Target="{Binding ElementName=NumNicDelay}" />
+            </StackPanel>
+            <TextBlock Grid.Column="2" Style="{StaticResource FieldHint}" Margin="0,22,0,0" VerticalAlignment="Top"
+                       Text="网卡断开持续这么久才认定真的出了故障（驱动重置、网卡重启的瞬间断开不算）。0 表示立即确认。" />
+        </Grid>
+        <Expander Style="{StaticResource Fold}" Header="高级" Margin="0,12,0,0">
+            <StackPanel Margin="0,8,0,0">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="320" />
+                        <ColumnDefinition Width="12" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel>
+                        <TextBlock Text="免费 ARP 广播次数" Style="{StaticResource FieldLabel}" />
+                        <dlg:NumberBox x:Name="NumArp" Min="1" Max="20" Step="1" Unit="次" />
+                        <ctl:ValidationHint x:Name="ArpHint" Target="{Binding ElementName=NumArp}" />
+                    </StackPanel>
+                    <TextBlock Grid.Column="2" Style="{StaticResource FieldHint}" Margin="0,22,0,0" VerticalAlignment="Top"
+                               Text="虚拟 IP 漂移后，向网络广播新位置的次数。通常不用改。" />
+                </Grid>
+            </StackPanel>
+        </Expander>
+        <Border Style="{StaticResource InfoBar}" Margin="0,16,0,0">
+            <TextBlock TextWrapping="Wrap" Text="应用后集群引擎会重新加载，虚拟 IP 会短暂中断（几秒）。两台服务器使用同一个虚拟 IP，对端加入时自动继承。" />
+        </Border>
+    </StackPanel>
+</settings:SettingsForm>

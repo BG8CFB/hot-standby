@@ -181,30 +181,17 @@ public sealed partial class ClusterEngine
         var witnessConfigured = hb.WitnessAddress is not null || (hb.WitnessAddresses?.Count ?? 0) > 0;
         bool? witness = null;
         if (witnessConfigured)
-        {
-            // 多见证：主见证 + 附加列表逐一探测，任一可达 = 有仲裁
-            witness = hb.WitnessAddress is not null && await PingOnceAsync(hb.WitnessAddress, true, ct).ConfigureAwait(false);
-            if (witness != true)
-            {
-                foreach (var extra in hb.WitnessAddresses ?? new List<string>())
-                {
-                    if (await PingOnceAsync(extra, true, ct).ConfigureAwait(false))
-                    {
-                        witness = true;
-                        break;
-                    }
-                }
-            }
-        }
+            witness = await ProbeWitnessOnceAsync(ct).ConfigureAwait(false);
 
         bool? peerHost = null;
         bool? agentAlive = null;
         bool peerIsLocal;
-        bool standby;
+        bool standby, isolated;
         lock (_stateLock)
         {
             peerIsLocal = _peerIsLocalAddress;
             standby = _role == NodeRole.Standby;
+            isolated = _obs.Isolated;
         }
         // 有测试注入时一律走注入（否则对端是环回的单机拓扑里无法演练探测结论）；没有注入且对端就是本机才豁免
         var exempt = peerIsLocal && _peerAgentProbeOverride is null && _pingOverride is null;
@@ -216,10 +203,11 @@ public sealed partial class ClusterEngine
         }
         else
         {
-            // 对端主机 / Agent 的可达性只用于备机的接管仲裁（见证分支要「对端 IP 不通」、弱仲裁两者都要、
-            // 心跳超时即切换只要 Agent 端口）；主机在隔离期间只看见证
-            var needPing = standby && !hb.FailOnHeartbeatOnly;
-            var needAgent = standby && (hb.FailOnHeartbeatOnly || !witnessConfigured);
+            // 对端主机 / Agent 的可达性用于备机的接管仲裁（见证分支要「对端 IP 不通」、弱仲裁两者都要、
+            // 心跳超时即切换只要 Agent 端口），以及隔离中的主机恢复服务前的同一套仲裁
+            var arbitrate = standby || isolated;
+            var needPing = arbitrate && !hb.FailOnHeartbeatOnly;
+            var needAgent = arbitrate && (hb.FailOnHeartbeatOnly || !witnessConfigured);
             var pingTask = needPing ? PingOnceAsync(cfg.Peer.PeerAddress, false, ct) : null;
             var agentTask = needAgent ? PeerAgentAliveAsync(ct) : null;
             if (pingTask is not null) peerHost = await pingTask.ConfigureAwait(false);
@@ -231,7 +219,19 @@ public sealed partial class ClusterEngine
             : witnessConfigured
                 ? peerHost != true
                 : peerHost != true && agentAlive != true;
-        _obs.RecordProbeRound(witness, peerHost, agentAlive, down, DateTime.UtcNow);
+        _obs.RecordProbeRound(witness, peerHost, agentAlive, down, NowUtc);
+    }
+
+    /// <summary>见证探测一轮：多见证——主见证 + 附加列表逐一探测，任一可达 = 有仲裁。</summary>
+    private async Task<bool> ProbeWitnessOnceAsync(CancellationToken ct)
+    {
+        var hb = _cfg.Heartbeat;
+        if (hb.WitnessAddress is not null && await PingOnceAsync(hb.WitnessAddress, true, ct).ConfigureAwait(false)) return true;
+        foreach (var extra in hb.WitnessAddresses ?? new List<string>())
+        {
+            if (await PingOnceAsync(extra, true, ct).ConfigureAwait(false)) return true;
+        }
+        return false;
     }
 
     /// <summary>协商期用：对端主机是否活着（ping 通，或 Agent 端口有应答）。</summary>
@@ -295,10 +295,12 @@ public sealed partial class ClusterEngine
     /// <summary>
     /// 启动协商 v2（实测教训：旧主 PreferPrimary=true 复活时直接抢主，把已接管的新主打回备机 = 数据回退灾难）。
     /// 优先级：
-    ///   1) 双方在线且对端已是主 → 我做备（在任者优先，不看 PreferPrimary / 名字序 / 本机代次）
+    ///   1) 双方在线且对端已是主（或对端正在升主的切换会话里）→ 我做备（在任者优先，不看 PreferPrimary / 名字序 / 本机代次）
     ///   2) 双方在线且对端非主 → 按互斥配置决定（PreferPrimary）
-    ///   3) 对端不在线 → PreferPrimary 的一方单机起；但若对端主机本身可达（Agent 没起来），不以可能陈旧的数据升主，
-    ///      以备待命——对端心跳到了按在任者优先，对端主机真死了由接管仲裁决定
+    ///   3) 对端不在线 → PreferPrimary 的一方单机起，但须见证可达（配了见证时；无仲裁不升主——与接管仲裁同一口径：
+    ///      旧主重启时网卡未就绪、专用心跳链路单通都会让对端主机「探活不通」，而现任主正在对外服务）；
+    ///      若对端主机本身可达（Agent 没起来），不以可能陈旧的数据升主，以备待命——对端心跳到了按在任者优先，
+    ///      对端主机真死了由接管仲裁决定
     /// 结论作为「首个意图」交给执行器并等它落定，之后主循环才开始 R2～R10 的判定。
     /// </summary>
     private async Task NegotiateAsync(CancellationToken ct)
@@ -307,15 +309,16 @@ public sealed partial class ClusterEngine
         // 启动协商的角色决出也计入归因（本机经协商成为主 / 备——区别于故障切换 / 人工指令）
         lock (_stateLock) _lastFailoverReason = FailoverReason.StartupNegotiation;
         _log.Info($"启动协商：等待对端心跳以决出角色（最多 {NegotiationWindowMs / 1000}s）");
-        var deadline = DateTime.UtcNow + TimeSpan.FromMilliseconds(NegotiationWindowMs);
+        var deadline = NowUtc + TimeSpan.FromMilliseconds(NegotiationWindowMs);
         NodeRole lastPeerRole = NodeRole.Unknown;
+        var peerInSession = false;
         var sawPeer = false;
         var decided = false;
         Task<bool>? hostProbe = null;
         while (!decided)
         {
             if (ct.IsCancellationRequested) return;
-            var now = DateTime.UtcNow;
+            var now = NowUtc;
             if (now >= deadline) break;
             lock (_stateLock)
             {
@@ -323,6 +326,7 @@ public sealed partial class ClusterEngine
                 {
                     sawPeer = true;
                     lastPeerRole = _obs.LastPeerRole;
+                    peerInSession = RolePlanner.PeerInSession(_obs.LastPeerTransition, TransitionKind.SwitchoverIn);
                     // 观察两个心跳周期再决策（角色字段需要新鲜样本，避免首包旧值）
                     if (now - _obs.PeerFirstSeenUtc > TimeSpan.FromSeconds(2)) decided = true;
                 }
@@ -338,9 +342,12 @@ public sealed partial class ClusterEngine
         TransitionRequest intent;
         if (sawPeer)
         {
-            // 在任者判定：对端 Role=Primary 即让位（VipHeld 仅作旁证——绑定可能因网段 / 权限失败，不代表对端不是主）
+            // 在任者判定：对端 Role=Primary 即让位（VipHeld 仅作旁证——绑定可能因网段 / 权限失败，不代表对端不是主）。
+            // 对端正在升主的会话里（本机上次让出后进程重启、交接等待已随内存丢失）：同样让位，不与它的升主撞成双主
             if (lastPeerRole == NodeRole.Primary)
                 intent = StandbyIntent("启动协商：对端已是主节点（在任者优先），本机以备节点回归");
+            else if (peerInSession)
+                intent = StandbyIntent("启动协商：对端正在升主的切换会话内（在任者优先），本机以备节点回归");
             else if (DecidePrimary(cfg.Self.Name, cfg.PreferPrimary, cfg.Peer.Name))
                 intent = StartupPromoteIntent("启动协商：按优先级当选");
             else
@@ -352,7 +359,11 @@ public sealed partial class ClusterEngine
             try { hostAlive = await (hostProbe ?? ProbePeerHostAliveAsync(ct)).ConfigureAwait(false); }
             catch (OperationCanceledException) { return; }
             catch { hostAlive = false; }
-            if (cfg.PreferPrimary && !hostAlive)
+            if (cfg.PreferPrimary && !hostAlive && !await StartupWitnessReachableAsync(ct).ConfigureAwait(false))
+            {
+                intent = StandbyIntent("对端不在线但见证不可达——无仲裁，不以可能陈旧的数据升主（见证恢复且对端主机确不可达时由接管仲裁升主）");
+            }
+            else if (cfg.PreferPrimary && !hostAlive)
                 intent = StartupPromoteIntent("对端不在线，单机模式成为主节点");
             else if (cfg.PreferPrimary)
                 intent = StandbyIntent("对端主机可达但其 HotHA 无心跳：不以可能陈旧的数据升主，待命等待对端心跳");
@@ -361,6 +372,28 @@ public sealed partial class ClusterEngine
         }
         _log.Info($"协商结论：{intent.Reason}");
         await SubmitIntentAsync(intent).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 启动单机升主前的见证仲裁：配了见证（且不是「心跳超时即切换」模式）时要求见证连续满确认数的探测可达；
+    /// 一次探测的丢包不算不可达，连续失败才判无仲裁。没配见证 / 心跳超时即切换模式时不设此门（沿用弱仲裁的既有口径）。
+    /// </summary>
+    private async Task<bool> StartupWitnessReachableAsync(CancellationToken ct)
+    {
+        var hb = _cfg.Heartbeat;
+        var witnessConfigured = hb.WitnessAddress is not null || (hb.WitnessAddresses?.Count ?? 0) > 0;
+        if (!witnessConfigured || hb.FailOnHeartbeatOnly) return true;
+        var confirm = Math.Max(1, hb.WitnessConfirmCount);
+        for (var i = 0; i < confirm; i++)
+        {
+            bool reachable;
+            try { reachable = await ProbeWitnessOnceAsync(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { throw; }
+            catch { reachable = false; }
+            if (!reachable) return false;
+        }
+        _log.Info($"启动单机升主：见证连续 {confirm} 次可达，有仲裁");
+        return true;
     }
 
     private static TransitionRequest StandbyIntent(string reason) => new()
@@ -384,18 +417,29 @@ public sealed partial class ClusterEngine
         Automatic = true,
     };
 
-    /// <summary>把协商结论交给执行器并等它落定（取消时随之结束）。</summary>
+    /// <summary>把协商结论交给执行器并等它落定（取消时随之结束）。执行器被别的变更占着（协商窗内到达的配置应用）
+    /// 时等它做完再提交：协商结论一旦丢弃，引擎就永远停在 Unknown、所有角色操作都被拒。</summary>
     private async Task SubmitIntentAsync(TransitionRequest intent)
     {
         var executor = _executor;
         if (executor is null) return;
-        var rejected = executor.Submit(intent, out var result);
-        if (rejected is not null || result is null)
+        while (true)
         {
-            _log.Error($"协商结论未能执行：{rejected}");
-            return;
+            var rejected = executor.Submit(intent, out var result);
+            if (rejected is null && result is not null)
+            {
+                try { await result.ConfigureAwait(false); }
+                catch { /* 执行器保证结果任务正常完成 */ }
+                return;
+            }
+            if (executor.Faulted || _cts?.IsCancellationRequested != false)
+            {
+                _log.Error($"协商结论未能执行：{rejected}");
+                return;
+            }
+            _log.Warn($"协商结论暂未受理（{rejected}），等执行器空闲后重提");
+            try { await Task.Delay(200, _cts?.Token ?? CancellationToken.None).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
         }
-        try { await result.ConfigureAwait(false); }
-        catch { /* 执行器保证结果任务正常完成 */ }
     }
 }

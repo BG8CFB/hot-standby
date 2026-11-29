@@ -43,12 +43,16 @@ public sealed class ValidationHint : Border
         TextWrapping = TextWrapping.Wrap,
         VerticalAlignment = VerticalAlignment.Center,
     };
-    private readonly StackPanel _panel = new() { Orientation = Orientation.Horizontal };
+    // 横向网格而不是 StackPanel：文字列取剩余宽度，长文案会折行，不会被右边裁掉
+    private readonly Grid _panel = new();
 
     public ValidationHint()
     {
         _text.Margin = new Thickness(6, 0, 0, 0);
+        _panel.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        _panel.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         _panel.Children.Add(_icon);
+        Grid.SetColumn(_text, 1);
         _panel.Children.Add(_text);
         Child = _panel;
         Margin = new Thickness(0, 4, 0, 0);

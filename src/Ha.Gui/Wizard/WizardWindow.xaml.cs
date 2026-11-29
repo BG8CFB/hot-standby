@@ -53,6 +53,8 @@ public partial class WizardWindow : Window
         _adoptToken = adoptToken ?? NodeStateStore.AdoptPairingToken;
         _tokenProvider = tokenProvider ?? PeerConfigExport.LocalToken;
         InitializeComponent();
+        // 低逻辑分辨率（1366×768@150%）下把 MinHeight 压进工作区，底部按钮栏才不会被挤出屏幕（R3G-09）
+        DialogSizing.FitToWorkArea(this);
 
         foreach (var page in new WizardPage[]
                  {

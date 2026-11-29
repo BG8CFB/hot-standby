@@ -1,0 +1,74 @@
+<Window x:Class="Ha.Gui.Dialogs.SelectServiceDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ctl="clr-namespace:Ha.Gui.Controls"
+        xmlns:dlg="clr-namespace:Ha.Gui.Dialogs"
+        Title="选择服务" Width="640" Height="480" MinWidth="520" MinHeight="360"
+        WindowStartupLocation="CenterOwner" ResizeMode="CanResize" ShowInTaskbar="False" SnapsToDevicePixels="True">
+    <!-- 选择要受控的 Windows 服务（规格 2/2 §5.6）：已在受控清单里的整行置灰并标「已添加」 -->
+    <Window.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Dialogs/DialogResources.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </Window.Resources>
+
+    <Grid Margin="24,20,24,20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="12" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <Grid>
+            <TextBox x:Name="TbFilter" Style="{StaticResource InputBox}" Padding="8,4,32,4" MaxLength="64"
+                     TextChanged="TbFilter_TextChanged" dlg:Placeholder.Text="输入服务名或显示名筛选" />
+            <ctl:Icon Data="{StaticResource GeoSearch}" Width="16" Height="16" HorizontalAlignment="Right" VerticalAlignment="Center"
+                      Margin="0,0,8,0" IsHitTestVisible="False" />
+        </Grid>
+
+        <Border Grid.Row="2" BorderBrush="{StaticResource BrushLine}" BorderThickness="1" CornerRadius="6" SnapsToDevicePixels="True">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="28" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <Border BorderBrush="{StaticResource BrushLine}" BorderThickness="0,0,0,1">
+                    <Grid Margin="12,0,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="200" />
+                            <ColumnDefinition Width="170" />
+                            <ColumnDefinition Width="90" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="72" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="显示名" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="1" Text="服务名" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="2" Text="状态" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="3" Text="启动类型" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                    </Grid>
+                </Border>
+                <Grid Grid.Row="1">
+                    <ListBox x:Name="ServiceList" Style="{StaticResource ListPlain}" SelectionChanged="ServiceList_SelectionChanged"
+                             MouseDoubleClick="ServiceList_MouseDoubleClick" HorizontalContentAlignment="Stretch" Padding="0,2,0,2" />
+                    <ctl:EmptyState x:Name="ListEmpty" Icon="{StaticResource GeoAppWindow}" Visibility="Collapsed" />
+                    <ProgressBar x:Name="Loading" Height="4" Width="120" VerticalAlignment="Center" HorizontalAlignment="Center"
+                                 IsIndeterminate="True" Visibility="Collapsed" />
+                </Grid>
+            </Grid>
+        </Border>
+
+        <Grid Grid.Row="3" Margin="0,16,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock x:Name="HintText" Grid.Column="0" Style="{StaticResource FieldHint}" Margin="0,0,16,0" VerticalAlignment="Center" TextWrapping="Wrap" />
+            <Button x:Name="BtnCancel" Grid.Column="1" Style="{StaticResource BtnGhost}" Content="取消" Margin="0,0,8,0" Click="BtnCancel_Click" />
+            <Button x:Name="BtnOk" Grid.Column="2" Style="{StaticResource BtnPrimary}" Content="添加" IsDefault="True" Click="BtnOk_Click" />
+        </Grid>
+    </Grid>
+</Window>

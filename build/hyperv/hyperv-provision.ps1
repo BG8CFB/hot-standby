@@ -1,4 +1,4 @@
-﻿# Hyper-V 双 VM 供应（双轨）：-Track 2025（Server 2025 + net10 安装包）/ 2012R2（Server 2012 R2 + .NET 4.8 + legacy48 目录部署）。
+﻿# Hyper-V 双 VM 供应（双轨，单包化后两轨同走 net48 静默安装包）：-Track 2025（Server 2025）/ 2012R2（Server 2012 R2 + 预装 .NET 4.8）。
 # 流程：挂载 eval ISO -> 解析 Standard GUI wim index -> 建 Internal 双 vSwitch（宿主 vNIC 充网关+见证）
 # -> 双 VM 各自 New-VHD+DISM apply+bcdboot -> Panther 注入 unattend（计算机名/密码/按 MAC 重命名网卡+静态 IP/
 # 关防火墙+开 WinRM）-> Gen2 VM 双 NIC 挂双交换机 -> 启动等 WinRM -> 部署 HotHA -> 断言服务 Running。
@@ -247,7 +247,11 @@ if ($t.NeedsNet48) {
         if ($fx -lt 528040) { # 4.8 Release=528040+
             Copy-Item $Net48Exe -Destination 'C:\' -ToSession $s -Force
             $name = Split-Path $Net48Exe -Leaf
-            Invoke-Command $s { param($n) Start-Process "C:\$n" -ArgumentList '/q','/norestart' -Wait } -ArgumentList $name | Out-Null
+            # 退出码表（微软部署指南 guide-for-administrators）：0=成功，3010=成功待重启；
+            # 1602=取消，1603=致命错误，5100=不满足要求——坏退出码当场记 FAIL，不再带着
+            # 坏前置重启两台 VM、把失败迟到暴露到末尾的「服务未 Running」
+            $fxrc = Invoke-Command $s { param($n) (Start-Process "C:\$n" -ArgumentList '/q','/norestart' -Wait -PassThru).ExitCode } -ArgumentList $name
+            Check "$($vm.Name) .NET 4.8 静默安装（exit 0/3010）" ($fxrc -eq 0 -or $fxrc -eq 3010) "exit=$fxrc"
         } else { Write-Host "  （$($vm.Name) 已有 .NET 4.8+，Release=$fx 跳过）" -f DarkGray }
         Remove-PSSession $s
     }

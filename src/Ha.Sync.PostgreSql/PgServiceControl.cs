@@ -21,10 +21,10 @@ internal interface IPgInstanceControl
     /// <summary>解析服务对应的 data 目录。失败返回 null。</summary>
     string? ProbeDataDir(string serviceName);
 
-    /// <summary>查服务状态（RUNNING/STOPPED/START_PENDING/STOP_PENDING/PAUSED）；查询失败返回 null。</summary>
+    /// <summary>查服务状态（RUNNING/STOPPED/START_PENDING/STOP_PENDING/PAUSED）；查询失败返回 null=未知（不是已停止）。</summary>
     string? QueryState(string serviceName);
 
-    /// <summary>停止服务并等待 STOPPED（默认 30s）。返回 null=成功；服务不存在视为已停（幂等）。</summary>
+    /// <summary>停止服务并等待 STOPPED（默认 30s）。返回 null=成功；服务不存在返回含 1060 的错误（调用方据此转 pg_ctl）。</summary>
     Task<string?> StopAsync(string serviceName, TimeSpan? timeout = null);
 
     /// <summary>启动服务并等待 RUNNING（默认 60s，PG 首启含恢复可能较慢）。返回 null=成功。</summary>
@@ -151,23 +151,41 @@ internal sealed class PgServiceControl : IPgInstanceControl
     private static extern int RegGetValueW(IntPtr hkey, string lpSubKey, string lpValue, int dwFlags,
         out int pdwType, IntPtr pvData, ref int pcbData);
 
+    /// <summary>测试注入点：非 null 时 sc.exe 的调用（verb + args）交给它，返回 (退出码, stdout)。生产恒为 null。</summary>
+    internal static Func<string, string, (int Code, string Stdout)>? RunCaptureOverride;
+
     public async Task<string?> StopAsync(string serviceName, TimeSpan? timeout = null)
     {
         var limit = timeout ?? TimeSpan.FromSeconds(ServiceStopWaitSec);
+        // 服务不存在要明确报出来：调用方据此转 pg_ctl 便携路径。把它当「已停止」会让 pg_rewind 直接在一个
+        // 可能仍在运行的实例上改写数据目录（PG ≤12 的 pg_rewind 不检查目标是否在运行）
+        if (!ServiceExists(serviceName))
+            return $"服务 {serviceName} 不存在（sc 1060），无法经服务控制停止";
         RunFireAndForget("stop", $"\"{serviceName}\"");
         var deadline = DateTime.UtcNow + limit;
         while (DateTime.UtcNow < deadline)
         {
-            var state = QueryState(serviceName);
-            if (state == "STOPPED" || state is null) return null;
+            // 查询返回 null=状态未知（sc 异常、输出不认识），不是已停止：接着等到超时，超时按失败上报
+            if (QueryState(serviceName) == "STOPPED") return null;
             await Task.Delay(500);
         }
-        return $"停止服务 {serviceName} 超时（>{(int)limit.TotalSeconds}s，当前状态 {QueryState(serviceName)}）";
+        return $"停止服务 {serviceName} 超时（>{(int)limit.TotalSeconds}s，当前状态 {QueryState(serviceName) ?? "未知"}）";
+    }
+
+    /// <summary>服务是否已注册：sc query 对不存在的服务返回 Win32 错误码 1060 作为退出码。
+    /// sc.exe 本身跑不起来（返回 -1）按「存在」处理——宁可让停止流程去等并超时，也不凭一次异常断定服务不在。</summary>
+    private bool ServiceExists(string serviceName)
+    {
+        var (code, _) = RunCapture("query", $"\"{serviceName}\"");
+        return code != 1060;
     }
 
     public async Task<string?> StartAsync(string serviceName, TimeSpan? timeout = null)
     {
         var limit = timeout ?? TimeSpan.FromSeconds(ServiceStartWaitSec);
+        // 与 StopAsync 对称：服务不存在直接报 1060（调用方转 pg_ctl），不要白等 60s 再报一个调用方认不出的「超时」
+        if (!ServiceExists(serviceName))
+            return $"服务 {serviceName} 不存在（sc 1060），无法经服务控制启动";
         RunFireAndForget("start", $"\"{serviceName}\"");
         var deadline = DateTime.UtcNow + limit;
         while (DateTime.UtcNow < deadline)
@@ -196,6 +214,7 @@ internal sealed class PgServiceControl : IPgInstanceControl
 
     private static void RunFireAndForget(string verb, string args)
     {
+        if (RunCaptureOverride is not null) { RunCaptureOverride(verb, args); return; } // 测试注入时绝不碰宿主机的服务
         try
         {
             using var p = Process.Start(new ProcessStartInfo("sc.exe", $"{verb} {args}")
@@ -212,6 +231,7 @@ internal sealed class PgServiceControl : IPgInstanceControl
     /// 中文 data 目录一律走注册表读取）。</summary>
     private static (int, string) RunCapture(string verb, string args)
     {
+        if (RunCaptureOverride is not null) return RunCaptureOverride(verb, args);
         try
         {
             var psi = new ProcessStartInfo("sc.exe", $"{verb} {args}")

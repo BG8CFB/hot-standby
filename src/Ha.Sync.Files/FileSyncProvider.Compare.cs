@@ -13,7 +13,7 @@ public sealed partial class FileSyncProvider
 {
     internal enum CompareReason { Initial, Periodic, Rescan, CatchUp, Drain, Manual }
 
-    /// <summary>ForceRetry=无视单文件退避全部重试（初始全量/人工触发）；FullMirror=完全镜像，来历不明的条目也清除。</summary>
+    /// <summary>ForceRetry=无视单文件退避全部重试（初始全量/人工触发/排空中上一轮失败的条目）；FullMirror=完全镜像，来历不明的条目也清除（先隔离）。</summary>
     internal sealed class CompareOptions
     {
         public CompareReason Reason { get; }
@@ -47,6 +47,10 @@ public sealed partial class FileSyncProvider
         public readonly List<string> FailedRels = new();
         public int Actions;
         public int Quarantined;
+        /// <summary>其中因完全镜像而被隔离的来历不明文件数（其余是分叉写入）。</summary>
+        public int UnknownQuarantined;
+        /// <summary>本轮被隔离的对端文件（相对路径，至多 5 个样例）：隔离事件按轮聚合，不逐文件刷事件日志。</summary>
+        public readonly List<string> QuarantineSamples = new();
         private readonly HashSet<string> _unknown = new(StringComparer.OrdinalIgnoreCase);
         public readonly List<string> UnknownSamples = new();
         public int Unknown { get { lock (this) return _unknown.Count; } }
@@ -62,6 +66,17 @@ public sealed partial class FileSyncProvider
         }
 
         public void Act(int n = 1) => Interlocked.Add(ref Actions, n);
+
+        /// <summary>记一个本轮隔离的对端文件（事件在轮次结束时汇总成一条）。</summary>
+        public void NoteQuarantine(QuarantineNote note)
+        {
+            Interlocked.Increment(ref Quarantined);
+            if (note.Reason == UnknownReason) Interlocked.Increment(ref UnknownQuarantined);
+            lock (this)
+            {
+                if (QuarantineSamples.Count < 5) QuarantineSamples.Add(note.Rel);
+            }
+        }
 
         public void NoteUnknown(string rel)
         {
@@ -172,9 +187,11 @@ public sealed partial class FileSyncProvider
             VerifyLog.Append(rt.BaseDir, rt.Job.Id, $"[Verify] 模式=主推 结果=失败 耗时={swVerify.Elapsed.TotalSeconds:0.0}s 本地扫描失败：{ex.Message}");
             return CompareOutcome.Aborted(msg);
         }
+        // 对端清单：带 IsReparsePoint 的目录（对端的目录联接）不展开，与本地扫描跳过重解析点对称；
+        // 扫描告警（两侧的重解析点）在对端扫描之后统一上报
+        var scan = await MirrorScanner.ScanPeerDetailedAsync(t, rt.Cfg.DestDir, rt.Cfg.Exclusions, ct, rt.Cfg.Includes, rt.Cfg.Recursive,
+            onWarning: w => { if (scanWarnings.Count < 20) scanWarnings.Add(w); });
         ReportScanWarnings(jobName, scanWarnings);
-
-        var scan = await MirrorScanner.ScanPeerDetailedAsync(t, rt.Cfg.DestDir, rt.Cfg.Exclusions, ct, rt.Cfg.Includes, rt.Cfg.Recursive);
         if (scan.RootError is not null)
             throw new PeerUnreachableException($"对端目录 {rt.Cfg.DestDir} 无法列举：{scan.RootError.Message}", scan.RootError);
         var remote = scan.Items;
@@ -192,6 +209,11 @@ public sealed partial class FileSyncProvider
         ct = breaker.Token;
         var c = new RoundCounters();
         var stamp = new RoundStamp();
+        // 本轮的「无基线从严」判定（R3F-04）：台账在本轮开始前已有记录（或上个会话留下过台账文件）时，
+        // 无基线且版本不同的对端文件一律先隔离。必须取轮次开始的快照——推送成功会往台账里记，
+        // 逐文件读「台账非空」会让同一轮里第一个文件推完后，后面文件的无基线旧副本被误判成分叉
+        //（首同步 + 目标端预置旧副本是常态：全新配对、换绑目录后的重灌）。
+        var strictNoBaseline = rt.Fingerprints.Count > 0 || !rt.Fingerprints.IsFresh;
         try
         {
             var remoteByRel = new Dictionary<string, RemoteFileInfo>(StringComparer.OrdinalIgnoreCase);
@@ -225,7 +247,8 @@ public sealed partial class FileSyncProvider
 
             var removed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var attempted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            Action onQuarantine = () => Interlocked.Increment(ref c.Quarantined);
+            // 隔离事件按轮聚合（见 SettlePushOutcome）：比对一轮可能隔离成百上千个文件，逐文件刷事件日志会淹没告警链
+            Action<QuarantineNote>? onQuarantine = c.NoteQuarantine;
             Action<string> onUnknown = c.NoteUnknown;
             foreach (var rel in preDelete.Distinct().OrderByDescending(x => x.Length))
             {
@@ -313,6 +336,15 @@ public sealed partial class FileSyncProvider
                 catch (Exception ex) { breaker.Failure(ex); c.Fail(relDir, $"建目录 {relDir}: {ex.Message}"); }
             }
 
+            // ---- 对端目标盘余量预检（通道支持空间查询时）----
+            // 写满备机目标盘会撕裂镜像一致性（一半文件落盘、一半失败），而 PUT 落盘前只有「写不进去」这一种报错。
+            // 待推总量超过对端可用空间（留出系统余量）时整轮不推，如实报出来；目录创建与删除传播照常
+            var peerDiskShort = await PeerDiskShortageAsync(rt, t, diff.PushFiles, ct);
+            if (peerDiskShort is not null)
+            {
+                foreach (var f in diff.PushFiles) c.Fail(f.RelativePath, peerDiskShort);
+            }
+
             // ---- 推送（并发 4 路）----
             // 实现要点：发起侧不 Task.Run——直接在泵上下文逐个发起（首个 await 挂起后控制权回循环发下一个），
             // 网络等待真并行；延续经 PumpContext 回泵线程串行执行，本地读盘/哈希的最低优先级约束全程保持。
@@ -331,7 +363,7 @@ public sealed partial class FileSyncProvider
                             return;
                         }
                         effectiveByRel.TryGetValue(f.RelativePath, out var existing);
-                        await PushOneAsync(rt, t, f, existing, stamp, ct);
+                        await PushOneAsync(rt, t, f, existing, stamp, ct, strictNoBaseline, c.NoteQuarantine);
                         rt.ItemBackoff.Clear(f.RelativePath);
                         rt.Deferred.TryRemove(f.RelativePath, out _);
                         Interlocked.Increment(ref pushed);
@@ -352,12 +384,15 @@ public sealed partial class FileSyncProvider
                     finally { throttle.Release(); }
                 }
                 var tasks = new List<Task>(diff.PushFiles.Count);
-                foreach (var f in diff.PushFiles)
+                if (peerDiskShort is null)
                 {
-                    await throttle.WaitAsync(ct);
-                    tasks.Add(PushTracked(f));
+                    foreach (var f in diff.PushFiles)
+                    {
+                        await throttle.WaitAsync(ct);
+                        tasks.Add(PushTracked(f));
+                    }
+                    await Task.WhenAll(tasks.ToArray());
                 }
-                await Task.WhenAll(tasks.ToArray());
             }
 
             // ---- 删除对端多余项（镜像删除）----
@@ -462,8 +497,17 @@ public sealed partial class FileSyncProvider
             + $" 失败={c.Failures}{(deletePausedNote is null ? "" : " " + deletePausedNote.Trim())}";
         VerifyLog.Append(rt.BaseDir, rt.Job.Id, c.Failures > 0 ? $"{verifyLine} 首错={c.FirstError}" : verifyLine);
 
+        // 删除传播被暂停只写在状态里不够：状态不是告警链的输入。经事件出口限频上报，恢复后清除限频记忆
+        if (deletePausedNote is not null)
+            FileEventSink.WarnThrottled("delete-paused:" + rt.Job.Id, $"任务 [{rt.Job.Name}]{deletePausedNote}", AlertInterval);
+        else
+            FileEventSink.Reset("delete-paused:" + rt.Job.Id);
+
+        // 隔离事件按轮汇总成一条（带样例）：成百上千个分叉文件逐个发事件会淹没事件日志与告警链
         if (c.Quarantined > 0)
-            FileEventSink.Warn($"任务 [{rt.Job.Name}] 本轮比对隔离了 {c.Quarantined} 个对端分叉写入（保存在目标目录的 {FileSyncSettings.ConflictDirName} 下，已以本机版本覆盖）");
+            FileEventSink.Warn($"任务 [{rt.Job.Name}] 本轮比对隔离了 {c.Quarantined} 个对端文件"
+                               + $"（其中 {c.UnknownQuarantined} 个是完全镜像清除的来历不明文件，其余是在上次同步之后被改过的分叉写入；"
+                               + $"已移入目标目录的 {FileSyncSettings.ConflictDirName} 下，原位置随后覆盖或删除；样例：{string.Join("、", c.QuarantineSamples)}）");
         var unknownNote = UnknownNote(rt, c);
         var quiet = c.Actions == 0 && c.Failures == 0 && rt.Accumulator.PendingCount == 0 && rt.DeferredCount == 0 && rt.ItemBackoff.Count == 0;
 
@@ -478,7 +522,11 @@ public sealed partial class FileSyncProvider
             rt.Status.SetError(BackoffNote(rt));
             return new CompareOutcome(true, null, c.Actions, 0, false, false);
         }
-        var lag = $"待同步 {rt.Accumulator.PendingCount} 个文件{deletePausedNote}{unknownNote}{diskNote}";
+        // 完全镜像把来历不明文件移进了隔离目录：结果（哪些文件、移到哪）写进状态，运维看得到、找得回
+        var fullMirrorNote = opt.FullMirror && c.Quarantined > 0
+            ? $"（完全镜像：{c.Quarantined} 个对端文件已移入 {FileSyncSettings.ConflictDirName}\\<时间>\\ 下再清除，样例：{string.Join("、", c.QuarantineSamples)}）"
+            : null;
+        var lag = $"待同步 {rt.Accumulator.PendingCount} 个文件{deletePausedNote}{fullMirrorNote}{unknownNote}{diskNote}";
         rt.Status.Set(StateCaughtUp, lag, null, initialDone: true, lastSyncUtc: DateTime.UtcNow,
             depth: rt.Accumulator.PendingCount + rt.DeferredCount);
         return new CompareOutcome(true, null, c.Actions, 0, quiet, false);
@@ -497,7 +545,9 @@ public sealed partial class FileSyncProvider
             return null;
         }
         var samples = string.Join("、", c.UnknownSamples);
-        var text = $"（告警：对端有 {c.Unknown} 个来历不明的条目未删除——目标端有、源端没有、且不是本任务同步来的，为防误删已保留；样例：{samples}；确认源端为权威后执行「完全镜像」清除）";
+        // 不把「清除」说成推荐动作：回切场景下来历不明的文件正是原主故障前没来得及推出去的新文件，清了就是丢数据
+        var text = $"（告警：对端有 {c.Unknown} 个来历不明的条目未删除——目标端有、源端没有、且不是本任务同步来的，为防误删已保留；样例：{samples}；"
+                   + $"它们可能是原主故障前没来得及同步出去的新文件，请先人工核对；确认无用后再执行「完全镜像」——完全镜像会先把它们移入 {FileSyncSettings.ConflictDirName} 再清除）";
         if (rt.UnknownReported != c.Unknown)
         {
             rt.UnknownReported = c.Unknown;
@@ -517,6 +567,34 @@ public sealed partial class FileSyncProvider
     {
         if (warnings.Count == 0) return;
         FileEventSink.Warn($"任务 [{jobName}] 扫描跳过了 {warnings.Count} 个条目：{string.Join("；", warnings)}");
+    }
+
+    /// <summary>对端重解析点的上报（备拉比对、备侧对账——没有「扫描告警列表」可汇总的路径）：经事件出口限频。</summary>
+    private static Action<string> PeerReparseWarning(JobRuntime rt) =>
+        w => FileEventSink.WarnThrottled("peer-reparse:" + rt.Job.Id, $"任务 [{rt.Job.Name}] {w}", AlertInterval);
+
+    /// <summary>
+    /// 对端目标盘余量预检（通道支持空间查询时，见 GET /disk）：待推总量超过对端可用空间（留出系统余量）即返回说明，
+    /// 否则 null 并清除该项告警的限频记忆。查询失败 / 不支持 / 取不到（UNC）时返回 null：不做预检，交给 PUT 落盘报错。
+    /// </summary>
+    private static async Task<string?> PeerDiskShortageAsync(JobRuntime rt, ISyncTransfer t, List<LocalFileInfo> pushFiles, CancellationToken ct)
+    {
+        if (pushFiles.Count == 0 || t is not IPeerDiskSpaceTransfer disk) return null;
+        var pending = pushFiles.Sum(f => f.Size);
+        PeerDiskSpace? space;
+        try { space = await disk.GetPeerDiskSpaceAsync(rt.Cfg.DestDir, ct); }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception) { return null; }
+        var needed = pending > long.MaxValue - FileSnapshot.HeadroomBytes ? long.MaxValue : pending + FileSnapshot.HeadroomBytes;
+        if (space is null || space.AvailableBytes >= needed)
+        {
+            FileEventSink.Reset("peer-disk:" + rt.Job.Id);
+            return null;
+        }
+        var msg = $"对端目标盘空间不足：剩余 {space.AvailableBytes / 1024 / 1024} MB，本轮待推 {pending / 1024 / 1024} MB，"
+                  + "已跳过本轮推送（目录与删除传播照常；清理对端空间后下一轮自动重试）";
+        FileEventSink.WarnThrottled("peer-disk:" + rt.Job.Id, $"任务 [{rt.Job.Name}] {msg}", AlertInterval);
+        return msg;
     }
 
     private static string TempOwnerRel(JobRuntime rt, string tempFullPath)
@@ -553,13 +631,24 @@ public sealed partial class FileSyncProvider
 
     // ---------- 删除保护与冲突隔离 ----------
 
+    /// <summary>一次对端文件隔离的记录（事件文案的材料）：相对路径、原因、隔离副本路径、隔离后的处置。</summary>
+    internal readonly record struct QuarantineNote(string Rel, string Reason, string CopyPath, string Then);
+
+    private const string ForkReason = "在上次同步之后被修改过（原主任期内未同步出去的写入）";
+    private const string UnknownReason = "来历不明（目标端有、源端没有、台账无记录——可能是原主故障前没来得及推出去的新文件）";
+
+    private static string Describe(JobRuntime rt, QuarantineNote n) =>
+        $"任务 [{rt.Job.Name}] 对端文件「{n.Rel}」{n.Reason}，已隔离到 {n.CopyPath}，{n.Then}";
+
     /// <summary>
     /// 删除对端文件（带保护）：台账里有它且版本没变=本任务同步来的、没被动过 → 删；
     /// 版本变了=对端这份在上次同步之后被改过（原主任期内没同步出去的写入）→ 先隔离再删；
-    /// 台账里没有=来历不明 → 不删（完全镜像且父目录可信时才删）。
+    /// 台账里没有=来历不明 → 不删；完全镜像且父目录可信时清除，但同样先移进对端的冲突隔离目录——
+    /// 回切场景下「来历不明」正是原主没来得及推出去的新文件，直接删就是丢数据。
+    /// onQuarantine 非空时隔离记录交给它（比对轮次按轮汇总事件）；为 null 时逐文件发事件（增量路径，一次只隔离一两个）。
     /// </summary>
     private static async Task<DeleteResult> DeleteRemoteFileProtectedAsync(JobRuntime rt, ISyncTransfer t, string rel,
-        RemoteFileInfo rf, RoundStamp stamp, bool fullMirror, Action onQuarantine, CancellationToken ct)
+        RemoteFileInfo rf, RoundStamp stamp, bool fullMirror, Action<QuarantineNote>? onQuarantine, CancellationToken ct)
     {
         var baseline = rt.Fingerprints.GetPeerBaseline(rel);
         var quarantined = false;
@@ -567,14 +656,15 @@ public sealed partial class FileSyncProvider
         {
             if (rf.Size != b.Size || rf.LastWriteTimeUtc != b.MtimeUtc)
             {
-                await QuarantinePeerFileAsync(rt, t, rel, rf, stamp, ct);
+                await QuarantinePeerFileAsync(rt, t, rel, rf, stamp, ForkReason, "随后删除", onQuarantine, ct);
                 quarantined = true;
-                onQuarantine();
             }
         }
-        else if (!fullMirror || !ParentTrusted(rt, rel))
+        else
         {
-            return DeleteResult.SkippedUnknown;
+            if (!fullMirror || !ParentTrusted(rt, rel)) return DeleteResult.SkippedUnknown;
+            await QuarantinePeerFileAsync(rt, t, rel, rf, stamp, UnknownReason, "随后删除", onQuarantine, ct);
+            quarantined = true;
         }
         await t.DeleteOnPeerAsync(rf.FullPath, ct);
         rt.Fingerprints.Remove(rel);
@@ -602,7 +692,7 @@ public sealed partial class FileSyncProvider
     private static Action<string> UnknownInto(JobRuntime rt) => rel => rt.UnknownPending.Add(rel);
 
     private static async Task<DeleteResult> DeleteRemoteDirProtectedAsync(JobRuntime rt, ISyncTransfer t, string remoteDirPath,
-        string relDir, RoundStamp stamp, Action onQuarantine, Action<string> onUnknown, CancellationToken ct)
+        string relDir, RoundStamp stamp, Action<QuarantineNote>? onQuarantine, Action<string> onUnknown, CancellationToken ct)
     {
         List<RemoteFileInfo> children;
         try { children = await t.ListOnPeerAsync(remoteDirPath, ct); }
@@ -615,6 +705,12 @@ public sealed partial class FileSyncProvider
             ct.ThrowIfCancellationRequested();
             var childRel = MirrorScanner.ToRelative(rt.Cfg.DestDir, child.FullPath);
             if (childRel.Length == 0) { leftover = true; continue; }
+            if (child.IsDirectory && child.IsReparsePoint)
+            {
+                // 对端的目录联接：不展开、不删（删它会顺着联接删到同步根之外），目录因此清不空
+                leftover = true;
+                continue;
+            }
             if (child.IsDirectory)
             {
                 var r = await DeleteRemoteDirProtectedAsync(rt, t, child.FullPath, childRel, stamp, onQuarantine, onUnknown, ct);
@@ -642,51 +738,82 @@ public sealed partial class FileSyncProvider
     /// <summary>
     /// 覆盖对端文件前的分叉检查：对端当前版本 ≠ 台账里上次确认的那一版 → 对端这份在上次同步之后被改过，
     /// 先把对端那一版挪进目标目录下的 _HotHA_冲突文件\<yyyyMMdd_HHmmss>\<相对路径> 再由调用方写本机版本。
-    /// 台账里没有这个文件时看新旧：对端那一版比本机新，可能含没同步出去的写入，同样隔离；比本机旧就是普通覆盖
-    /// （首次全量同步、预置的旧副本）。判定比的是版本而不是墙钟——两节点时钟有偏差时按「修改时间晚于上次同步时间」
-    /// 会把每次正常覆盖都误判成冲突。
+    /// 台账里没有这个文件的基线时按 strictNoBaseline 分流（R3F-04，轮次开始的快照，见 FullComparePushAsync）：
+    /// 从严 → 对端这一版与本机不同就隔离——无基线不等于旧副本，备侧台账只在对账时登记，备侧刚收到、还没对账的
+    /// 文件就没有基线，它可能是原主没来得及同步出去的最后一版；从宽（全新配对 / 换绑源目录后的首轮）→ 看新旧：
+    /// 对端那一版比本机新才隔离，比本机旧就是普通覆盖（目标端的存量副本都是「无基线且与本机不同」，
+    /// 一律隔离会把整棵目标树复制进冲突目录）。
+    /// 判定比的是版本而不是墙钟——两节点时钟有偏差时按「修改时间晚于上次同步时间」会把每次正常覆盖都误判成冲突。
     /// </summary>
     private static async Task ProtectOverwriteAsync(JobRuntime rt, ISyncTransfer t, string remotePath, string rel,
-        RemoteFileInfo existing, DateTime localMtimeUtc, RoundStamp stamp, CancellationToken ct)
+        RemoteFileInfo existing, LocalFileInfo local, RoundStamp stamp, bool strictNoBaseline,
+        Action<QuarantineNote>? quarantineReport, CancellationToken ct)
     {
         bool forked;
         if (rt.Fingerprints.GetPeerBaseline(rel) is { } b)
             forked = existing.Size != b.Size || existing.LastWriteTimeUtc != b.MtimeUtc;
+        else if (strictNoBaseline)
+            forked = existing.Size != local.Size || existing.LastWriteTimeUtc != local.LastWriteTimeUtc;
         else
-            forked = existing.LastWriteTimeUtc > localMtimeUtc + ForkTolerance;
-        if (forked) await QuarantinePeerFileAsync(rt, t, rel, existing, stamp, ct);
+            forked = existing.LastWriteTimeUtc > local.LastWriteTimeUtc + ForkTolerance;
+        if (forked)
+            await QuarantinePeerFileAsync(rt, t, rel, existing, stamp, ForkReason, "随后以本机版本覆盖", quarantineReport, ct);
     }
 
     /// <summary>
-    /// 把对端的某一版文件搬进对端的冲突隔离目录。传输协议没有「对端改名」原语，只能下载到本机临时文件再传回
-    /// 对端的隔离路径（经限速与内容校验）；本机临时文件用后即删。
+    /// 把对端的某一版文件搬进对端的冲突隔离目录（分叉写入与完全镜像清除的来历不明文件共用这一条通道）。
+    /// 通道支持对端改名原语（IPeerMoveTransfer，见 POST /move）时在对端同卷改名，一个字节都不经过网络；
+    /// 不支持（旧版本对端、测试替身）时退回「下载到本机临时文件再传回对端的隔离路径」（经限速与内容校验）。
+    /// 隔离失败即抛出：调用方不得继续覆盖或删除。
+    /// quarantineReport 非空时把隔离记录交给它（比对轮次按轮汇总事件）；为 null 时逐文件发事件。
     /// </summary>
     private static async Task QuarantinePeerFileAsync(JobRuntime rt, ISyncTransfer t, string rel, RemoteFileInfo rf,
-        RoundStamp stamp, CancellationToken ct)
+        RoundStamp stamp, string reason, string then, Action<QuarantineNote>? quarantineReport, CancellationToken ct)
     {
+        var copyPath = $"{FileSyncSettings.ConflictDirName}\\{stamp.Get()}\\{rel}";
         var quarantinePath = Path.Combine(rt.Cfg.DestDir, FileSyncSettings.ConflictDirName, stamp.Get(), rel);
         var parent = Path.GetDirectoryName(quarantinePath);
         if (!string.IsNullOrEmpty(parent)) await t.MkdirOnPeerAsync(parent, ct);
-        var temp = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + TempSuffix);
-        try
+
+        var moved = false;
+        if (t is IPeerMoveTransfer mover)
         {
-            var free = FileIo.TryGetFreeBytes(Path.GetTempPath());
-            if (free is long f && f < rf.Size + FileSnapshot.HeadroomBytes)
-                throw new IOException($"本机临时目录空间不足，无法隔离对端分叉文件 {rel}（需 {rf.Size / 1024 / 1024} MB）");
-            using (var src = await t.OpenReadFromPeerAsync(rf.FullPath, ct))
-            using (var dst = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                await CopyThrottledAsync(src, dst, rt.Limiter, ct);
-            if (t is IEnhancedSyncTransfer http)
-                await http.PushStreamToPeerAsync(temp, quarantinePath, PushChunkBytes,
-                    (bytes, token) => rt.Limiter.WaitAsync(bytes, token), rf.LastWriteTimeUtc, sendChecksum: true, ct);
-            else
-                await t.PushToPeerAsync(temp, quarantinePath, ct);
+            try
+            {
+                await mover.MoveOnPeerAsync(rf.FullPath, quarantinePath, ct); // 同卷改名，保留 mtime
+                moved = true;
+            }
+            catch (NotSupportedException)
+            {
+                // 底层通道不支持对端改名（测试替身，或对端为旧版本时 /move 回 404 由通道统一转成本异常）：退回下载再回传
+            }
         }
-        finally
+
+        if (!moved)
         {
-            FileSnapshot.DeleteQuietly(temp);
+            var temp = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + TempSuffix);
+            try
+            {
+                var free = FileIo.TryGetFreeBytes(Path.GetTempPath());
+                if (free is long f && f < rf.Size + FileSnapshot.HeadroomBytes)
+                    throw new IOException($"本机临时目录空间不足，无法隔离对端文件 {rel}（需 {rf.Size / 1024 / 1024} MB）");
+                using (var src = await t.OpenReadFromPeerAsync(rf.FullPath, ct))
+                using (var dst = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    await CopyThrottledAsync(src, dst, rt.Limiter, ct);
+                if (t is IEnhancedSyncTransfer http)
+                    await http.PushStreamToPeerAsync(temp, quarantinePath, PushChunkBytes,
+                        (bytes, token) => rt.Limiter.WaitAsync(bytes, token), rf.LastWriteTimeUtc, sendChecksum: true, ct);
+                else
+                    await t.PushToPeerAsync(temp, quarantinePath, ct);
+            }
+            finally
+            {
+                FileSnapshot.DeleteQuietly(temp);
+            }
         }
-        FileEventSink.Warn($"任务 [{rt.Job.Name}] 对端文件「{rel}」在上次同步之后被修改过（原主任期内未同步出去的写入），已隔离到 {FileSyncSettings.ConflictDirName}\\{stamp.Get()}\\{rel}，随后以本机版本覆盖");
+        var note = new QuarantineNote(rel, reason, copyPath, then);
+        if (quarantineReport is null) FileEventSink.Warn(Describe(rt, note));
+        else quarantineReport(note);
     }
 
     /// <summary>分块过限速桶的拷贝（备拉与隔离下载共用）：net4x 无 CopyToAsync(stream, ct) 双参重载，显式分块。</summary>
@@ -709,7 +836,7 @@ public sealed partial class FileSyncProvider
     /// 覆盖前做分叉检查；大文件先探测对端半成品，吻合则断点续传。成功后登记台账（Size+mtime，持久化）。
     /// </summary>
     private static async Task PushOneAsync(JobRuntime rt, ISyncTransfer t, LocalFileInfo info, RemoteFileInfo? existing,
-        RoundStamp? stamp, CancellationToken ct)
+        RoundStamp? stamp, CancellationToken ct, bool strictNoBaseline = false, Action<QuarantineNote>? quarantineReport = null)
     {
         var relPath = info.RelativePath;
         var localPath = Path.Combine(rt.Cfg.SourceDir, relPath);
@@ -723,13 +850,12 @@ public sealed partial class FileSyncProvider
         // 读之前再查一次路径上的重解析点（扫描后、推送前被换成联接的窗口）
         if (PathSafety.EscapesManagedRoot(rt.Cfg.SourceDir, localPath))
             throw new UnauthorizedAccessException($"源路径中有重解析点（符号链接/目录联接），拒绝读取：{relPath}");
-
-        // 对端父目录保障（PUT 端也会建父目录，这里显式建一次符合"目录创建→Mkdir"约定）
-        var parent = Path.GetDirectoryName(relPath);
-        if (!string.IsNullOrEmpty(parent)) await t.MkdirOnPeerAsync(rt.Cfg.ToRemotePath(parent), ct);
+        // 不逐文件 mkdir：比对轮次已按差集把缺失的目录一次建好（见「建目录」），增量批次里目录事件排在文件之前，
+        // 接收端 PUT 也会建父目录——逐文件多一次往返在百万小文件的首同步里就是百万次请求
 
         if (existing is not null && !existing.IsDirectory)
-            await ProtectOverwriteAsync(rt, t, remotePath, relPath, existing, info.LastWriteTimeUtc, stamp ?? new RoundStamp(), ct);
+            await ProtectOverwriteAsync(rt, t, remotePath, relPath, existing, info, stamp ?? new RoundStamp(),
+                strictNoBaseline, quarantineReport, ct);
 
         var snap = await FileSnapshot.TakeAsync(localPath, rt.Cfg.SnapshotDir, ct);
         try
@@ -748,10 +874,22 @@ public sealed partial class FileSyncProvider
                     catch (Exception) { /* 续传探测失败 → 整传（可用性优先，不因优化路径阻断正确性路径） */ }
                 }
                 // HTTP 通道：分块流式（逐块限速）+ 保留源 mtime + 内容 SHA256（服务端校验失败返 400，
-                // 半成品保留供下次续传；失败重试由单文件退避承担）
-                await http.PushStreamToPeerAsync(snap.TempPath, remotePath, PushChunkBytes,
-                    (bytes, token) => rt.Limiter.WaitAsync(bytes, token),
-                    snap.SourceMtimeUtc, sendChecksum: true, ct, resumeFrom);
+                // 失败重试由单文件退避承担）
+                Func<long, CancellationToken, Task> gate = (bytes, token) => rt.Limiter.WaitAsync(bytes, token);
+                try
+                {
+                    await http.PushStreamToPeerAsync(snap.TempPath, remotePath, PushChunkBytes, gate,
+                        snap.SourceMtimeUtc, sendChecksum: true, ct, resumeFrom);
+                }
+                catch (PeerRejectedException ex) when (ex.StatusCode == 400 && resumeFrom > 0)
+                {
+                    // 续传的前提「半成品是本版本的前缀」只由头 1MB 哈希证明：大文件中段被原地改写而头部不变时，
+                    // 续传拼出的内容与全文件哈希必不符。半成品已不是资产而是永久失败的前提——清掉它整传一次
+                    //（新版服务端对带续传的校验失败同样会删半成品，这里兜底旧版本服务端）
+                    await TryDeletePeerTempAsync(t, remotePath, ct);
+                    await http.PushStreamToPeerAsync(snap.TempPath, remotePath, PushChunkBytes, gate,
+                        snap.SourceMtimeUtc, sendChecksum: true, ct, resumeFrom: 0);
+                }
             }
             else
             {
@@ -786,12 +924,13 @@ public sealed partial class FileSyncProvider
         }
         else if (rf.IsDirectory)
         {
-            var r = await DeleteRemoteDirProtectedAsync(rt, t, rf.FullPath, relPath, stamp, () => { }, UnknownInto(rt), ct);
+            // 增量路径（不在比对轮次内）：隔离记录逐文件发事件
+            var r = await DeleteRemoteDirProtectedAsync(rt, t, rf.FullPath, relPath, stamp, null, UnknownInto(rt), ct);
             if (r == DeleteResult.SkippedUnknown) rt.UnknownPending.Add(relPath);
         }
         else
         {
-            var r = await DeleteRemoteFileProtectedAsync(rt, t, relPath, rf, stamp, false, () => { }, ct);
+            var r = await DeleteRemoteFileProtectedAsync(rt, t, relPath, rf, stamp, false, null, ct);
             if (r == DeleteResult.SkippedUnknown) rt.UnknownPending.Add(relPath);
         }
         rt.Fingerprints.Remove(relPath);
@@ -976,7 +1115,7 @@ public sealed partial class FileSyncProvider
                 if (remoteFi is not null && remoteFi.IsDirectory)
                 {
                     // 两次比对之间发生的类型互换（删目录建同名文件）：对端目录先按保护规则清掉
-                    var r = await DeleteRemoteDirProtectedAsync(rt, t, remoteFi.FullPath, rel, new RoundStamp(), () => { }, UnknownInto(rt), ct);
+                    var r = await DeleteRemoteDirProtectedAsync(rt, t, remoteFi.FullPath, rel, new RoundStamp(), null, UnknownInto(rt), ct);
                     if (r != DeleteResult.Deleted && r != DeleteResult.DeletedAfterQuarantine)
                         throw new IOException($"对端同名目录未能清除（内含来历不明的文件）：{rel}");
                     remoteFi = null;
@@ -990,11 +1129,21 @@ public sealed partial class FileSyncProvider
                         break; // 增量判定：Size+mtime 一致（或台账证明此版本已推过）→ 跳过
                     if (caseRename)
                     {
-                        await t.DeleteOnPeerAsync(remoteFi.FullPath, ct);
+                        // 删旧名同样走分叉保护：对端那份可能在上次同步之后被改过（原主任期内没同步出去的写入），
+                        // 直接删就是丢数据——先隔离再删（与删除传播同一规则）。来历不明的旧名文件不推也不删：
+                        // 推送会落在同一路径上把它的内容覆盖掉，留给比对按「来历不明」上报，人工定夺
+                        var r = await DeleteRemoteFileProtectedAsync(rt, t, rel, remoteFi, new RoundStamp(), false, null, ct);
+                        if (r == DeleteResult.SkippedUnknown)
+                        {
+                            rt.UnknownPending.Add(rel);
+                            break;
+                        }
                         remoteFi = null;
                     }
                 }
-                await PushOneAsync(rt, t, info, remoteFi, new RoundStamp(), ct);
+                // 增量路径的无基线从严判定：台账非空或非全新会话即从严（比对轮次的口径见 FullComparePushAsync）
+                await PushOneAsync(rt, t, info, remoteFi, new RoundStamp(), ct,
+                    strictNoBaseline: rt.Fingerprints.Count > 0 || !rt.Fingerprints.IsFresh);
                 break;
             }
         }
@@ -1035,7 +1184,8 @@ public sealed partial class FileSyncProvider
             FileEventSink.WarnThrottled("disk:" + rt.Job.Id, $"任务 [{rt.Job.Name}] {diskDesc}", AlertInterval);
         }
 
-        var scan = await MirrorScanner.ScanPeerDetailedAsync(t, rt.RemoteRoot, rt.Cfg.Exclusions, ct, rt.Cfg.Includes, rt.Cfg.Recursive);
+        var scan = await MirrorScanner.ScanPeerDetailedAsync(t, rt.RemoteRoot, rt.Cfg.Exclusions, ct, rt.Cfg.Includes, rt.Cfg.Recursive,
+            onWarning: PeerReparseWarning(rt));
         if (scan.RootError is not null)
             throw new PeerUnreachableException($"对端源目录 {rt.RemoteRoot} 无法列举：{scan.RootError.Message}", scan.RootError);
         var remote = scan.Items;
@@ -1056,8 +1206,11 @@ public sealed partial class FileSyncProvider
         string? firstErr = null;
         var pulled = 0; // 拉取成功数（校验日志统计）
         var quarantined = 0;
+        var quarantineSamples = new List<string>(); // 本轮隔离的本地文件样例（事件按轮汇总）
         var unknown = 0;
         var stamp = new RoundStamp();
+        // 本轮的「无基线从严」判定（与推送向同口径，取轮次开始的快照——拉取成功会往台账里记）
+        var strictNoBaseline = rt.Fingerprints.Count > 0 || !rt.Fingerprints.IsFresh;
 
         foreach (var r in remote)
         {
@@ -1103,10 +1256,11 @@ public sealed partial class FileSyncProvider
                     continue;
                 }
                 if (caseRename) File.Delete(Path.Combine(rt.LocalRoot, lf!.RelativePath));
-                else if (lf is not null && IsLocalFork(rt, lf, r))
+                else if (lf is not null && IsLocalFork(rt, lf, r, strictNoBaseline))
                 {
                     QuarantineLocalFile(rt, lf, stamp);
                     quarantined++;
+                    if (quarantineSamples.Count < 5) quarantineSamples.Add(rel);
                 }
                 var dir = Path.GetDirectoryName(target);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
@@ -1168,6 +1322,7 @@ public sealed partial class FileSyncProvider
                     {
                         QuarantineLocalFile(rt, lf, stamp);
                         quarantined++;
+                        if (quarantineSamples.Count < 5) quarantineSamples.Add(lf.RelativePath);
                     }
                     File.Delete(Path.Combine(rt.LocalRoot, lf.RelativePath));
                     rt.Fingerprints.Remove(lf.RelativePath);
@@ -1209,6 +1364,10 @@ public sealed partial class FileSyncProvider
         VerifyLog.Append(rt.BaseDir, rt.Job.Id, failures > 0 ? $"{verifyLine} 首错={firstErr}" : verifyLine);
 
         string? unknownNote = null;
+        // 隔离事件按轮汇总成一条（带样例）：备拉一轮可能隔离成百上千个文件，逐文件发事件会淹没事件日志与告警链
+        if (quarantined > 0)
+            FileEventSink.Warn($"任务 [{rt.Job.Name}] 本轮备拉隔离了 {quarantined} 个本地文件（在上次接收之后被修改过——备机上产生过的写入；"
+                               + $"已移入本地 {FileSyncSettings.ConflictDirName} 下，原位置随后以主端版本覆盖或删除；样例：{string.Join("、", quarantineSamples)}）");
         if (unknown > 0)
         {
             unknownNote = $"（告警：本地有 {unknown} 个来历不明的文件未删除——不是本任务接收来的，为防误删已保留；样例：{string.Join("、", unknownSamples)}）";
@@ -1239,17 +1398,23 @@ public sealed partial class FileSyncProvider
 
     /// <summary>
     /// 备拉覆盖前的分叉检查：本地这一版就是上次接收/确认过的那一版 → 没被动过，直接覆盖；
-    /// 否则本地比对端（权威）还新 → 备机上产生过写入（原主任期内、或故障窗口内）→ 先隔离。
+    /// 否则本地这一版与上次确认的不同 → 备机上产生过写入（原主任期内、或故障窗口内）→ 先隔离。
+    /// 台账里没有这个文件的基线时与推送方向同口径（strictNoBaseline，轮次开始的快照）：
+    /// 从严 → 只要本地这一版与主端当前版本不同就隔离（基线缺失可能只是备侧还没对账，不能据此断定本地是旧副本）；
+    /// 从宽（首轮）→ 看新旧。
     /// </summary>
-    private static bool IsLocalFork(JobRuntime rt, LocalFileInfo lf, RemoteFileInfo r)
+    private static bool IsLocalFork(JobRuntime rt, LocalFileInfo lf, RemoteFileInfo r, bool strictNoBaseline)
     {
         if (rt.Fingerprints.View.TryGetValue(lf.RelativePath, out var known)
             && known.Size == lf.Size && known.MtimeUtc == lf.LastWriteTimeUtc)
             return false;
-        return lf.LastWriteTimeUtc > r.LastWriteTimeUtc + ForkTolerance;
+        if (!strictNoBaseline)
+            return lf.LastWriteTimeUtc > r.LastWriteTimeUtc + ForkTolerance; // 首轮：存量副本按新旧判定
+        return lf.Size != r.Size || lf.LastWriteTimeUtc != r.LastWriteTimeUtc;
     }
 
-    /// <summary>把本地被改过的那一版挪进本机冲突目录 _HotHA_冲突文件\<yyyyMMdd_HHmmss>\<相对路径>（同卷改名，原子）。</summary>
+    /// <summary>把本地被改过的那一版挪进本机冲突目录 _HotHA_冲突文件\<yyyyMMdd_HHmmss>\<相对路径>（同卷改名，原子）。
+    /// 不逐文件发事件：调用方在轮次结束时汇总成一条。</summary>
     private static void QuarantineLocalFile(JobRuntime rt, LocalFileInfo lf, RoundStamp stamp)
     {
         var source = Path.Combine(rt.LocalRoot, lf.RelativePath);
@@ -1257,6 +1422,5 @@ public sealed partial class FileSyncProvider
         var dir = Path.GetDirectoryName(dest);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         FileIo.ReplaceFile(source, dest);
-        FileEventSink.Warn($"任务 [{rt.Job.Name}] 本机文件「{lf.RelativePath}」在上次接收之后被修改过（备机上产生过的写入），已隔离到 {FileSyncSettings.ConflictDirName}\\{stamp.Get()}\\{lf.RelativePath}，随后以主端版本覆盖");
     }
 }

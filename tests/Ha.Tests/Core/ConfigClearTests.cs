@@ -31,7 +31,9 @@ public sealed class ConfigClearTests : IDisposable
 
     private string CfgPath => Path.Combine(_dir, "cluster.json");
 
-    private const string GoodJson = """{ "Name": "resurrected", "Self": { "Name": "A", "LocalAddress": "10.0.0.1" }, "SyncJobs": [] }""";
+    // 回退读取的完整性门槛（R3C-01）要求恢复内容过统一校验：字段齐全（VIP、本机回环地址）
+    private const string GoodJson =
+        """{ "Name": "resurrected", "Self": { "Name": "A", "LocalAddress": "127.0.0.1" }, "Vip": { "Ip": "192.0.2.1", "PrefixLength": 24 }, "SyncJobs": [] }""";
 
     /// <summary>与 ControlServer.config.clear 相同的清理规则。</summary>
     private void ClearStateArtifacts()

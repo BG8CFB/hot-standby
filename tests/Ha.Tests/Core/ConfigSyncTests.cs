@@ -108,6 +108,56 @@ public class ConfigSyncTests : IDisposable
     }
 
     [Fact]
+    public async Task ENG210_应用失败不应答成功_不推进已确认修订号_同号重推时重新应用()
+    {
+        // 执行器忙 / 应用被拒：磁盘上已是新配置，运行中的引擎还是旧的——此前照旧应答「已采纳并生效」
+        var applyCalls = 0;
+        var failNext = true;
+        var svc = new ConfigSyncService(_log, () => { _reloadCalls++; return Task.CompletedTask; },
+            applyConfig: _ =>
+            {
+                applyCalls++;
+                var r = new ConfigSaveResultDto();
+                if (failNext) r.Errors.Add(new FieldErrorDto("", "已有角色变更进行中（升主中），本次操作未执行"));
+                return Task.FromResult<ConfigSaveResultDto?>(r);
+            });
+        try
+        {
+            ConfigStore.Save(NodeB(2, "old-job"));
+            var first = await svc.HandleIncomingAsync(new ConfigSyncPayload { Revision = 3, Sender = "HA-A", Config = NodeA(3, "db-job") }, null);
+            Assert.False(first.Accepted);
+            Assert.False(first.Reloaded);
+            Assert.Contains("未能应用", first.Reason);
+            Assert.Equal(3, ConfigStore.TryLoad()!.ConfigRevision); // 落盘了
+            Assert.Contains(_log.Snapshot(), e => e.Message.Contains("未生效"));
+            Assert.DoesNotContain(_log.Snapshot(), e => e.Message.Contains("并生效；任务清单已与对端一致"));
+
+            // 推送方重推同一个修订号（它没收到确认）：本机识别出「同号且内容相同」是重推而非并发撞号，重新应用
+            failNext = false;
+            var again = await svc.HandleIncomingAsync(new ConfigSyncPayload { Revision = 3, Sender = "HA-A", Config = NodeA(3, "db-job") }, null);
+            Assert.True(again.Accepted);
+            Assert.True(again.Reloaded);
+            Assert.Equal(2, applyCalls);
+            Assert.Contains(_log.Snapshot(), e => e.Message.Contains("并生效；任务清单已与对端一致"));
+            // 同号但内容不同仍是并发撞号：按名字序决胜（HA-A 胜）
+            var clash = await svc.HandleIncomingAsync(new ConfigSyncPayload { Revision = 3, Sender = "HA-A", Config = NodeA(3, "a-edit") }, null);
+            Assert.True(clash.Accepted);
+            Assert.Equal("a-edit", ConfigStore.TryLoad()!.SyncJobs.Single().Name);
+        }
+        finally { svc.Dispose(); }
+    }
+
+    [Fact]
+    public void ENG210_对端已落盘未生效的拒收_推送方据此继续重推()
+    {
+        Assert.True(ConfigSyncService.IsAppliedLater("对端配置已落盘但未能应用（引擎稍后重试或由推送方重推）：…"));
+        Assert.False(ConfigSyncService.IsAppliedLater("并发冲突按节点名决胜：对端为败方"));
+        Assert.False(ConfigSyncService.IsAppliedLater(null));
+        Assert.True(ConfigSyncService.SameClusterConfig(NodeB(3, "x"), NodeB(3, "x")));
+        Assert.False(ConfigSyncService.SameClusterConfig(NodeB(3, "x"), NodeB(3, "y")));
+    }
+
+    [Fact]
     public void 修订号推进_以本机落盘为权威_单调递增()
     {
         Assert.Equal(1, ConfigSyncService.NextRevision(null, 0));                    // 首次保存

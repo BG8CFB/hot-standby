@@ -28,6 +28,11 @@ public sealed class FakeSqlDatabase
     public long Lsn;
     /// <summary>日志链上已备份/已还原到的 LSN：下一个日志备份从这里起，还原时它就是比对基准。</summary>
     public long RestoredLsn;
+    /// <summary>
+    /// 进行中的全量备份的检查点 LSN（语句开始时取）。真实引擎里全量备份的重做起点就是它：备份期间产生的日志记录
+    /// 不在数据备份里，只存在于「备份期间取的日志备份」中——之后的日志备份从它起算（而不是从上一个日志备份的末尾起算）。
+    /// </summary>
+    public long? CheckpointLsn;
     public bool HasFullBackup;
     public long DataBytes = 200L * 1024 * 1024;
 
@@ -36,6 +41,25 @@ public sealed class FakeSqlDatabase
     {
         for (var i = 0; i < times; i++) Lsn += 1000;
     }
+}
+
+/// <summary>msdb.dbo.backupset 的一行日志备份历史（type='L'）。</summary>
+public sealed class FakeLogBackupHistory
+{
+    public FakeLogBackupHistory(string database, string device, DateTime finishUtc)
+    {
+        Database = database;
+        Device = device;
+        FinishUtc = finishUtc;
+    }
+
+    public string Database { get; }
+    /// <summary>physical_device_name。</summary>
+    public string Device { get; }
+    public DateTime FinishUtc { get; }
+    public string UserName { get; set; } = "sa";
+    /// <summary>BACKUP LOG … WITH COPY_ONLY：不影响日志链，产品不把它算作外部备份。</summary>
+    public bool CopyOnly { get; set; }
 }
 
 public sealed class FakeSqlLogin
@@ -78,7 +102,16 @@ public sealed class FakeSqlInstance
     public HashSet<string> UnreadableDirs = new(StringComparer.OrdinalIgnoreCase);
     public HashSet<string> LockedFiles = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, string> DriveFreeMB = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>sys.master_files 里本库日志文件（type=1）的 physical_name：种子前的本机日志盘余量预检读取它。</summary>
+    public string LogFilePath = @"L:\MSSQL\appdb_log.ldf";
+    /// <summary>直接指定「外部日志备份查询」的返回行（旧用例的注入方式）。非空时优先于 LogBackupHistory 的求值。</summary>
     public List<Dictionary<string, string>> ForeignBackupRows = new();
+    /// <summary>
+    /// msdb.dbo.backupset 里本实例的日志备份历史：产品的 BACKUP LOG 自动登记；别的工具做的备份由测试直接追加。
+    /// 产品按「设备路径 LIKE 本模块备份目录前缀」区分自己的备份与外部备份，假引擎按 SQL Server LIKE 语义如实求值。
+    /// </summary>
+    public readonly List<FakeLogBackupHistory> LogBackupHistory = new();
+    public readonly object HistoryLock = new();
     public List<Dictionary<string, string>> ServiceAccountRows = new();
     public string LoginFingerprint = "3|2026-10-15T10:00:00";
     internal List<Dictionary<string, string>>? HeaderRows;
@@ -95,7 +128,20 @@ public sealed class FakeSqlInstance
     internal readonly List<FakeSqlLogin> Logins = new();
     internal readonly object LoginLock = new();
 
-    public FakeSqlInstance(string name) { Name = name; }
+    /// <summary>SERVERPROPERTY('MachineName')：默认每个假实例各在一台「机器」上；测试把它设成与本机实例相同即可模拟自引用。</summary>
+    public string MachineName;
+    /// <summary>SERVERPROPERTY('InstanceName')：默认实例按真实引擎返回 NULL，假实例统一写成 MSSQLSERVER 参与比对。</summary>
+    public string InstanceName = "MSSQLSERVER";
+    /// <summary>对端 sys.master_files 里指向种子 MOVE 目标路径的记录（path / owner），模拟「目标文件被别的数据库占用」。</summary>
+    public List<Dictionary<string, string>> FileOwners = new();
+    /// <summary>对端盘上「存在但不属于任何数据库」的文件路径（xp_fileexist 返回存在的），模拟分离后留下的旧文件。</summary>
+    public HashSet<string> ExistingFiles = new(StringComparer.OrdinalIgnoreCase);
+
+    public FakeSqlInstance(string name)
+    {
+        Name = name;
+        MachineName = name + "-host";
+    }
 
     public FakeSqlDatabase Database(string name, bool withFullBackup = true)
     {
@@ -221,7 +267,20 @@ public sealed class SqlServerFakeEngine
         ct.ThrowIfCancellationRequested();
         var injected = instance.BeforeExec?.Invoke(sql);
         if (injected is not null) throw injected;
-        if (instance.OnExec is not null) instance.OnExec(sql, ct).GetAwaiter().GetResult();
+        // 全量备份的检查点在语句开始时落下（早于模拟的耗时）：耗时期间测试线程的写入不在全量里
+        var backingUp = sql.StartsWith("BACKUP DATABASE", StringComparison.OrdinalIgnoreCase)
+            ? instance.Find(BackupOrRestore.Match(sql).Groups["db"].Value)
+            : null;
+        if (backingUp is not null) backingUp.CheckpointLsn = backingUp.Lsn;
+        try
+        {
+            if (instance.OnExec is not null) instance.OnExec(sql, ct).GetAwaiter().GetResult();
+        }
+        catch
+        {
+            if (backingUp is not null) backingUp.CheckpointLsn = null; // 没跑起来的备份不留检查点
+            throw;
+        }
 
         var statement = BackupOrRestore.Match(sql);
         if (statement.Success)
@@ -294,28 +353,40 @@ public sealed class SqlServerFakeEngine
         if (instance.LockedFiles.Contains(path))
             ThrowSql(3201, $"Cannot open backup device '{path}'. Operating system error 32(The process cannot access the file because it is being used by another process.)", 3013);
 
-        // 日志备份覆盖 [上一个备份末尾, 当前日志末尾)；NORECOVERY 把库留在还原态（只读库除外——实测保持 ONLINE 只读）
+        // 日志备份覆盖 [链起点, 当前日志末尾)：链起点 = 上一个日志备份的末尾，但全量备份落下检查点之后从检查点起算
+        // （真实引擎：全量备份之后的第一个日志备份 FirstLSN = 该全量的 CheckpointLSN）。NORECOVERY 把库留在还原态（只读库除外——实测保持 ONLINE 只读）
         // 快照必须先于写文件：测试线程可能在这期间写入，先算内容再推进 LSN 会造出并不存在的断链
-        var text = FakeBackupFile.LogText(database);
+        var text = FakeBackupFile.LogText(database, FakeBackupFile.LogChainStart(database));
         File.WriteAllText(path, text);
         if (FakeSqlInstance.Contains(options, "NORECOVERY") && !database.ReadOnly) database.State = "RESTORING";
         database.RestoredLsn = long.Parse(text.Split('|')[3]);
+        lock (instance.HistoryLock)
+            instance.LogBackupHistory.Add(new FakeLogBackupHistory(dbName, path, DateTime.UtcNow) { CopyOnly = FakeSqlInstance.Contains(options, "COPY_ONLY") });
     }
 
     private static void BackupDatabase(FakeSqlInstance instance, string dbName, string rest, string options)
     {
         var database = Require(instance, dbName);
-        if (FakeSqlInstance.Contains(options, "COMPRESSION") && !instance.SupportsBackupCompression)
-            ThrowSql(1844, "BACKUP DATABASE WITH COMPRESSION is not supported on Express Edition (64-bit).", 3013);
-        var paths = DiskPattern.Matches(rest).Cast<Match>().Select(m => m.Groups[1].Value).ToList();
-        if (instance.DiskFull)
-            ThrowSql(3202, $"Write on \"{paths[0]}\" failed: 112(There is not enough space on the disk.)", 3013);
-        var dir = Path.GetDirectoryName(paths[0]) ?? "";
-        if (instance.NotWritableDirs.Contains(dir))
-            ThrowSql(3201, $"Cannot open backup device '{paths[0]}'. Operating system error 5(Access is denied.)", 3013);
-        foreach (var p in paths) File.WriteAllText(p, FakeBackupFile.FullText(database));
-        database.HasFullBackup = true;
-        database.RestoredLsn = database.Lsn;
+        try
+        {
+            if (FakeSqlInstance.Contains(options, "COMPRESSION") && !instance.SupportsBackupCompression)
+                ThrowSql(1844, "BACKUP DATABASE WITH COMPRESSION is not supported on Express Edition (64-bit).", 3013);
+            var paths = DiskPattern.Matches(rest).Cast<Match>().Select(m => m.Groups[1].Value).ToList();
+            if (instance.DiskFull)
+                ThrowSql(3202, $"Write on \"{paths[0]}\" failed: 112(There is not enough space on the disk.)", 3013);
+            var dir = Path.GetDirectoryName(paths[0]) ?? "";
+            if (instance.NotWritableDirs.Contains(dir))
+                ThrowSql(3201, $"Cannot open backup device '{paths[0]}'. Operating system error 5(Access is denied.)", 3013);
+            // 全量的重做起点 = 语句开始时的检查点。备份期间若有日志备份（链起点已被推到检查点之后），链起点只前进不后退
+            var checkpoint = database.CheckpointLsn ?? database.Lsn;
+            foreach (var p in paths) File.WriteAllText(p, FakeBackupFile.FullText(database, checkpoint));
+            database.HasFullBackup = true;
+            if (database.RestoredLsn < checkpoint) database.RestoredLsn = checkpoint;
+        }
+        finally
+        {
+            database.CheckpointLsn = null;
+        }
     }
 
     private static void RestoreLog(FakeSqlInstance instance, string dbName, string rest, string options)
@@ -479,18 +550,28 @@ public sealed class SqlServerFakeEngine
 
         if (FakeSqlInstance.Contains(sql, "xp_fixeddrives"))
         {
+            // 产品把结果接进表变量再按自己的列名输出（扩展过程原始列名是否本地化没有保证）
             var drives = new List<Dictionary<string, string>>();
             foreach (var kv in instance.DriveFreeMB)
-                drives.Add(new(StringComparer.OrdinalIgnoreCase) { ["Drive"] = kv.Key, ["MB Free"] = kv.Value });
+                drives.Add(new(StringComparer.OrdinalIgnoreCase) { ["Drive"] = kv.Key, ["MBFree"] = kv.Value });
             return drives;
         }
-        if (FakeSqlInstance.Contains(sql, "msdb.dbo.backupset")) return new(instance.ForeignBackupRows);
+        if (FakeSqlInstance.Contains(sql, "msdb.dbo.backupset")) return ForeignLogBackupQuery(instance, sql);
         if (FakeSqlInstance.Contains(sql, "sys.dm_server_services"))
         {
             var accounts = new List<Dictionary<string, string>>();
             if (instance.ServiceAccountRows.Count > 0) accounts.AddRange(instance.ServiceAccountRows);
             else accounts.Add(new(StringComparer.OrdinalIgnoreCase) { ["service_account"] = instance.ServiceAccount });
             return accounts;
+        }
+        if (FakeSqlInstance.Contains(sql, "DB_NAME(mf.database_id)"))
+            return new(instance.FileOwners);
+        if (FakeSqlInstance.Contains(sql, "xp_fileexist"))
+        {
+            // 对端盘上有没有这个文件：按本机磁盘 + 测试显式声明的 ExistingFiles 应答
+            var path = PathArgPattern.Match(sql).Groups[1].Value;
+            var exists = instance.ExistingFiles.Contains(path) || File.Exists(path);
+            return new() { new(StringComparer.OrdinalIgnoreCase) { ["FileExists"] = exists ? "1" : "0", ["IsDirectory"] = "0" } };
         }
         if (FakeSqlInstance.Contains(sql, "InstanceDefaultDataPath"))
             return new() { new(StringComparer.OrdinalIgnoreCase) { ["DataPath"] = @"C:\PeerData\", ["LogPath"] = @"C:\PeerLog\" } };
@@ -512,13 +593,57 @@ public sealed class SqlServerFakeEngine
         {
             var database = instance.Find(DbOf(sql));
             if (database is null) return new List<Dictionary<string, string>>();
-            return new() { new(StringComparer.OrdinalIgnoreCase) { ["state_desc"] = database.State, ["is_read_only"] = database.ReadOnly ? "True" : "False" } };
+            // 与真实 sys.databases 同列：state 数值（0=ONLINE，1=RESTORING）、is_read_only、state_desc 文本
+            return new() { new(StringComparer.OrdinalIgnoreCase) { ["state"] = database.State == "ONLINE" ? "0" : database.State == "RESTORING" ? "1" : "4", ["is_read_only"] = database.ReadOnly ? "True" : "False", ["state_desc"] = database.State } };
         }
         return new List<Dictionary<string, string>>();
     }
 
     private static List<string> NamesOf(string sql) =>
         Regex.Matches(sql, @"'(?<n>[^']*)'").Cast<Match>().Select(m => m.Groups["n"].Value).ToList();
+
+    // ---------- msdb.dbo.backupset（外部日志备份检测）----------
+
+    /// <summary>LIKE 谓词：LIKE 或 NOT LIKE，ESCAPE 子句可有可无（转义符按谓词各自生效，不跨谓词）。</summary>
+    private static readonly Regex LikePredicate = new(@"(?<not>NOT\s+)?LIKE\s+N?'((?:[^']|'')*)'(?:\s+ESCAPE\s+'(?<esc>[^'])')?", RegexOptions.Compiled);
+    private static readonly Regex HoursBack = new(@"DATEADD\(hour,\s*-(\d+),\s*GETDATE\(\)\)", RegexOptions.Compiled);
+
+    /// <summary>
+    /// 按产品的查询语义求值：@own = 设备路径匹配第一个 LIKE 谓词（认本模块自己的备份）的最近一次日志备份时间，
+    /// 没有则为「现在 − N 小时」；返回晚于 @own、非 COPY_ONLY 且设备满足第二个谓词（NOT LIKE，排除本模块自己的备份）的行（最近 5 条）。
+    /// 每个谓词的模式与转义符各自从 SQL 文本里取，按 SQL Server LIKE 语义求值——产品写错了转义符，这里就会如实暴露后果。
+    /// </summary>
+    private static List<Dictionary<string, string>> ForeignLogBackupQuery(FakeSqlInstance instance, string sql)
+    {
+        lock (instance.HistoryLock)
+        {
+            if (instance.ForeignBackupRows.Count > 0) return new(instance.ForeignBackupRows);
+            var dbName = DbOf(sql);
+            var predicates = LikePredicate.Matches(sql).Cast<Match>().ToList();
+            if (predicates.Count < 2) return new List<Dictionary<string, string>>();
+            string PatternOf(Match m) => m.Groups[1].Value.Replace("''", "'");
+            char EscapeOf(Match m) => m.Groups["esc"].Success ? m.Groups["esc"].Value[0] : '\0';
+            var ownPattern = PatternOf(predicates[0]);
+            var ownEscape = EscapeOf(predicates[0]);
+            var foreignPattern = PatternOf(predicates[1]);
+            var foreignEscape = EscapeOf(predicates[1]);
+            var hoursBack = HoursBack.Match(sql);
+            var hours = hoursBack.Success ? int.Parse(hoursBack.Groups[1].Value) : 24;
+
+            var history = instance.LogBackupHistory.Where(h => string.Equals(h.Database, dbName, StringComparison.OrdinalIgnoreCase)).ToList();
+            var ownTimes = history.Where(h => FakeSqlLike.Matches(h.Device, ownPattern, ownEscape)).Select(h => h.FinishUtc).ToList();
+            var since = ownTimes.Count > 0 ? ownTimes.Max() : DateTime.UtcNow.AddHours(-hours);
+            return history
+                .Where(h => !h.CopyOnly && h.FinishUtc > since && !FakeSqlLike.Matches(h.Device, foreignPattern, foreignEscape))
+                .OrderByDescending(h => h.FinishUtc)
+                .Take(5)
+                .Select(h => new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["info"] = h.FinishUtc.ToString("yyyy-MM-dd HH:mm:ss") + " 由 " + h.UserName + " 备份到 " + h.Device,
+                })
+                .ToList();
+        }
+    }
 
     /// <summary>登录名目录行：names 为空 = 全部；full=false 只给 name/sid_hex（SID 映射查询），true 给全部字段。</summary>
     private static List<Dictionary<string, string>> LoginRows(FakeSqlInstance instance, List<string>? names, bool full)
@@ -537,6 +662,8 @@ public sealed class SqlServerFakeEngine
                 else
                 {
                     row["type_desc"] = login.TypeDesc;
+                    // sys.server_principals.type 数值/单字符列：S=SQL_LOGIN，U=WINDOWS_LOGIN，G=WINDOWS_GROUP
+                    row["type_code"] = login.TypeDesc == "SQL_LOGIN" ? "S" : login.TypeDesc == "WINDOWS_LOGIN" ? "U" : login.TypeDesc == "WINDOWS_GROUP" ? "G" : "R";
                     row["sid_hex"] = login.SidHex;
                     row["is_disabled"] = login.Disabled ? "True" : "False";
                     row["default_database_name"] = login.DefaultDatabase;
@@ -572,10 +699,15 @@ public sealed class SqlServerFakeEngine
         var injected = instance.BeforeExec?.Invoke(sql);
         if (injected is not null) throw injected;
         if (FakeSqlInstance.Contains(sql, "ProductVersion")) return instance.ProductVersion;
+        if (FakeSqlInstance.Contains(sql, "SERVERPROPERTY('MachineName')")) return instance.MachineName + "|" + instance.InstanceName;
+        if (FakeSqlInstance.Contains(sql, "CAST(recovery_model AS int)"))
+            return database is null ? "" : database.RecoveryModel == "SIMPLE" ? "3" : database.RecoveryModel == "BULK_LOGGED" ? "2" : database.RecoveryModel == "FULL" ? "1" : "";
         if (FakeSqlInstance.Contains(sql, "recovery_model_desc")) return database?.RecoveryModel ?? "";
         if (FakeSqlInstance.Contains(sql, "MAX(modify_date)")) return instance.LoginFingerprint;
         if (FakeSqlInstance.Contains(sql, "sys.dm_database_encryption_keys")) return database is { Encrypted: true } ? "1" : "0";
         if (FakeSqlInstance.Contains(sql, "SUM(size)")) return (database?.DataBytes ?? 0).ToString();
+        if (FakeSqlInstance.Contains(sql, "physical_name") && FakeSqlInstance.Contains(sql, "type = 1"))
+            return instance.LogFilePath;
         if (FakeSqlInstance.Contains(sql, "FilestreamConfiguredLevel")) return instance.FilestreamLevel;
         if (FakeSqlInstance.Contains(sql, "containment")) return "0";
         if (FakeSqlInstance.Contains(sql, "type = 2")) return (database?.FileStreamContainers ?? 0).ToString();
@@ -586,12 +718,22 @@ public sealed class SqlServerFakeEngine
     /// <summary>备份文件内容（测试与假引擎共用）。</summary>
     public static class FakeBackupFile
     {
-        /// <summary>日志备份：覆盖 [上一个备份末尾, 当前日志末尾)。</summary>
-        public static string LogText(FakeSqlDatabase database) =>
-            $"LOG|{database.FamilyGuid}|{database.RestoredLsn}|{database.Lsn}|{database.Name}";
+        /// <summary>日志链起点：上一个日志备份的末尾；全量备份的检查点之后（备份进行中或刚结束）从检查点起算。</summary>
+        public static long LogChainStart(FakeSqlDatabase database) =>
+            database.CheckpointLsn is long checkpoint && checkpoint > database.RestoredLsn ? checkpoint : database.RestoredLsn;
 
-        /// <summary>全量备份：基准 LSN = 当前日志末尾。</summary>
-        public static string FullText(FakeSqlDatabase database) =>
-            $"FULL|{database.FamilyGuid}|{database.Lsn}|{database.Name}|{new string('x', 2000)}";
+        /// <summary>日志备份：覆盖 [链起点, 当前日志末尾)。</summary>
+        public static string LogText(FakeSqlDatabase database) => LogText(database, LogChainStart(database));
+
+        /// <summary>日志备份：覆盖 [firstLsn, 当前日志末尾)。测试直接造文件时用。</summary>
+        public static string LogText(FakeSqlDatabase database, long firstLsn) =>
+            $"LOG|{database.FamilyGuid}|{firstLsn}|{database.Lsn}|{database.Name}";
+
+        /// <summary>全量备份：重做起点 = 当前日志末尾。</summary>
+        public static string FullText(FakeSqlDatabase database) => FullText(database, database.Lsn);
+
+        /// <summary>全量备份：重做起点 = checkpointLsn（语句开始时的检查点）。</summary>
+        public static string FullText(FakeSqlDatabase database, long checkpointLsn) =>
+            $"FULL|{database.FamilyGuid}|{checkpointLsn}|{database.Name}|{new string('x', 2000)}";
     }
 }

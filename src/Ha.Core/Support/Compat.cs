@@ -638,8 +638,10 @@ public static class OsCompat
         return Environment.OSVersion.Version;
     }
 
-    /// <summary>产品最低支持版本：Windows Server 2008 SP2（内核 6.0.6002，Vista 内核同代）。</summary>
-    public static readonly Version MinimumSupported = new(6, 0, 6002);
+    /// <summary>产品最低支持版本：Windows 7 SP1 / Server 2008 R2 SP1（内核 6.1.7601）。
+    /// 交付物统一 net48 轨，而 .NET Framework 4.8 装不上更早的系统——Server 2008（非 R2）、
+    /// Vista、Windows 8（非 8.1）、Win10 1507/1511、全部 32 位均不在支持范围。</summary>
+    public static readonly Version MinimumSupported = new(6, 1, 7601);
 
     /// <summary>等价 OperatingSystem.IsWindows()（net4x 无该类型；平台恒真性由环境判定保持）。</summary>
     public static bool IsWindows()

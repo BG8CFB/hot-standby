@@ -259,6 +259,20 @@ public sealed class EventHookConfig
     public int TimeoutSec { get; set; } = 30;
 }
 
+/// <summary>
+/// 计划内切换（手动倒换 / 手动接管 / 自动回切）的排空参数。排空分两段：冻结之前先预排空一次（应用不停、
+/// 业务不中断，只求把滞后压到很小），冻结并停止受控服务之后再终排空（此时通常只需几秒）。
+/// 业务中断时间 ≈ 终排空耗时 + 对端升主耗时。两节点共享同一份配置，所以请求方与让出方对预算的预期一致。
+/// </summary>
+public sealed class SwitchoverConfig
+{
+    /// <summary>预排空预算（秒），默认 30；0=跳过预排空。预算内没追平也继续往下走，不回滚。</summary>
+    public int PreDrainBudgetSec { get; set; } = 30;
+
+    /// <summary>终排空预算（秒，全部任务共享），默认 60。未排空则取消本次切换并恢复服务（RPO=0 优先）。</summary>
+    public int DrainBudgetSec { get; set; } = 60;
+}
+
 /// <summary>集群总配置。两节点对等，各自持有同一份配置副本。</summary>
 public sealed class ClusterConfig
 {
@@ -296,6 +310,9 @@ public sealed class ClusterConfig
 
     /// <summary>回切策略（默认手动；详见 FailbackConfig 注释）。</summary>
     public FailbackConfig Failback { get; set; } = new();
+
+    /// <summary>计划内切换的排空预算（详见 SwitchoverConfig 注释）。集群级字段，随配置同步到对端。</summary>
+    public SwitchoverConfig Switchover { get; set; } = new();
 
     /// <summary>受控服务健康巡检（默认关闭；详见 AppMonitorConfig 注释）。</summary>
     public AppMonitorConfig AppMonitor { get; set; } = new();

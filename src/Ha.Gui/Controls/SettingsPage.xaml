@@ -3,14 +3,15 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:ctl="clr-namespace:Ha.Gui.Controls">
     <!--
-      设置页外壳（规格 1/2 §2.2；本批只做外壳）：左边分组列表（200 宽），右边该分组的说明、当前取值摘要，
-      以及打开对应对话框的入口。真正的表单由对话框批次填进来；纵向滚动条只出现在右侧内容区。
+      设置页（规格 2/2 §5.2）：左边分组列表（200 宽），右边是这一组的标题、真正的表单（Settings/ 下一个分组一个 UserControl）、
+      以及底部固定的「应用」一行。表单区自己纵向滚动；表单实例在分组切换与轮询之间保持不变，用户的输入不会被刷新打断。
     -->
     <UserControl.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
                 <ResourceDictionary Source="/HotHA.Gui;component/Themes/Styles.xaml" />
                 <ResourceDictionary Source="/HotHA.Gui;component/Themes/Icons.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Dialogs/DialogResources.xaml" />
             </ResourceDictionary.MergedDictionaries>
         </ResourceDictionary>
     </UserControl.Resources>
@@ -46,9 +47,41 @@
 
         <Border Grid.Row="2" Grid.Column="2" Background="{StaticResource BrushCard}" BorderBrush="{StaticResource BrushLine}"
                 BorderThickness="1" CornerRadius="8" SnapsToDevicePixels="True">
-            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                <StackPanel x:Name="ContentHost" Margin="20" />
-            </ScrollViewer>
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <StackPanel Margin="20,16,20,0">
+                    <TextBlock x:Name="HeaderTitle" Style="{StaticResource TextPageTitle}" TextWrapping="Wrap" />
+                    <TextBlock x:Name="HeaderHint" Style="{StaticResource TextCaption}" TextWrapping="Wrap" Margin="0,4,0,0" />
+                    <Border x:Name="HeaderNotice" Style="{StaticResource WarnBar}" Margin="0,12,0,0" Visibility="Collapsed">
+                        <TextBlock x:Name="HeaderNoticeText" TextWrapping="Wrap" />
+                    </Border>
+                </StackPanel>
+
+                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="20,12,20,0">
+                    <StackPanel x:Name="ContentHost" />
+                </ScrollViewer>
+
+                <Border x:Name="Footer" Grid.Row="2" BorderBrush="{StaticResource BrushLine}" BorderThickness="0,1,0,0"
+                        Padding="20,10,20,12" Visibility="Collapsed">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Margin="0,0,16,0">
+                            <TextBlock x:Name="StatusText" FontSize="13" Foreground="{StaticResource BrushTextSecondary}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                            <Button x:Name="BtnRevert" Style="{StaticResource BtnGhost}" Content="还原修改" HorizontalAlignment="Left"
+                                    MinHeight="26" Height="26" FontSize="12" Padding="8,0" Margin="-8,2,0,0" Visibility="Collapsed" Click="BtnRevert_Click" />
+                        </StackPanel>
+                        <Button x:Name="BtnApply" Grid.Column="1" Style="{StaticResource BtnCommit}" Content="应用" VerticalAlignment="Center" Click="BtnApply_Click" />
+                    </Grid>
+                </Border>
+            </Grid>
         </Border>
     </Grid>
 </UserControl>

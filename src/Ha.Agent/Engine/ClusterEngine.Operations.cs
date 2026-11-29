@@ -51,6 +51,22 @@ public sealed partial class ClusterEngine
         return await result.ConfigureAwait(false);
     }
 
+    /// <summary>对端指令专用的提交：未被受理（执行器忙 / 引擎已停止 / 退出）时返回带
+    /// <see cref="PeerCommandResult.BusySentinel"/> 的错误——发起侧据此把「忙」按「状态未知、可能正在升主」
+    /// 的等待语义处理，而不是当作明确拒绝立即收回主角色强绑 VIP。</summary>
+    private async Task<string?> SubmitPeerCommandAsync(TransitionRequest request)
+    {
+        var executor = _executor;
+        if (executor is null) return PeerCommandResult.BusySentinel + "引擎未运行";
+        var rejected = executor.Submit(request, out var result);
+        if (rejected is not null || result is null)
+        {
+            _log.Warn($"对端指令未被受理：{rejected}");
+            return PeerCommandResult.BusySentinel + (rejected ?? "引擎未运行");
+        }
+        return await result.ConfigureAwait(false);
+    }
+
     /// <summary>两节点协议版本不一致（滚动升级中途）时拒绝计划内切换；非计划接管不受影响。</summary>
     private string? ProtocolMismatchError(string action)
     {
@@ -60,7 +76,7 @@ public sealed partial class ClusterEngine
     }
 
     /// <summary>
-    /// 人工手动倒换（主机侧发起的计划内切换，DESIGN §4.3）：静默本机 → 排空 → 释放 VIP 并降备 → 对端升主。
+    /// 人工手动倒换（主机侧发起的计划内切换，DESIGN §4.3）：预排空、静默本机、终排空、释放 VIP 并降备 → 对端升主。
     /// 对端升不起来（副本未就绪等）时本机收回主角色，服务恢复——不再出现「对端先升主、本机后降级」的双主与丢写窗口。
     /// force=true（CLI --force）越过回切偏差校验与 VIP 冲突探测。返回 null=成功，否则中文原因。
     /// </summary>
@@ -69,7 +85,12 @@ public sealed partial class ClusterEngine
         var pre = OpPreflight();
         if (pre is not null) return pre;
         NodeRole role;
-        lock (_stateLock) role = _role;
+        bool peerAlive;
+        lock (_stateLock)
+        {
+            role = _role;
+            peerAlive = _obs.PeerAlive;
+        }
         if (role != NodeRole.Primary) return "本机不是主节点，无需倒换";
 
         // 回切偏差校验：被动侧存在本机没有的多余 / 更新文件超过阈值时拒绝倒换
@@ -78,6 +99,8 @@ public sealed partial class ClusterEngine
             var dvErr = await CheckSwitchDivergenceAsync("手动倒换").ConfigureAwait(false);
             if (dvErr is not null) return dvErr;
         }
+        // 对端离线就不开始：让出之后没人接管，排空也送不出去，白付一次停服再收回
+        if (!peerAlive) return "对端不在线，无法执行计划内切换（对端恢复在线后重试；确需让出请先恢复对端）";
         var mismatch = ProtocolMismatchError("计划内切换");
         if (mismatch is not null) return mismatch;
 
@@ -95,7 +118,7 @@ public sealed partial class ClusterEngine
         }
 
         var session = Guid.NewGuid().ToString("N");
-        _log.Info("手动倒换：先静默本机并把数据排空到对端，再命令对端升主…");
+        _log.Info("手动倒换：先预排空、再静默本机并把数据终排空到对端，最后命令对端升主…");
         return await SubmitAsync(new TransitionRequest
         {
             Kind = TransitionKind.SwitchoverOut,
@@ -105,28 +128,36 @@ public sealed partial class ClusterEngine
             SessionId = session,
             Force = force,
             RequireCatchUp = true,
-            CatchUpBudget = SwitchoverDrainBudget,
+            CatchUpBudget = DrainBudget,
         }).ConfigureAwait(false);
     }
 
     /// <summary>
     /// 备机侧手动接管。对端在线时走计划内切换（备机侧发起，DESIGN §4.3）：
-    /// 先请求对端静默、排空并让出主角色，对端到达不可逆点后本机做最终追平再升主；对端不在线时直接带守卫接管。
-    /// 与强制接管的区别：协调式，对端仍为主时不抢。返回 null=接管已执行。
+    /// 先请求对端预排空、静默、终排空并让出主角色，对端到达不可逆点后本机做最终追平再升主（升主前互锁复核对端确已让出）；
+    /// 对端不在线时直接带守卫接管。与强制接管的区别：协调式，对端仍为主时不抢。返回 null=接管已执行。
     /// </summary>
     public async Task<string?> ManualTakeoverAsync()
     {
         var pre = OpPreflight();
         if (pre is not null) return pre;
         NodeRole role;
-        bool peerAlive;
+        bool peerAlive, isolated;
         lock (_stateLock)
         {
             role = _role;
             peerAlive = _obs.PeerAlive;
+            isolated = _obs.Isolated;
         }
-        if (role == NodeRole.Primary) return "本机已是主节点，无需接管";
         if (role == NodeRole.Unknown) return "引擎尚未完成启动协商，请稍后重试";
+        if (role == NodeRole.Primary)
+        {
+            // 隔离自停不改角色：仍是主节点却已停服、无 VIP。协调式接管在这里没有意义（没有「在任主」可请求），
+            // 恢复服务的入口是强制接管
+            return isolated
+                ? "本机处于隔离自停态（角色仍是主节点，但受控服务已停、虚拟 IP 已释放）：请使用「强制接管」恢复服务"
+                : "本机已是主节点，无需接管";
+        }
 
         var hasSwitchoverChannel = _peerSwitchover is not null || _peerDemote is not null;
         if (!peerAlive || !hasSwitchoverChannel)
@@ -138,88 +169,166 @@ public sealed partial class ClusterEngine
                 Reason = !hasSwitchoverChannel && peerAlive ? "备机手动接管（无协调通道）" : "备机手动接管（对端离线）",
                 ReasonKind = FailoverReason.ManualCommand,
                 FromRole = role,
-                LegacyPeerDirected = peerAlive, // 无协调通道而强行升主：代次对齐对端，过渡窗口内的仲裁与指令一致
             }).ConfigureAwait(false);
         }
 
         var mismatch = ProtocolMismatchError("计划内切换");
         if (mismatch is not null) return mismatch;
+        return await CoordinatedTakeoverAsync("备机手动接管（对端已让出）", FailoverReason.ManualCommand, automatic: false).ConfigureAwait(false);
+    }
 
+    /// <summary>
+    /// 协调式接管（DESIGN §4.3 备机侧发起）：请求现任主机让出 → 观测窗 → 提交 SwitchoverIn（升主前再互锁复核）。
+    /// 手动接管与自动回切共用这一入口。会话标识从发出让出请求起就随心跳携带、直到升主完成：现任主机据此知道
+    /// 本机正在为升主干活，不在本机升主途中收回主角色。返回 null=本机已升主；否则为原因。
+    /// </summary>
+    private async Task<string?> CoordinatedTakeoverAsync(string reason, FailoverReason reasonKind, bool automatic)
+    {
         var session = Guid.NewGuid().ToString("N");
-        // 请求对端让出：预算 = 排空预算 + 停服务预算 + 余量；旧式对端没有新端点时由通道回退到 /peer/demote
-        var timeoutMs = (int)(SwitchoverDrainBudget + ServiceGuard.RoleChangeBudget + TimeSpan.FromSeconds(15)).TotalMilliseconds;
+        var drainBudget = DrainBudget;
+        var preDrainBudget = PreDrainBudget;
+        // 请求超时 = 预排空 + 终排空 + 停服务预算 + 余量：覆盖对端到达不可逆点之前的最长合法耗时，不让请求方
+        // 在对端仍在排空时报「已取消」而主机照常让出
+        var timeoutMs = (int)(preDrainBudget + drainBudget + ServiceGuard.RoleChangeBudget + TimeSpan.FromSeconds(15)).TotalMilliseconds;
         long peerEpochAtCommand;
-        lock (_stateLock) peerEpochAtCommand = _obs.LastPeerEpoch;
-        _log.Info("手动接管：请求对端静默、排空并让出主角色…");
-        string? channelErr;
+        NodeRole role;
+        lock (_stateLock)
+        {
+            peerEpochAtCommand = _obs.LastPeerEpoch;
+            role = _role;
+        }
+        if (role != NodeRole.Standby) return "本机角色已变化，取消协调接管";
+        if (_peerSwitchover is null && _peerDemote is null)
+            return "没有可用的对端命令通道，无法请求现任主机让出——本机保持备节点";
+
+        // 自动回切前的偏差校验：被动侧有本机没有的多余 / 更新文件时阻断，
+        // 让在任主继续服务。必须在请求现任主机让出之前做：先叫对端让出再发现自己回不去，集群要白经历一次收回
+        if (reasonKind == FailoverReason.AutoFailback && _cfg.Failback.VerifyBeforeSwitch)
+        {
+            var dvErr = await CheckSwitchDivergenceAsync("自动回切").ConfigureAwait(false);
+            if (dvErr is not null)
+            {
+                _log.Error($"自动回切被偏差校验阻断: {dvErr}（保持当前主继续服务，差异消除后自动放行）");
+                lock (_stateLock)
+                {
+                    _obs.LastFailbackError = $"偏差校验阻断：{dvErr}";
+                    _obs.LastFailbackErrorUtc = NowUtc;
+                    _obs.GateSinceUtc = null; // 重新计时（差异消除需至少一个比对周期）
+                }
+                return dvErr;
+            }
+        }
+
+        BeginSession(TransitionKind.SwitchoverIn, session);
         try
         {
-            channelErr = _peerSwitchover is not null
-                ? await _peerSwitchover(_cfg.Peer.PeerAddress, session, timeoutMs).ConfigureAwait(false)
-                : await _peerDemote!(_cfg.Peer.PeerAddress, timeoutMs).ConfigureAwait(false);
-        }
-        catch (Exception ex) { channelErr = ex.Message; }
-        if (channelErr is not null)
-            _log.Warn($"手动接管：对端让出指令未确认（{channelErr}），按观测窗口等待对端降为备节点");
-
-        // 观测窗：对端「备节点心跳且代次抬升」是降级真实发生的可信证据
-        var waitBudget = TimeSpan.FromMilliseconds(Math.Max(10_000, _cfg.Heartbeat.IntervalMs * 5 + 2_000));
-        var peerStandbyObserved = false;
-        var deadline = DateTime.UtcNow + waitBudget;
-        while (DateTime.UtcNow < deadline)
-        {
-            if (channelErr is null) break; // 指令已被对端确认：不必再等
-            lock (_stateLock)
+            _log.Info($"{(reasonKind == FailoverReason.AutoFailback ? "自动回切" : "手动接管")}：请求对端预排空、静默并让出主角色…");
+            string? channelErr;
+            DateTime? ackedUtc = null;
+            try
             {
-                if (_obs.PeerAlive && _obs.LastPeerRole == NodeRole.Standby && _obs.LastPeerEpoch > peerEpochAtCommand)
+                channelErr = _peerSwitchover is not null
+                    ? await _peerSwitchover(_cfg.Peer.PeerAddress, session, (int)drainBudget.TotalMilliseconds, timeoutMs).ConfigureAwait(false)
+                    : await _peerDemote!(_cfg.Peer.PeerAddress, timeoutMs).ConfigureAwait(false);
+                if (channelErr is null) ackedUtc = NowUtc;
+            }
+            catch (Exception ex) { channelErr = ex.Message; }
+            if (channelErr is not null)
+                _log.Warn($"{(reasonKind == FailoverReason.AutoFailback ? "自动回切" : "手动接管")}：对端让出指令未确认（{channelErr}），按观测窗口等待对端降为备节点");
+
+            // 观测窗：对端「备节点心跳且代次抬升」是降级真实发生的可信证据
+            var waitBudget = TimeSpan.FromMilliseconds(Math.Max(10_000, _cfg.Heartbeat.IntervalMs * 5 + 2_000));
+            var deadline = NowUtc + waitBudget;
+            while (channelErr is not null && ackedUtc is null && NowUtc < deadline)
+            {
+                lock (_stateLock)
                 {
-                    peerStandbyObserved = true;
-                    break;
+                    if (_obs.PeerAlive && _obs.LastPeerRole == NodeRole.Standby && _obs.LastPeerEpoch > peerEpochAtCommand)
+                        ackedUtc = NowUtc;
+                }
+                if (ackedUtc is null) await Task.Delay(200).ConfigureAwait(false);
+            }
+            if (channelErr is not null && ackedUtc is null)
+            {
+                lock (_stateLock)
+                {
+                    // 对端仍发主节点心跳=降级未发生（拒绝继续，防双主竞写）；已备但样本未达「代次抬升」则继续接管
+                    if (_obs.PeerAlive && _obs.LastPeerRole == NodeRole.Primary)
+                        return "未观测到对端降级完成（对端仍为主节点心跳）——已取消接管，请检查对端状态后重试";
+                    if (_obs.PeerAlive && _obs.LastPeerRole == NodeRole.Standby) ackedUtc = NowUtc;
+                }
+                if (ackedUtc is null) return "未观测到对端降级完成（对端心跳不可达）——已取消接管，请检查对端状态后重试";
+            }
+
+            // 请求期间本机角色可能已变（对端中途宕机、接管仲裁先行升主）
+            lock (_stateLock) role = _role;
+            if (role != NodeRole.Standby)
+            {
+                _log.Info($"本机角色已变为 {RoleName(role)}，不再需要协调升主");
+                return null;
+            }
+            // 协调路径坚持追平再切：对端已让出，最终追平失败也会在变更过程中如实告警
+            var err = await SubmitAsync(new TransitionRequest
+            {
+                Kind = TransitionKind.SwitchoverIn,
+                Reason = reason,
+                ReasonKind = reasonKind,
+                FromRole = role,
+                SessionId = session,
+                RequestPeerFirst = false,
+                RequireCatchUp = true,
+                PeerReleasedSinceUtc = ackedUtc,
+                Automatic = automatic,
+            }).ConfigureAwait(false);
+            if (err is not null && reasonKind == FailoverReason.AutoFailback)
+            {
+                lock (_stateLock)
+                {
+                    _obs.LastFailbackError = err;
+                    _obs.LastFailbackErrorUtc = NowUtc;
                 }
             }
-            await Task.Delay(200).ConfigureAwait(false);
+            return err;
         }
-        if (channelErr is not null && !peerStandbyObserved)
+        finally
         {
-            lock (_stateLock)
-            {
-                // 对端仍发主节点心跳=降级未发生（拒绝继续，防双主竞写）；已备但样本未达「代次抬升」则继续接管
-                if (_obs.PeerAlive && _obs.LastPeerRole == NodeRole.Primary)
-                    return "未观测到对端降级完成（对端仍为主节点心跳）——已取消接管，请检查对端状态后重试";
-            }
+            // SwitchoverIn 自己管会话标识（它的 finally 也会清）；没走到提交这一步时在这里清
+            EndSession();
         }
-        // 协调路径坚持追平再切：对端已让出，最终追平失败也会在变更过程中如实告警
-        return await SubmitAsync(new TransitionRequest
-        {
-            Kind = TransitionKind.SwitchoverIn,
-            Reason = "备机手动接管（对端已让出）",
-            ReasonKind = FailoverReason.ManualCommand,
-            FromRole = role,
-            SessionId = session,
-            RequestPeerFirst = false,
-            RequireCatchUp = true,
-        }).ConfigureAwait(false);
     }
 
     /// <summary>
     /// 强制本机升主（人工兜底 op=takeover）：绕过仲裁与数据副本守卫（操作者需自行确认对端已停，
     /// 防脑裂责任在操作者），未就绪任务逐条告警留痕。成功后对端心跳再次出现之前不再自动隔离自停
-    /// （操作者的明确决定优先）。对端心跳仍在线时拒绝。
+    /// （操作者的明确决定优先）。对端心跳仍在线时拒绝。隔离自停态下走「恢复服务」：回绑 VIP、重启受控服务。
     /// </summary>
     public async Task<string?> ForceTakeoverAsync()
     {
         var pre = OpPreflight();
         if (pre is not null) return pre;
         NodeRole role;
-        bool peerAlive;
+        bool peerAlive, isolated;
         lock (_stateLock)
         {
             role = _role;
             peerAlive = _obs.PeerAlive;
+            isolated = _obs.Isolated;
         }
-        if (role == NodeRole.Primary) return null; // 已是主，幂等
         if (role == NodeRole.Unknown) return "引擎尚未完成启动协商，请稍后重试";
         if (peerAlive) return "对端心跳仍在线——为防脑裂拒绝强制接管（请先停止对端 HotHA 服务，或使用手动倒换）";
+        if (role == NodeRole.Primary && !isolated) return null; // 已是主且在服务，幂等
+        if (isolated)
+        {
+            // 隔离自停后的恢复入口：对端不可达且操作者确认由本机继续服务
+            return await SubmitAsync(new TransitionRequest
+            {
+                Kind = TransitionKind.Recover,
+                Reason = "人工强制接管（隔离自停态恢复服务，操作者已确认对端停机）",
+                ReasonKind = FailoverReason.ForceCommand,
+                FromRole = role,
+                Force = true,
+            }).ConfigureAwait(false);
+        }
         return await SubmitAsync(new TransitionRequest
         {
             Kind = TransitionKind.Promote,
@@ -362,7 +471,7 @@ public sealed partial class ClusterEngine
                 return $"{actionName}前偏差检测不可用（{string.Join("；", samples)}）——按「宁可不切也不赌数据」阻断，请检查对端状态后重试";
             if (total > threshold)
                 return $"被动侧存在偏差——{total} 个多余/更新文件（阈值 {threshold}）: {string.Join("；", samples)}。"
-                    + "倒换会让这些旧写入升正、覆盖本机在任期间的写入——请先人工对齐（删除被动侧多余文件或确认以被动侧为准后用 --force 强制倒换)";
+                    + "倒换会让这些旧写入升正、覆盖本机在任期间的写入——请先人工对齐（删除被动侧多余文件或确认以被动侧为准后用 --force 强制倒换）";
             return null;
         }
         catch (Exception ex)
@@ -380,30 +489,58 @@ public sealed partial class ClusterEngine
     public Task<string?> AcceptPeerDirectedTakeoverAsync() => AcceptPeerDirectedTakeoverAsync(null);
 
     /// <summary>
-    /// 计划内切换的升主侧（POST /peer/promote，带会话 id）：对端已让出主角色，本机做最终追平后升主。
+    /// 计划内切换的升主侧（POST /peer/promote，带会话 id）：对端已让出主角色，本机做最终追平后升主（升主前互锁复核）。
     /// 本机升不起来时返回原因——对端据此收回主角色。返回 null=已升主；已是主节点时幂等成功。
+    /// 本机处于隔离自停态（角色仍是主、服务已停、无 VIP）时先恢复服务再应答。
     /// </summary>
     public async Task<string?> AcceptPeerDirectedTakeoverAsync(string? sessionId)
     {
         var pre = OpPreflight();
         if (pre is not null) return pre;
         NodeRole role;
-        lock (_stateLock) role = _role;
-        if (role == NodeRole.Primary) return null; // 已是主，幂等成功
+        bool isolated;
+        lock (_stateLock)
+        {
+            role = _role;
+            isolated = _obs.Isolated;
+        }
+        if (role == NodeRole.Primary && !isolated) return null; // 已是主，幂等成功
         if (role == NodeRole.Unknown) return "引擎尚未完成启动协商，暂不能升主";
-        return await SubmitAsync(sessionId is null
-            ? new TransitionRequest
+
+        if (isolated)
+        {
+            // 隔离自停态：对端已让出、叫本机接管——恢复服务（回绑 VIP、起受控服务）就是对端的「升主」
+            return await SubmitPeerCommandAsync(new TransitionRequest
+            {
+                Kind = TransitionKind.Recover,
+                Reason = "对端发起的计划内切换（本机自隔离态恢复服务）",
+                ReasonKind = FailoverReason.PeerDirected,
+                FromRole = role,
+                SessionId = sessionId,
+                RequireCatchUp = sessionId is not null,
+                Automatic = true,
+            }).ConfigureAwait(false);
+        }
+        if (sessionId is null)
+        {
+            return await SubmitPeerCommandAsync(new TransitionRequest
             {
                 Kind = TransitionKind.Promote,
                 Reason = "对端协调倒换指令",
                 ReasonKind = FailoverReason.PeerDirected,
                 FromRole = role,
-                LegacyPeerDirected = true,
                 RequireCatchUp = true,
                 CatchUpBudget = TakeoverCatchUpBudget,
                 Automatic = true,
-            }
-            : new TransitionRequest
+            }).ConfigureAwait(false);
+        }
+
+        // 带会话的升主：会话标识随心跳携带直到升主完成，对端据此不在本机升主途中收回主角色
+        var receivedUtc = NowUtc;
+        BeginSession(TransitionKind.SwitchoverIn, sessionId);
+        try
+        {
+            return await SubmitPeerCommandAsync(new TransitionRequest
             {
                 Kind = TransitionKind.SwitchoverIn,
                 Reason = "对端发起的计划内切换（本机升主）",
@@ -411,8 +548,14 @@ public sealed partial class ClusterEngine
                 FromRole = role,
                 SessionId = sessionId,
                 RequireCatchUp = true,
+                PeerReleasedSinceUtc = receivedUtc,
                 Automatic = true,
             }).ConfigureAwait(false);
+        }
+        finally
+        {
+            EndSession();
+        }
     }
 
     /// <summary>
@@ -440,9 +583,10 @@ public sealed partial class ClusterEngine
     }
 
     /// <summary>
-    /// 对端发起的计划内切换（POST /peer/switchover {sessionId, budgetMs}）：本机（当前主机）静默、排空，
+    /// 对端发起的计划内切换（POST /peer/switchover {sessionId, budgetMs}）：本机（当前主机）预排空、静默、终排空，
     /// 到达不可逆点（已释放 VIP 并降备）即返回 null——其后的收尾在后台继续，请求方此刻可以升主。
-    /// 不可逆点之前失败（排空未成、执行器忙）返回原因，本机仍是主节点。之后若请求方没在期限内升主，本机收回主角色。
+    /// 不可逆点之前失败（排空未成、受控服务停不下来、请求方掉线、执行器忙）返回原因，本机仍是主节点。
+    /// 之后若请求方没在期限内升主（且不在升主会话内），本机收回主角色。budgetMs ≤0 时用本机配置的终排空预算。
     /// </summary>
     public async Task<string?> AcceptPeerSwitchoverAsync(string? sessionId, int budgetMs = 0)
     {
@@ -464,7 +608,7 @@ public sealed partial class ClusterEngine
             SessionId = sessionId ?? Guid.NewGuid().ToString("N"),
             RequestPeerFirst = true,
             RequireCatchUp = true,
-            CatchUpBudget = budgetMs > 0 ? TimeSpan.FromMilliseconds(budgetMs) : SwitchoverDrainBudget,
+            CatchUpBudget = budgetMs > 0 ? TimeSpan.FromMilliseconds(budgetMs) : DrainBudget,
             Automatic = true,
             Irreversible = irreversible,
         };

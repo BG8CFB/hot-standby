@@ -1,3 +1,4 @@
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text.RegularExpressions;
 using Ha.Core.Contracts;
@@ -19,6 +20,8 @@ public sealed partial class SqlServerSyncProvider
 
     /// <summary>测试注入点：本机 IP 字面量（生产恒为 null，走网卡枚举）。</summary>
     internal static Func<IEnumerable<string>>? LocalAddressesOverride;
+    /// <summary>测试注入点：向结果列表收集本机地址的过程（生产恒为 null，走真实网卡枚举）。注入方可以中途抛异常，验证降级路径。</summary>
+    internal static Action<List<string>>? LocalAddressCollectOverride;
 
     private async Task<string?> ValidateAsync(SyncJobDefinition job, bool onPrimary)
     {
@@ -85,9 +88,9 @@ public sealed partial class SqlServerSyncProvider
             string model;
             try
             {
-                model = await Sql.ScalarAsync(target, cs,
-                    $"SELECT recovery_model_desc FROM sys.databases WHERE name = {SqlText.QuoteStringLiteral(db)}",
-                    CancellationToken.None).ConfigureAwait(false);
+                model = RecoveryModelKeyword(await Sql.ScalarAsync(target, cs,
+                    $"SELECT CAST(recovery_model AS int), recovery_model_desc FROM sys.databases WHERE name = {SqlText.QuoteStringLiteral(db)}",
+                    CancellationToken.None).ConfigureAwait(false));
             }
             catch (SqlServerError err) { return $"{target} 查询恢复模式失败：{err.Message}"; }
 
@@ -158,6 +161,24 @@ public sealed partial class SqlServerSyncProvider
     internal static bool IsSystemDatabase(string database) =>
         database.Trim().ToLowerInvariant() is "master" or "model" or "msdb" or "tempdb";
 
+    /// <summary>
+    /// 恢复模式查询结果 → 可写进 ALTER DATABASE … SET RECOVERY 的关键字（FULL / BULK_LOGGED / SIMPLE）；空串=没查到。
+    /// 优先按数值列 recovery_model（1 / 2 / 3）判定：文本列 recovery_model_desc 是否随实例语言本地化没有官方保证，
+    /// 而这里既做校验又决定 AutoFix 回切时写哪个关键字。数值列拿不到（旧测试桩只给文本）时退回按文本判定。
+    /// </summary>
+    internal static string RecoveryModelKeyword(string? scalar)
+    {
+        var text = (scalar ?? "").Trim();
+        switch (text)
+        {
+            case "1": return "FULL";
+            case "2": return "BULK_LOGGED";
+            case "3": return "SIMPLE";
+        }
+        var upper = text.ToUpperInvariant();
+        return upper is "FULL" or "BULK_LOGGED" or "SIMPLE" ? upper : "";
+    }
+
     private static SyncJobDefinition? FindDatabaseClash(SyncJobDefinition job, string database)
     {
         IReadOnlyList<SyncJobDefinition> sqlJobs;
@@ -173,12 +194,35 @@ public sealed partial class SqlServerSyncProvider
             && string.Equals(Cfg(j, SettingsKeys.Database), database, StringComparison.OrdinalIgnoreCase));
     }
 
+    /// <summary>本机全部网卡地址的字面量（IPv4 + IPv6）：自引用判定用，PeerHost 写成哪种地址都得认出来。</summary>
     private static IEnumerable<string> LocalAddressLiterals()
     {
         var hook = LocalAddressesOverride;
         if (hook is not null) return hook();
-        try { return NetHelper.EnumerateIPv4().Select(a => a.Ip).ToList(); }
-        catch { return new List<string>(); }
+        var result = new List<string>();
+        try
+        {
+            if (LocalAddressCollectOverride is not null) LocalAddressCollectOverride(result);
+            else
+            {
+                result.AddRange(NetHelper.EnumerateIPv4().Select(a => a.Ip));
+                foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    foreach (var addr in nic.GetIPProperties().UnicastAddresses)
+                        if (addr.Address.AddressFamily == AddressFamily.InterNetworkV6)
+                            result.Add(addr.Address.ToString());
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException
+                                   or NetworkInformationException or SocketException)
+        {
+            // 网卡枚举失败（NetworkInformationException：Windows 网络服务异常时 GetAllNetworkInterfaces 抛的就是它，
+            // 不继承 IOException，漏了它会沿 ValidateSettings/种子路径逃逸，把瞬时探测失败放大成校验失败/种子失败）：
+            // 已收集的地址照用，自引用判定退化为按部分地址比对
+        }
+        return result;
     }
 
     /// <summary>SQL Server 服务账户（sys.dm_server_services，2008 R2 起有）；查不到返回空串。</summary>
@@ -381,24 +425,47 @@ public sealed partial class SqlServerSyncProvider
     }
 
     /// <summary>
+    /// LIKE 模式的转义符。不能取 \：它是 Windows 路径分隔符，`ESCAPE '\'` 会让前缀里每个 \ 去转义后面的字母、
+    /// 末尾的 `\%` 变成字面百分号——模式于是匹配不到任何真实设备名，本模块自己的备份永远认不出来。
+    /// </summary>
+    internal const char LikeEscapeChar = '!';
+
+    /// <summary>
+    /// 文本进 LIKE 模式前的转义（转义符为 <see cref="LikeEscapeChar"/>）：路径白名单允许出现 ! _ % [，
+    /// 它们与通配符同形，逐个转成字面量。先转义转义符自身，再转义其余三个。
+    /// </summary>
+    internal static string EscapeForLike(string text) =>
+        text.Replace("!", "!!").Replace("[", "![").Replace("_", "!_").Replace("%", "!%");
+
+    /// <summary>
+    /// 本模块日志备份的设备名前缀（备份根目录 + 分隔符），与任务目录的拼接规则同源：
+    /// BACKUP LOG 的设备名是 Path.Combine(BackupDir, 任务目录名, 文件名)，这里用同一个 API 取出「BackupDir 之后紧跟的分隔符」，
+    /// 用户把 BackupDir 写成正斜杠或带尾分隔符时两者才一致。
+    /// </summary>
+    internal static string OwnBackupPrefix(string root)
+    {
+        var joined = Path.Combine(root, "x");
+        return joined.Length > 0 ? joined[..^1] : root;
+    }
+
+    /// <summary>
     /// 外部日志备份查询。只统计「本模块最近一次日志备份之后」的：此前的外部备份已被之后的种子取代，不再影响当前链；
-    /// 本模块还没有任何日志备份时取近 hours 小时。
+    /// 本模块还没有任何日志备份时取近 hours 小时。两处 LIKE 谓词各自带 ESCAPE（转义符按谓词生效，不跨谓词）。
     /// </summary>
     internal static string BuildForeignLogBackupsSql(string db, string root, int hours)
     {
-        // LIKE 通配符转义：先转义前缀里的 _ % [（路径里允许出现），再追加通配符 %——顺序反了会把通配符也转成字面量
-        var prefix = (root.TrimEnd('\\') + "\\").Replace("[", "[[]").Replace("_", "[_]").Replace("%", "[%]");
-        var pattern = SqlText.QuoteStringLiteral(prefix + "%");
+        var pattern = SqlText.QuoteStringLiteral(EscapeForLike(OwnBackupPrefix(root)) + "%");
         var since = hours.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var own = $"LIKE {pattern} ESCAPE '{LikeEscapeChar}'";
         return "DECLARE @own datetime = (SELECT MAX(bs.backup_finish_date) FROM msdb.dbo.backupset bs "
             + "JOIN msdb.dbo.backupmediafamily mf ON mf.media_set_id = bs.media_set_id "
-            + $"WHERE bs.database_name = {SqlText.QuoteStringLiteral(db)} AND bs.type = 'L' AND mf.physical_device_name LIKE {pattern} ESCAPE '\\'); "
+            + $"WHERE bs.database_name = {SqlText.QuoteStringLiteral(db)} AND bs.type = 'L' AND mf.physical_device_name {own}); "
             + $"IF @own IS NULL SET @own = DATEADD(hour, -{since}, GETDATE()); "
             + "SELECT TOP (5) CONVERT(varchar(19), bs.backup_finish_date, 120) + ' 由 ' + ISNULL(bs.user_name, '?') + ' 备份到 ' "
             + " + ISNULL(mf.physical_device_name, '?') AS info "
             + "FROM msdb.dbo.backupset bs JOIN msdb.dbo.backupmediafamily mf ON mf.media_set_id = bs.media_set_id "
             + $"WHERE bs.database_name = {SqlText.QuoteStringLiteral(db)} AND bs.type = 'L' AND bs.is_copy_only = 0 "
-            + $"AND bs.backup_finish_date > @own AND ISNULL(mf.physical_device_name, '') NOT LIKE {pattern} "
+            + $"AND bs.backup_finish_date > @own AND ISNULL(mf.physical_device_name, '') NOT {own} "
             + "ORDER BY bs.backup_finish_date DESC";
     }
 

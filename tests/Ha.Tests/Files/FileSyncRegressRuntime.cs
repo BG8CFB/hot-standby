@@ -606,12 +606,14 @@ public sealed class FileSyncRegressRuntimeTests
 
     /// <summary>大目录下全量比对一轮可达数十秒。原规则要求「连续两轮全量静止」，预算内永远到不了，
     /// 计划内切换恒返回未排空并回滚。首轮全量已静止、且剩余预算放不下再跑一轮时，第二轮改为
-    /// 「等满一个防抖窗口后确认没有新变更」。CORE2-06。</summary>
+    /// 「等满一个防抖窗口后确认没有新变更」。CORE2-06。
+    /// 前提是 Watcher 在记变更（轻量确认的唯一依据是累积器为空）：UseWatcher=false 的任务不做轻量确认，见
+    /// <see cref="R3F09_UseWatcher关闭_轻量静止确认是空检查_改为两轮全量"/>。</summary>
     [Fact]
     public async Task CORE2_06_全量比对一轮就要五秒_首轮静止后预算不够再跑一轮_仍在预算内判静止()
     {
         await using var h = new Harness();
-        var job = h.Job(watcher: false);
+        var job = h.Job(); // 需要 Watcher：轻量确认靠它接住比对之后的新变更
         h.Write("big.bin", new string('x', 200 * 1024), T0);
         await h.Provider.InitialSyncAsync(job, NodeRole.Primary, CancellationToken.None);
         await h.Provider.StartAsync(job, NodeRole.Primary, CancellationToken.None);
@@ -620,6 +622,7 @@ public sealed class FileSyncRegressRuntimeTests
         // 对端每次目录列举慢 5 秒：一轮全量比对至少 5 秒。
         // 两轮全量至少要 10 秒多，按原规则 10 秒预算必超时；
         h.Peer.SlowListDirs[Path.GetFullPath(h.Dest)] = 5000;
+        await h.Provider.FreezeWritesAsync(job, CancellationToken.None); // 排空期间业务仍在写：新变更只记录
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var reason = await h.Provider.DrainToPeerAsync(job, TimeSpan.FromSeconds(10), CancellationToken.None);
         sw.Stop();
@@ -627,6 +630,28 @@ public sealed class FileSyncRegressRuntimeTests
         Assert.Null(reason); // 已静止
         Assert.True(sw.ElapsedMilliseconds < 10000, $"应在预算内返回（实际 {sw.ElapsedMilliseconds}ms）");
         Assert.True(sw.ElapsedMilliseconds >= 7500, $"至少经历了一轮全量加一个防抖窗口（实际 {sw.ElapsedMilliseconds}ms）——不能不放比对就判静止");
+    }
+
+    /// <summary>轻量静止确认唯一的依据是「累积器为空」，UseWatcher=false 时没人往累积器里记——它是空检查：
+    /// 首轮全量之后到达的写入无人接住，却被判「已排空」。关闭 Watcher 的任务必须做两轮全量才判静止（R3F-09）。</summary>
+    [Fact]
+    public async Task R3F09_UseWatcher关闭_轻量静止确认是空检查_改为两轮全量()
+    {
+        await using var h = new Harness();
+        var job = h.Job(watcher: false);
+        h.Write("a.txt", "a", T0);
+        await h.Provider.InitialSyncAsync(job, NodeRole.Primary, CancellationToken.None);
+        await h.Provider.StartAsync(job, NodeRole.Primary, CancellationToken.None);
+
+        // 对端每次目录列举慢 2 秒：首轮全量耗掉 10 秒预算的 20% 以上，但不至于放不下第二轮——
+        // 现况（空检查路径）在首轮之后等 3 秒就判静止，全程只列举一次根目录；修复后必须再做一轮全量
+        h.Peer.SlowListDirs[Path.GetFullPath(h.Dest)] = 2000;
+        await h.Provider.FreezeWritesAsync(job, CancellationToken.None);
+        var listsBefore = h.Peer.ListCalls;
+        var reason = await h.Provider.DrainToPeerAsync(job, TimeSpan.FromSeconds(10), CancellationToken.None);
+
+        Assert.Null(reason);
+        Assert.True(h.Peer.ListCalls - listsBefore >= 2, $"关闭 Watcher 的任务排空必须做两轮全量比对（实际列举 {h.Peer.ListCalls - listsBefore} 次）");
     }
 
     /// <summary>轻量确认只是「等窗口看有没有新变更」：窗口内真有新变更时不能判静止，要回去再做全量。</summary>

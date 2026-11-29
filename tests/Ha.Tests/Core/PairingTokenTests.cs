@@ -67,6 +67,22 @@ public class PairingTokenTests : IDisposable
         Assert.False(adopted2);
     }
 
+    [Fact]
+    public void 短串_拒绝采纳并说明_本机Token不变()
+    {
+        // R3C-11：短串不是任何合法来源的形态，落盘后下次解析按损坏静默换新、与对端失配，
+        // 而 CLI 已宣称「凭据一致」——采纳入口就拒绝
+        const string keep = "KEEP64HEXCHARACTERSPLACEHOLDER_0123456789ABCDEF0123456789ABCDEF";
+        Assert.True(NodeStateStore.AdoptPairingToken(keep).Adopted); // 前置：本机已有有效 Token
+
+        var (adopted, reason) = NodeStateStore.AdoptPairingToken("short-token");
+
+        Assert.False(adopted);
+        Assert.NotNull(reason);
+        Assert.Contains("格式无效", reason);
+        Assert.Equal(keep, (File.ReadAllText(Path.Combine(_cfgDir, "token.txt"))).Trim()); // 本机 Token 未被短串覆盖
+    }
+
     /// <summary>地址语义回归（复核发现的部署级缺陷）：引擎以 Peer.PeerAddress 为对端可达地址
     /// （心跳发送/来源白名单/对端命令/Transfer 目标，ClusterEngine 10 处消费）。
     /// 向导曾按镜像约定写 Peer.PeerAddress=本机 IP → 真实双机心跳发给自己、白名单拒真对端；

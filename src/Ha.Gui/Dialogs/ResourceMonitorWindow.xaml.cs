@@ -1,7 +1,7 @@
+using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
-using System.Windows.Shapes;
 using System.Windows.Threading;
 using Ha.Core.Contracts;
 using Ha.Gui.Services;
@@ -9,108 +9,146 @@ using Ha.Gui.Services;
 namespace Ha.Gui.Dialogs;
 
 /// <summary>
-/// 实时资源监控：CPU/内存/磁盘三条百分比曲线（Y 轴 0~100% 每 10% 一格）
-/// + 右侧监控项复选列表（文字颜色=曲线颜色）+ 更新频率 低(5s)/正常(2s)/高(1s)/暂停。
-/// 数据源=stats op（Agent 侧 ResourceSampler 2s 采样环形历史），窗口打开时回填历史点、随后按频率轮询追加。
+/// 资源监控（规格 2/2 §5.5）。数据来自后台服务的采样（约 2 秒一点）：窗口打开时回填历史，之后按更新频率追加当前值。
+/// CPU / 内存 / 系统盘三条曲线始终显示；网络与磁盘读写只有后台服务给了采样数据才显示，不放空图。
+/// 更新频率是一个下拉（1 秒 / 2 秒 / 5 秒 / 暂停）；服务没有运行时显示空状态说明。非模态，关窗即停。
 /// </summary>
 public partial class ResourceMonitorWindow : Window
 {
-    private sealed record Sample(DateTime Time, int Cpu, int Mem, int Disk);
+    private const int MaxPoints = 600;
 
-    private static readonly Brush CpuBrush = new SolidColorBrush(Color.FromRgb(0x0A, 0x6C, 0xFF));
-    private static readonly Brush MemBrush = new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81));
-    private static readonly Brush DiskBrush = new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B));
-    private static readonly Brush GridBrush = new SolidColorBrush(Color.FromRgb(0xE5, 0xE7, 0xEB));
-
-    /// <summary>图表窗口宽度（点数）：2s 采样 × 120 点 ≈ 最近 4 分钟。</summary>
-    private const int MaxPoints = 120;
-
-    private readonly List<Sample> _samples = new();
+    private readonly IControlService _service;
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly List<(DateTime Time, StatsPoint Point)> _samples = new();
     private DispatcherTimer? _timer;
     private bool _pulling;
     private bool _seeded;
+    private bool _offline;
+    private bool _closed;
 
-    public ResourceMonitorWindow()
+    public ResourceMonitorWindow(IControlService service)
     {
         InitializeComponent();
-        TxtServer.Text = $"{Environment.MachineName}（HotHA Agent）";
-        Loaded += async (_, _) => await PullAsync(); // 先同步拉一次（含历史回填）再开轮询
-        Closed += (_, _) => _timer?.Stop();
-    }
-
-    protected override void OnContentRendered(EventArgs e)
-    {
-        base.OnContentRendered(e);
-        EnsureTimer();
-    }
-
-    // ============ 轮询 ============
-
-    private void EnsureTimer()
-    {
-        var interval = RbPause.IsChecked == true ? TimeSpan.Zero
-            : RbLow.IsChecked == true ? TimeSpan.FromSeconds(5)
-            : RbHigh.IsChecked == true ? TimeSpan.FromSeconds(1)
-            : TimeSpan.FromSeconds(2);
-        if (interval == TimeSpan.Zero)
+        _service = service;
+        DialogSizing.FitToWorkArea(this);
+        ServerName.Text = $"{Environment.MachineName} 的资源";
+        NetChart.Format = FormatKbps;
+        IoChart.Format = FormatKbps;
+        Closed += (_, _) =>
         {
+            _closed = true;
             _timer?.Stop();
-            TxtState.Text = "已暂停";
-            return;
-        }
-        if (_timer is null)
+            _lifetime.Cancel();
+        };
+        Loaded += async (_, _) =>
         {
-            _timer = new DispatcherTimer();
-            _timer.Tick += async (_, _) => await PullAsync();
-        }
-        _timer.Interval = interval;
-        _timer.Start();
-        TxtState.Text = $"刷新间隔 {interval.TotalSeconds:0}s";
+            await PullAsync();
+            ApplyFrequency();
+        };
     }
 
-    private void Freq_Changed(object sender, RoutedEventArgs e)
+    /// <summary>运行时长的写法：不满一天写「N 小时 M 分」，满一天时大字写天数、副文写时分。</summary>
+    internal static (string Value, string Sub) UptimeText(long seconds)
+    {
+        var t = TimeSpan.FromSeconds(Math.Max(0, seconds));
+        if (t.TotalDays >= 1) return ($"{(int)t.TotalDays} 天", $"已运行 {t.Hours} 小时 {t.Minutes} 分");
+        return (t.TotalHours >= 1 ? $"{t.Hours} 小时 {t.Minutes} 分" : $"{t.Minutes} 分 {t.Seconds} 秒", "HotHA 服务本次运行的时长");
+    }
+
+    private static string FormatKbps(double value) => value >= 1000
+        ? (value / 1000).ToString("0.#", CultureInfo.InvariantCulture) + " Mbps"
+        : value.ToString("0", CultureInfo.InvariantCulture) + " Kbps";
+
+    internal bool IsOffline => _offline;
+
+    internal bool NetworkChartVisible => NetCard.Visibility == Visibility.Visible;
+
+    internal bool IoChartVisible => IoCard.Visibility == Visibility.Visible;
+
+    internal string State => StateText.Text;
+
+    private void CbFreq_Changed(object sender, SelectionChangedEventArgs e)
     {
         if (!IsInitialized) return;
-        EnsureTimer();
+        ApplyFrequency();
     }
 
-    /// <summary>拉 stats：首次回填 Agent 环形历史（约 1 小时），之后每次追加当前值。在飞跳过。</summary>
+    /// <summary>更新频率：暂停时停表并写明；否则按所选秒数重启定时器。</summary>
+    private void ApplyFrequency()
+    {
+        var seconds = CbFreq.SelectedIndex switch
+        {
+            0 => 1,
+            1 => 2,
+            2 => 5,
+            _ => 0,
+        };
+        if (_timer is null)
+        {
+            _timer = new DispatcherTimer(DispatcherPriority.Background);
+            _timer.Tick += async (_, _) => await PullAsync();
+        }
+        if (seconds == 0)
+        {
+            _timer.Stop();
+            StateText.Text = "已暂停";
+            return;
+        }
+        _timer.Interval = TimeSpan.FromSeconds(seconds);
+        _timer.Start();
+        StateText.Text = _offline ? "" : $"每 {seconds} 秒刷新";
+    }
+
     private async Task PullAsync()
     {
-        if (_pulling) return;
+        if (_pulling || _closed) return;
         _pulling = true;
         try
         {
-            var (ok, stats, err) = await Task.Run(() => GuiPipe.GetStats());
-            if (!ok || stats is null)
+            var stats = await _service.GetStatsAsync(_lifetime.Token);
+            if (_closed) return;
+            if (!stats.Ok || stats.Value is null)
             {
-                HintText.Text = $"服务不可达：{err}";
+                if (!_offline)
+                {
+                    _offline = true;
+                    Offline.Visibility = Visibility.Visible;
+                    Offline.Hint = stats.Failure?.Service?.Explain() ?? "启动 HotHA 服务后这里会显示资源曲线。";
+                    StateText.Text = "";
+                    ClearCharts();
+                }
                 return;
             }
-            HintText.Text = "";
+            var value = stats.Value;
+            _offline = false;
+            Offline.Visibility = Visibility.Collapsed;
+            if (CbFreq.SelectedIndex != 3) StateText.Text = StateText.Text.Length == 0 ? "每 2 秒刷新" : StateText.Text;
+
             if (!_seeded)
             {
                 _samples.Clear();
-                var baseTime = DateTime.Now.AddSeconds(-stats.Points.Count * 2);
-                for (var i = 0; i < stats.Points.Count; i++)
+                foreach (var point in value.Points)
                 {
-                    var p = stats.Points[i];
-                    _samples.Add(new Sample(baseTime.AddSeconds(i * 2), Clamp(p.Cpu), Clamp(p.Mem), Clamp(p.Disk)));
+                    if (DateTime.TryParseExact(point.TimeLocal, new[] { "HH:mm:ss", "yyyy-MM-dd HH:mm:ss" }, CultureInfo.InvariantCulture,
+                        DateTimeStyles.AllowWhiteSpaces, out var time))
+                        _samples.Add((time, point));
                 }
                 _seeded = true;
             }
-            // DTO 无磁盘占用百分比（只有剩余/总量），按 100×(1-剩余/总量) 现算
-            var diskPct = stats.DiskTotalGb > 0
-                ? (int)Math.Round(100.0 * (stats.DiskTotalGb - stats.DiskFreeGb) / stats.DiskTotalGb)
-                : 0;
-            _samples.Add(new Sample(DateTime.Now, Clamp(stats.CpuPercent), Clamp(stats.MemPercent), Clamp(diskPct)));
+            var diskUsedPercent = value.DiskTotalGb > 0 ? (int)Math.Round(100.0 * (value.DiskTotalGb - value.DiskFreeGb) / value.DiskTotalGb) : 0;
+            _samples.Add((DateTime.Now, new StatsPoint(DateTime.Now.ToString("HH:mm:ss"), value.CpuPercent, value.MemPercent, 100 - diskUsedPercent,
+                value.NetSendKbps ?? 0, value.NetRecvKbps ?? 0, value.DiskReadKbps ?? 0, value.DiskWriteKbps ?? 0)));
             while (_samples.Count > MaxPoints) _samples.RemoveAt(0);
 
-            TxtCpu.Text = $"CPU：{stats.CpuPercent}%";
-            TxtMem.Text = $"内存：{stats.MemPercent}%";
-            TxtDisk.Text = $"磁盘：剩余 {stats.DiskFreeGb:F1} GB / 共 {stats.DiskTotalGb:F1} GB";
-            TxtAgentMem.Text = $"Agent 内存：{stats.AgentMemMb:F0} MB";
-            TxtUptime.Text = $"运行时长：{TimeSpan.FromSeconds(stats.UptimeSec):hh\\:mm\\:ss}";
+            CardCpu.Value = $"{value.CpuPercent}%";
+            CardMem.Value = $"{value.MemPercent}%";
+            CardDisk.Value = $"{diskUsedPercent}%";
+            CardDisk.Sub = $"已用，剩余 {value.DiskFreeGb:0.#} GB";
+            CardAgent.Value = $"{value.AgentMemMb:0} MB";
+            var (uptime, uptimeSub) = UptimeText(value.UptimeSec);
+            CardUptime.Value = uptime;
+            CardUptime.Sub = uptimeSub;
+
             Redraw();
         }
         finally
@@ -119,81 +157,54 @@ public partial class ResourceMonitorWindow : Window
         }
     }
 
-    private static int Clamp(int v) => v < 0 ? 0 : v > 100 ? 100 : v;
-
-    // ============ 绘制 ============
-
-    private void Series_Changed(object sender, RoutedEventArgs e)
-    {
-        if (IsInitialized) Redraw();
-    }
-
-    private void ChartHost_SizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        if (IsInitialized) Redraw();
-    }
-
-    /// <summary>重画：Y 轴 0~100% 每 10% 网格线 + 刻度、时间轴、三条折线（按复选显隐）。</summary>
+    /// <summary>三条百分比曲线；时间轴写首末采样的时刻。</summary>
     private void Redraw()
     {
-        if (ChartCanvas is null) return;
-        var w = ChartCanvas.ActualWidth;
-        var h = ChartCanvas.ActualHeight;
-        if (w < 10 || h < 10) return;
-
-        foreach (var canvas in new[] { ChartCanvas, AxisCanvas, TimeAxis }) canvas.Children.Clear();
-
-        // 网格 + Y 轴刻度
-        var labelBrush = (Brush)Application.Current.FindResource("BrushMuted");
-        for (var pct = 0; pct <= 100; pct += 10)
+        DateTime? start = _samples.Count > 0 ? _samples[0].Time : null;
+        DateTime? end = _samples.Count > 0 ? _samples[^1].Time : null;
+        void Draw(LineChart chart, Brush stroke, Func<StatsPoint, double> pick)
         {
-            var y = h * (1 - pct / 100.0);
-            var line = new Line { X1 = 0, Y1 = y, X2 = w, Y2 = y, Stroke = GridBrush, StrokeThickness = pct == 0 ? 1.2 : 0.6 };
-            ChartCanvas.Children.Add(line);
-            var label = new TextBlock { Text = pct.ToString(), FontSize = 10, Foreground = labelBrush };
-            AxisCanvas.Children.Add(label);
-            Canvas.SetTop(label, y - 7);
-            Canvas.SetLeft(label, 2);
+            chart.StartTime = start;
+            chart.EndTime = end;
+            chart.Set(new[] { new LineChart.Series("值", stroke, _samples.Select(s => pick(s.Point)).ToList()) });
         }
+        // 曲线颜色不借用语义色（规格 2/2 §8.1）
+        Draw(CpuChart, StaticBrushes.ChartCpu, p => p.Cpu);
+        Draw(MemChart, StaticBrushes.ChartMemory, p => p.Mem);
+        Draw(DiskChart, StaticBrushes.ChartDisk, p => 100 - p.Disk);
 
-        // 时间轴：首末点时刻
-        if (_samples.Count > 0)
+        // 网络与磁盘读写：历史点全是 0 就不画（后台服务没有采样时不放空图）
+        var hasNet = _samples.Any(s => s.Point.NetSendKbps > 0 || s.Point.NetRecvKbps > 0);
+        var hasIo = _samples.Any(s => s.Point.DiskReadKbps > 0 || s.Point.DiskWriteKbps > 0);
+        NetCard.Visibility = hasNet ? Visibility.Visible : Visibility.Collapsed;
+        IoCard.Visibility = hasIo ? Visibility.Visible : Visibility.Collapsed;
+        RateRow.Visibility = hasNet || hasIo ? Visibility.Visible : Visibility.Collapsed;
+        if (hasNet)
         {
-            var first = new TextBlock { Text = _samples[0].Time.ToString("HH:mm:ss"), FontSize = 10, Foreground = labelBrush };
-            var last = new TextBlock { Text = _samples[^1].Time.ToString("HH:mm:ss"), FontSize = 10, Foreground = labelBrush };
-            TimeAxis.Children.Add(first);
-            TimeAxis.Children.Add(last);
-            Canvas.SetLeft(first, 0);
-            Canvas.SetRight(last, 0);
+            NetChart.StartTime = start;
+            NetChart.EndTime = end;
+            NetChart.Set(new[]
+            {
+                new LineChart.Series("发送", StaticBrushes.ChartNetwork, _samples.Select(s => (double)s.Point.NetSendKbps).ToList()),
+                new LineChart.Series("接收", StaticBrushes.ChartCpu, _samples.Select(s => (double)s.Point.NetRecvKbps).ToList()),
+            });
         }
-
-        if (_samples.Count < 2) return; // 单点画不了折线，等下一样本
-
-        double X(int i) => w * i / (double)(_samples.Count - 1);
-        double Y(int v) => h * (1 - v / 100.0);
-
-        void DrawSeries(bool visible, Func<Sample, int> pick, Brush brush)
+        if (hasIo)
         {
-            if (!visible) return;
-            var pl = new Polyline { Stroke = brush, StrokeThickness = 1.8 };
-            for (var i = 0; i < _samples.Count; i++)
-                pl.Points.Add(new Point(X(i), Y(pick(_samples[i]))));
-            ChartCanvas.Children.Add(pl);
+            IoChart.StartTime = start;
+            IoChart.EndTime = end;
+            IoChart.Set(new[]
+            {
+                new LineChart.Series("读", StaticBrushes.ChartDiskIo, _samples.Select(s => (double)s.Point.DiskReadKbps).ToList()),
+                new LineChart.Series("写", StaticBrushes.ChartCpu, _samples.Select(s => (double)s.Point.DiskWriteKbps).ToList()),
+            });
         }
-
-        DrawSeries(ChkCpu.IsChecked == true, s => s.Cpu, CpuBrush);
-        DrawSeries(ChkMem.IsChecked == true, s => s.Mem, MemBrush);
-        DrawSeries(ChkDisk.IsChecked == true, s => s.Disk, DiskBrush);
     }
 
-    private void BtnCheckAll_Click(object sender, RoutedEventArgs e)
+    private void ClearCharts()
     {
-        ChkCpu.IsChecked = ChkMem.IsChecked = ChkDisk.IsChecked = true;
-    }
-
-    private void BtnUncheckAll_Click(object sender, RoutedEventArgs e)
-    {
-        ChkCpu.IsChecked = ChkMem.IsChecked = ChkDisk.IsChecked = false;
+        foreach (var chart in new[] { CpuChart, MemChart, DiskChart, NetChart, IoChart }) chart.Clear();
+        RateRow.Visibility = Visibility.Collapsed;
     }
 
     private void BtnClose_Click(object sender, RoutedEventArgs e) => Close();

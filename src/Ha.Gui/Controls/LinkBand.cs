@@ -8,7 +8,7 @@ namespace Ha.Gui.Controls;
 /// <summary>
 /// 链路带（规格 1/2 §3.2）：两张节点卡之间的 96 宽竖带。中间一条 3px 横线连接两卡，两端各一个节点圆点，
 /// 数据流向一端带 20px 箭头（主节点 → 备节点）；线上方是心跳状态，下方是同步状态——文字与箭头一起表达，
-/// 「同步中」「已同步」「同步中断」各有自己的说法，不再全画成绿色「正常」（GUI-38）。
+/// 「同步中」「待同步」「已同步」「同步中断」各有自己的说法与色调：中间态黄色、只有真正追平才绿（GUI-38 / R3G-03）。
 /// </summary>
 public sealed class LinkBand : Grid
 {
@@ -66,6 +66,7 @@ public sealed class LinkBand : Grid
         {
             StatusTone.Danger => StaticBrushes.DangerText,
             StatusTone.Primary => StaticBrushes.Primary,
+            StatusTone.Warning => StaticBrushes.WarningText,
             _ => StaticBrushes.TextSecondary,
         };
         ToolTip = view.Caption;

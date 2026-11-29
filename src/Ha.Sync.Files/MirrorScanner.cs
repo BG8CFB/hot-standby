@@ -53,6 +53,8 @@ public static class MirrorScanner
     /// 可取消的本地扫描：每个目录、每 YieldEveryEntries 条检查一次取消（抛 OperationCanceledException）；
     /// 让出钩子（可为 null）在每个检查点调用一次——Provider 传入「回到低优先级泵队列尾」，使监控循环的取消
     /// 观察与增量批处理能插在长扫描之间执行，而不是整轮扫描独占泵线程。目录不存在抛 DirectoryNotFoundException。
+    /// 某一层枚举失败（权限 / 目录联接的目标不存在 / 超出交付轨的长路径能力）时经 onWarning 报出目录与异常类型——
+    /// 只返回 Complete=false 的话，用户看到的只有「已暂停删除传播」，无从知道该去修哪个目录。
     /// </summary>
     public static async Task<(List<LocalFileInfo> Items, bool Complete)> ScanLocalAsync(string rootDir,
         IReadOnlyList<string> exclusionPatterns, IReadOnlyList<string>? includes, bool recursive,
@@ -66,6 +68,10 @@ public static class MirrorScanner
         var complete = await ScanDirAsync(di, "", result, exclusionPatterns, includes, recursive, ct, yield, onWarning, onTempFile, () => ++counter);
         return (result, complete);
     }
+
+    /// <summary>一层枚举失败的告警文案：目录、异常类型与原因。</summary>
+    private static string EnumerateFailureNote(DirectoryInfo dir, Exception ex) =>
+        $"目录 {dir.FullName} 枚举失败（{ex.GetType().Name}: {ex.Message}），该层未纳入清单";
 
     /// <summary>返回该子树扫描是否完整：任一层枚举失败即 false（该层内容缺失于清单，但不中断其余层）。</summary>
     private static bool ScanDir(DirectoryInfo dir, string relParent, List<LocalFileInfo> sink,
@@ -104,7 +110,11 @@ public static class MirrorScanner
         if (yield is not null) await yield(ct);
         IEnumerator<FileSystemInfo> entries;
         try { entries = dir.EnumerateFileSystemInfos().GetEnumerator(); }
-        catch (Exception) { return false; }
+        catch (Exception ex)
+        {
+            onWarning?.Invoke(EnumerateFailureNote(dir, ex));
+            return false;
+        }
         var complete = true;
         using (entries)
         {
@@ -122,7 +132,11 @@ public static class MirrorScanner
                     e = entries.Current;
                 }
                 catch (OperationCanceledException) { throw; }
-                catch (Exception) { return false; } // 枚举中途失败（权限/目录被删）：该层不完整
+                catch (Exception ex)
+                {
+                    onWarning?.Invoke(EnumerateFailureNote(dir, ex)); // 枚举中途失败（权限/目录被删）：该层不完整
+                    return false;
+                }
 
                 var rel = relParent.Length == 0 ? e.Name : relParent + "\\" + e.Name;
                 if (SkipEntry(e, rel, patterns, includes, onWarning, onTempFile)) continue;
@@ -200,12 +214,14 @@ public static class MirrorScanner
     /// 对端目录扫描（带根失败信息）：根目录列举失败不再被吞成「空清单 + Complete=false」——那会让调用方把整棵
     /// 本地树当成缺失去逐个建目录/推送，每个请求都等到 TCP 连接超时（对端断电约 21s），2000 个文件要拖 3 小时。
     /// 根失败原样放在 RootError，调用方据此立即中止本轮；子目录失败仍是 Complete=false 的宽容语义。
-    /// 边界：/list 回报的条目不带文件属性位，客户端识别不出对端的目录联接/符号链接——对端重解析点的拦截
-    /// （列举不跟随、落盘前逐级校验）只能在接收端做，见 TransferServer。
+    /// 重解析点：/list 回报带 IsReparsePoint 的目录条目（目录联接 / 符号链接）与本地扫描对称——不跟随、只报告
+    /// （onWarning），不计入清单，因此不影响 Complete。不这样做的话对端目录里只要有一个联接，对它的列举就会被接收端
+    /// 的重解析点防线拒绝（400），清单恒不完整：备侧对账恒 Error、偏差校验恒阻断、删除传播恒暂停。
+    /// 旧版本对端的清单不带该字段：维持旧行为（当作普通目录展开）。
     /// </summary>
     public static async Task<PeerScan> ScanPeerDetailedAsync(ISyncTransfer transfer,
         string remoteRoot, IReadOnlyList<string> exclusionPatterns, CancellationToken ct,
-        IReadOnlyList<string>? includes = null, bool recursive = true)
+        IReadOnlyList<string>? includes = null, bool recursive = true, Action<string>? onWarning = null)
     {
         var result = new List<RemoteFileInfo>();
         var complete = true;
@@ -249,6 +265,13 @@ public static class MirrorScanner
                     if (GlobMatcher.IsExcluded(rel, exclusionPatterns)) continue;
                     // include 只过滤文件（目录不剪枝，同 ScanLocal——防子树内命中文件被连带丢弃）
                     if (!it.IsDirectory && !GlobMatcher.IsIncluded(rel, includes)) continue;
+                    if (it.IsDirectory && it.IsReparsePoint)
+                    {
+                        // 只跳过目录形态的重解析点：文件形态的（符号链接文件、云占位符）仍进清单——
+                        // 它们有可比的 Size/mtime，列进来才不会被当成「对端没有」而去推送（接收端对落在重解析点上的写入回 400）
+                        onWarning?.Invoke($"对端重解析点不跟随（目录联接/符号链接，未同步）：{rel}");
+                        continue;
+                    }
                 }
                 result.Add(it);
                 if (it.IsDirectory && recursive) queue.Enqueue(it.FullPath);

@@ -98,14 +98,15 @@ public class MySqlSeedRegressTests : MySqlEnvBase
         LoginWorks();
         await As(a, async () =>
         {
-            // 本机此前完成过种子、当前无复制配置 → StartAsync 会尝试「直连」；位点源库必须被拒并转入等种子
+            // 本机此前完成过种子、当前无复制配置 → StartAsync 走归队裁决；位点源库没有种子坐标无从挂起，
+            // 必须转入等待全量种子（R3M-01 之后裁决文案与活体降级同款）
             NodeStateStore.SetInitialSyncDone("d2", true);
             await provider.StartAsync(job, NodeRole.Standby, CancellationToken.None);
             await provider.StopAsync(job);
             Assert.DoesNotContain(a.Db.Sql, s => s.StartsWith("CHANGE ", StringComparison.Ordinal));
             Assert.NotNull(provider.ReplicaReady(job));
-            Assert.Contains("直连未成功", provider.GetStatus("d2").Lag);
-            Assert.Contains("拒绝挂载", provider.GetStatus("d2").Lag);
+            Assert.Contains("全量种子", provider.GetStatus("d2").Lag);
+            Assert.Contains("位点", provider.GetStatus("d2").Lag);
         });
     }
 
@@ -158,7 +159,9 @@ public class MySqlSeedRegressTests : MySqlEnvBase
     [InlineData(FakeMySqlWorld.ReplicaOutcome.IoConnecting)]
     public async Task Standby_DirectAttach_NotHealthy_StaysUnready(FakeMySqlWorld.ReplicaOutcome outcome)
     {
-        // START 成功 ≠ 线程活着：IO 线程鉴权失败/一直连不上，都不能算挂载成功
+        // START 成功 ≠ 线程活着：IO 线程鉴权失败/一直连不上，都不能算挂载成功。
+        // 源库要在假世界里（归队裁决先连源库比对 GTID），线程状态由 Outcome 注入
+        Node("A", 43306, gtid: true);
         var b = Node("B", 43307, gtid: true);
         var provider = new MySqlSyncProvider();
         var job = Job("f3", 43307, 43306, MakeBinDir());
@@ -170,7 +173,9 @@ public class MySqlSeedRegressTests : MySqlEnvBase
             await provider.StartAsync(job, NodeRole.Standby, CancellationToken.None);
             await provider.StopAsync(job);
             Assert.NotNull(provider.ReplicaReady(job));
-            Assert.Contains("直连未成功", provider.GetStatus("f3").Lag);
+            // 不断言 Lag 文案：监视循环首拍会把过渡期文案覆写成副本观测（复制线程错误描述）；
+            // “直连未成功”经 WARN 事件对外告知，事件在启动内联路径同步发出、无竞态
+            Assert.Contains(Events(), e => e.Level == "WARN" && e.Message.Contains("直连未成功"));
         });
     }
 
@@ -541,18 +546,19 @@ public class MySqlSeedRegressTests : MySqlEnvBase
         var job = Job("i2", 43307, 43306, MakeBinDir());
         InstallFakeTools();
         LoginWorks();
-        MySqlSyncProvider.SeedBackoffFloor = TimeSpan.Zero; // 让重试立刻发生（退避逻辑另有用例）
         Directory.CreateDirectory(b.SeedDir);
         File.WriteAllText(Path.Combine(b.SeedDir, "seed-i2.sql"), "-- CHANGE MASTER TO MASTER_LOG_FILE='binlog.000003', MASTER_LOG_POS=157;\n");
         await As(b, async () =>
         {
             World.Outcome = FakeMySqlWorld.ReplicaOutcome.IoConnecting; // IO 线程 15s 内连不上 → 挂载失败
+            // 首轮保持生产退避：StartAsync 内启动的监视循环落在退避期，不会抢在断言之前重试挂载改写状态
             await provider.StartAsync(job, NodeRole.Standby, CancellationToken.None);
             await provider.StopAsync(job);
             Assert.Equal(1, _importRuns);
             Assert.Equal("Error", provider.GetStatus("i2").State);
 
             World.Outcome = FakeMySqlWorld.ReplicaOutcome.Healthy;
+            MySqlSyncProvider.SeedBackoffFloor = TimeSpan.Zero; // 第二轮让重试立刻发生（退避逻辑另有用例）
             await provider.StartAsync(job, NodeRole.Standby, CancellationToken.None);
             await provider.StopAsync(job);
             Assert.Equal(1, _importRuns); // 没有重灌

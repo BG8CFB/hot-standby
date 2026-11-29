@@ -158,6 +158,8 @@ internal static class EngineDoubles
         public TimeSpan StopDelay { get; set; } = TimeSpan.Zero;
         public TimeSpan StartDelay { get; set; } = TimeSpan.Zero;
         public TaskCompletionSource<bool> StopStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        /// <summary>停不下来的服务与原因（CanStop=false、强杀失败……）；null=全部能停。这些服务保持在运行态。</summary>
+        public IReadOnlyList<(string Service, string Error)>? StopFailures { get; set; }
 
         public bool IsRunning(string serviceName) => _running.Contains(serviceName);
 
@@ -180,8 +182,12 @@ internal static class EngineDoubles
                 try { await Task.Delay(StopDelay, ct); }
                 catch (OperationCanceledException) { return services.Select(s => (s, "已取消")).ToList(); }
             }
-            foreach (var s in services) _running.Remove(s);
-            return Array.Empty<(string, string)>();
+            var stuck = StopFailures ?? Array.Empty<(string, string)>();
+            foreach (var s in services)
+            {
+                if (!stuck.Any(f => string.Equals(f.Service, s, StringComparison.OrdinalIgnoreCase))) _running.Remove(s);
+            }
+            return stuck;
         }
     }
 
@@ -236,6 +242,9 @@ internal static class EngineDoubles
             return Task.CompletedTask;
         }
 
+        /// <summary>数据升主时报错的任务（引擎须把它们进快照与健康评估）。</summary>
+        public List<string> PromoteFailed { get; set; } = new();
+
         public virtual Task PromoteAllAsync()
         {
             Timeline.Mark($"{Node}.Host.PromoteAll");
@@ -243,10 +252,19 @@ internal static class EngineDoubles
             return Task.CompletedTask;
         }
 
-        public Task DemoteAllAsync(string newPrimaryAddress)
+        public virtual async Task<IReadOnlyList<string>> PromoteAllReportingFailuresAsync()
+        {
+            await PromoteAllAsync().ConfigureAwait(false);
+            return PromoteFailed.ToList();
+        }
+
+        /// <summary>闸门：数据降级停在它上面直到放行（模拟让出侧收尾挂死——交接等待须在它之前记录）。</summary>
+        public TaskCompletionSource<bool> DemoteGate { get; set; } = Completed();
+
+        public async Task DemoteAllAsync(string newPrimaryAddress)
         {
             Timeline.Mark($"{Node}.Host.DemoteAll");
-            return Task.CompletedTask;
+            await DemoteGate.Task.ConfigureAwait(false);
         }
 
         public Task<IReadOnlyList<string>> CatchUpAllAsync(TimeSpan budget) => CatchUpAsync(onlyFlagged: false, budget, CancellationToken.None);
@@ -261,6 +279,26 @@ internal static class EngineDoubles
             return NotCaughtUp.ToList();
         }
 
+        /// <summary>预排空的闸门（制造一个确定在途的预排空）；缺省立即放行。</summary>
+        public TaskCompletionSource<bool> PreDrainGate { get; set; } = Completed();
+        /// <summary>宿主收到的预排空 / 终排空预算（断言「预算来自配置」用；并发写用并发队列）。</summary>
+        public ConcurrentQueue<TimeSpan> PreDrainBudgets { get; } = new();
+        public ConcurrentQueue<TimeSpan> DrainBudgets { get; } = new();
+        /// <summary>预排空预算内没追平的任务（只是信息，引擎不因此回滚）。</summary>
+        public List<string> PreDrainLagging { get; set; } = new();
+        /// <summary>钩子：预排空时执行（应用仍在写：此刻断言本机尚未冻结、受控服务仍在运行）。</summary>
+        public Action? OnPreDrain { get; set; }
+
+        public virtual async Task<IReadOnlyList<string>> PreDrainAllAsync(TimeSpan budget, CancellationToken ct)
+        {
+            Timeline.Mark($"{Node}.Host.PreDrain");
+            PreDrainBudgets.Enqueue(budget);
+            OnPreDrain?.Invoke();
+            if (await Task.WhenAny(PreDrainGate.Task, Task.Delay(Timeout.Infinite, ct)) != PreDrainGate.Task)
+                throw new OperationCanceledException(ct);
+            return PreDrainLagging.ToList();
+        }
+
         public virtual async Task<IReadOnlyList<string>> FreezeAllAsync(CancellationToken ct)
         {
             Timeline.Mark($"{Node}.Host.Freeze");
@@ -271,6 +309,7 @@ internal static class EngineDoubles
         public virtual async Task<IReadOnlyList<string>> DrainAllAsync(TimeSpan totalBudget, CancellationToken ct)
         {
             Timeline.Mark($"{Node}.Host.Drain");
+            DrainBudgets.Enqueue(totalBudget);
             Frozen = true;
             OnDrain?.Invoke();
             // 与取消赛跑：引擎停止时排空必须能被打断（Provider 的排空契约同样要求可被 ct 打断）
@@ -302,10 +341,18 @@ internal static class EngineDoubles
             await Task.CompletedTask;
         }
 
+        /// <summary>闸门：原地重载停在它上面直到放行或被取消（模拟一个在途的大库种子）。</summary>
+        public TaskCompletionSource<bool> ReloadGate { get; set; } = Completed();
+        /// <summary>最近一次 ReloadJobsAsync 收到的角色（协商未落定时不应以 Unknown 重载）。</summary>
+        public NodeRole? ReloadRole { get; set; }
+
         public async Task ReloadJobsAsync(ClusterConfig cfg, NodeRole role, CancellationToken ct)
         {
             Timeline.Mark($"{Node}.Host.ReloadJobs");
-            await Task.CompletedTask;
+            ReloadRole = role;
+            // 与取消赛跑：种子可达小时级，安全动作打断、引擎停止都必须能中断它
+            if (await Task.WhenAny(ReloadGate.Task, Task.Delay(Timeout.Infinite, ct)) != ReloadGate.Task)
+                throw new OperationCanceledException(ct);
         }
 
         public IReadOnlyList<string> PausedJobIds() => Paused.ToList();
@@ -315,9 +362,13 @@ internal static class EngineDoubles
         public Task<(bool Handled, string? Error)> FullMirrorAsync(string jobId, CancellationToken ct) =>
             Task.FromResult<(bool, string?)>((false, null));
 
+        /// <summary>闸门：滞后探测停在它上面直到放行（制造「探测挂死」——接管守卫必须有自己的硬超时）。</summary>
+        public TaskCompletionSource<bool> LagProbeGate { get; set; } = Completed();
+
         public async Task<IReadOnlyList<ReplicaLagState>> GetReplicaLagsAsync(CancellationToken ct)
         {
-            await Task.CompletedTask;
+            if (await Task.WhenAny(LagProbeGate.Task, Task.Delay(Timeout.Infinite, ct)) != LagProbeGate.Task)
+                throw new OperationCanceledException(ct);
             return Lags.ToList();
         }
 

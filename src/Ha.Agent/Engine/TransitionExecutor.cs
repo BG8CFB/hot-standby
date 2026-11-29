@@ -32,8 +32,11 @@ internal sealed class TransitionRequest
     public string? SessionId { get; init; }
     /// <summary>计划内切换——备机侧发起：先请求主机让出，到达不可逆点后本机再升主。</summary>
     public bool RequestPeerFirst { get; init; }
-    /// <summary>旧式受令升主（无会话的对端指令）：代次对齐到对端下限，升主后的过渡窗口内仲裁与协调意图一致。</summary>
-    public bool LegacyPeerDirected { get; init; }
+    /// <summary>
+    /// 计划内切换升主侧：自这一时刻起对端承诺已让出（让出请求被对端确认的时刻）。数据升主之前复核
+    /// 「对端确为备节点或不可达」时，只认这一时刻之后采到的对端心跳样本——更早的样本可能还带着让出之前的主节点身份。
+    /// </summary>
+    public DateTime? PeerReleasedSinceUtc { get; init; }
     public bool RelinquishForNic { get; init; }
     /// <summary>来自对端指令或自动决策（维护模式不拒绝）；人工操作入口自行在维护规则外。</summary>
     public bool Automatic { get; init; }
@@ -46,6 +49,20 @@ internal sealed class TransitionRequest
     public ClusterConfig? Config { get; init; }
     public ConfigReloadPlan? Plan { get; init; }
 
+    /// <summary>同步任务暂停 / 恢复（<see cref="TransitionKind.SyncControl"/>）要执行的动作与目标任务。</summary>
+    public SyncControlAction SyncAction { get; init; }
+    public string? JobId { get; init; }
+
+    /// <summary>被打断后重新排队的变更：它的结果只用于更新引擎状态，不再回给最初的调用方。</summary>
+    public bool Resumed { get; init; }
+
+    /// <summary>
+    /// 能否被安全动作打断：变更体在不可逆点之前没有需要回滚的副作用、且可能长时间等待的变更。
+    /// 让出、降备、隔离、让位、收回、恢复或者本身很短，或者在不可逆点之前有冻结 / 停服务这类需要回滚的副作用。
+    /// </summary>
+    public static bool CanBePreempted(TransitionKind kind) =>
+        kind is TransitionKind.ApplyConfig or TransitionKind.Promote or TransitionKind.SwitchoverIn;
+
     public static string ActionName(TransitionKind kind) => kind switch
     {
         TransitionKind.Promote => "升主",
@@ -57,6 +74,7 @@ internal sealed class TransitionRequest
         TransitionKind.Relinquish => "让位",
         TransitionKind.Reclaim => "收回主角色",
         TransitionKind.ApplyConfig => "应用配置",
+        TransitionKind.SyncControl => "同步任务控制",
         _ => "角色变更",
     };
 
@@ -65,8 +83,27 @@ internal sealed class TransitionRequest
     {
         TransitionKind.Promote or TransitionKind.SwitchoverIn or TransitionKind.Reclaim or TransitionKind.Recover => NodeRole.Primary,
         TransitionKind.Demote or TransitionKind.SwitchoverOut or TransitionKind.Relinquish => NodeRole.Standby,
-        _ => FromRole, // 隔离自停不改角色
+        _ => FromRole, // 隔离自停 / 配置应用 / 同步控制不改角色
     };
+
+    /// <summary>同一变更的「重跑」副本：内容相同，只多一个「重跑」标记（结果不回给最初的调用方）。</summary>
+    internal TransitionRequest AsResumed() => new()
+    {
+        Kind = Kind, Reason = Reason, ReasonKind = ReasonKind, Basis = Basis, FromRole = FromRole,
+        Force = Force, SkipGuards = SkipGuards, SkipCatchUp = SkipCatchUp, RequireCatchUp = RequireCatchUp, CatchUpBudget = CatchUpBudget,
+        SessionId = SessionId, RequestPeerFirst = RequestPeerFirst, PeerReleasedSinceUtc = PeerReleasedSinceUtc,
+        RelinquishForNic = RelinquishForNic, Automatic = Automatic, Config = Config, Plan = Plan,
+        SyncAction = SyncAction, JobId = JobId, Resumed = true,
+    };
+}
+
+/// <summary>同步任务暂停 / 恢复的动作（经执行器与角色变更串行，避免与升主的 PromoteAll 并发重复 StartAsync）。</summary>
+internal enum SyncControlAction
+{
+    PauseAll = 1,
+    ResumeAll,
+    PauseJob,
+    ResumeJob,
 }
 
 /// <summary>
@@ -77,23 +114,49 @@ internal sealed class TransitionContext
 {
     private readonly TransitionJournal _journal;
     private readonly Action<string?> _setDescription;
+    private readonly CancellationToken _stopToken;
     private string[] _steps = Array.Empty<string>();
+    private int _irreversible;
+    private int _preempted;
+    private int _abandoned;
 
-    internal TransitionContext(TransitionRequest request, CancellationToken token, TransitionJournal journal,
-        Action<string?> setDescription)
+    internal TransitionContext(TransitionRequest request, CancellationToken token, CancellationToken stopToken,
+        TransitionJournal journal, Action<string?> setDescription)
     {
         Request = request;
         Token = token;
+        _stopToken = stopToken;
         _journal = journal;
         _setDescription = setDescription;
     }
 
     public TransitionRequest Request { get; }
-    /// <summary>引擎停止（含热重载）时取消。不可逆点之后不再响应它——变更必须做完。</summary>
+    /// <summary>引擎停止或被安全动作打断时取消。不可逆点之后不再响应它——变更必须做完。</summary>
     public CancellationToken Token { get; }
 
     /// <summary>引擎正在停止：可中断的等待应立即结束，且不得再做「回滚到原角色」的副作用。</summary>
-    public bool Stopping => Token.IsCancellationRequested;
+    public bool Stopping => _stopToken.IsCancellationRequested;
+
+    /// <summary>被安全动作打断（引擎没有停止）：不可逆点之前中止，变更体自行收尾，不产生回滚副作用。</summary>
+    public bool Preempted => Volatile.Read(ref _preempted) == 1;
+
+    /// <summary>引擎已拆除并遗弃本变更：此后的步骤不得再动共享的宿主、切换日志与 VIP。</summary>
+    public bool Abandoned => Volatile.Read(ref _abandoned) == 1;
+
+    /// <summary>已越过不可逆点：从此不再响应打断，安全动作也只能等它做完。</summary>
+    public bool IrreversibleReached => Volatile.Read(ref _irreversible) == 1;
+
+    internal void MarkPreempted() => Volatile.Write(ref _preempted, 1);
+
+    /// <summary>越过不可逆点（变更体在最后一个可回滚的步骤之后调用）。</summary>
+    public void MarkIrreversible() => Volatile.Write(ref _irreversible, 1);
+
+    /// <summary>引擎停止宽限超时后遗弃本变更：之后每次申报步骤都中止，不让迟到的续体再动共享资源。</summary>
+    internal void Abandon()
+    {
+        Volatile.Write(ref _abandoned, 1);
+        _journal.Seal();
+    }
 
     /// <summary>申报本次变更的步骤名（按执行顺序）。</summary>
     public void DeclareSteps(params string[] steps)
@@ -102,9 +165,10 @@ internal sealed class TransitionContext
         Describe(0, "");
     }
 
-    /// <summary>进入第 step（从 1 起）步：写切换日志并更新快照描述。</summary>
+    /// <summary>进入第 step（从 1 起）步：写切换日志并更新快照描述。已被遗弃时在这一步中止（抛取消异常）。</summary>
     public void Advance(int step, long? epoch = null)
     {
+        ThrowIfAbandoned();
         var name = step >= 1 && step <= _steps.Length ? _steps[step - 1] : "";
         _journal.Update(string.IsNullOrEmpty(name) ? $"Step{step}" : name, epoch);
         Describe(step, name);
@@ -113,8 +177,15 @@ internal sealed class TransitionContext
     /// <summary>步骤序列之外的过程说明（回滚、收回主角色等）。</summary>
     public void Note(string journalStep, string description)
     {
+        if (Abandoned) return;
         _journal.Update(journalStep);
         _setDescription(description);
+    }
+
+    /// <summary>步骤之间没有申报动作的宿主 / VIP 操作之前调用：已被遗弃即中止。</summary>
+    public void ThrowIfAbandoned()
+    {
+        if (Abandoned) throw new OperationCanceledException("变更已被遗弃（引擎已拆除）");
     }
 
     private void Describe(int step, string name)
@@ -146,10 +217,22 @@ internal sealed class TransitionCompletedEventArgs : EventArgs
 /// 队列的唤醒与出队不受线程池饱和影响；变更体内各个 await 的续体仍在线程池上运行。
 /// 提交策略：自动决策在忙时直接丢弃（决策是电平触发的，下一节拍会重新判定）；人工 / 对端指令在忙时被明确拒绝
 /// （同一时刻只接受一个变更），后来的操作者得到可读原因。全程兜底 try/catch：未预期异常必须进事件日志并把
-/// 节点置 Degraded，快照透出 TransitionError；执行器线程因故障退出时同样可见（<see cref="Faulted"/>）。
+/// 节点置 Degraded，快照透出 TransitionError；执行器线程因故障退出时同样可见（<see cref="Faulted"/>），
+/// 退出后提交一律被拒、在途变更的结果任务以失败完成（调用方不会永久等待）。
+/// 安全动作（隔离自停、双主收敛败者降级）可以打断在途的可中断变更：<see cref="Preempt"/> 取消它的令牌、
+/// 把它排在安全动作之前收尾；被打断的 ApplyConfig 在安全动作之后自动重跑。
+/// 每个变更有一个看门狗预算：超过即告警并把节点置 Degraded（不强制取消——不可逆点之后取消只会留下半截状态）。
 /// </summary>
 internal sealed class TransitionExecutor : IDisposable
 {
+    /// <summary>各变更的看门狗预算：超出视为卡住（宿主或对端调用挂死），告警并置 Degraded。</summary>
+    internal static TimeSpan WatchdogBudget(TransitionKind kind) => kind switch
+    {
+        TransitionKind.ApplyConfig => TimeSpan.FromHours(6), // 新增大库任务的种子可达小时级
+        TransitionKind.SwitchoverOut or TransitionKind.SwitchoverIn => TimeSpan.FromMinutes(10),
+        _ => TimeSpan.FromMinutes(10),
+    };
+
     private readonly object _gate = new();
     private readonly SemaphoreSlim _wake = new(0, int.MaxValue);
     private readonly Thread _thread;
@@ -163,10 +246,20 @@ internal sealed class TransitionExecutor : IDisposable
     private TransitionRequest? _pending;
     private TaskCompletionSource<string?>? _pendingResult;
     private CancellationTokenSource? _currentCts;
+    private TransitionContext? _currentCtx;
+    private TaskCompletionSource<string?>? _currentResult;
     private TransitionRequest? _current;
+
+    /// <summary>被安全动作打断的 ApplyConfig：安全动作做完之后重跑。</summary>
+    private TransitionRequest? _resume;
     private string? _description;
     private volatile bool _stopping;
     private int _busy;
+
+    /// <summary>测试专用：替换看门狗预算（生产恒 null，按变更种类取缺省值）。</summary>
+    internal Func<TransitionKind, TimeSpan>? WatchdogBudgetOverrideForTest { get; set; }
+
+    private TimeSpan BudgetOf(TransitionKind kind) => WatchdogBudgetOverrideForTest?.Invoke(kind) ?? WatchdogBudget(kind);
 
     internal TransitionExecutor(Func<TransitionContext, Task<string?>> handler, TransitionJournal journal,
         Action<TransitionCompletedEventArgs> onCompleted, Action<string> logError, CancellationToken stopToken)
@@ -203,7 +296,7 @@ internal sealed class TransitionExecutor : IDisposable
     public bool Faulted => _exited.Task.IsCompleted && !_stopping;
 
     /// <summary>
-    /// 提交一个变更。返回 null=已受理；否则=未受理的原因（执行器忙 / 引擎已停止）。
+    /// 提交一个变更。返回 null=已受理；否则=未受理的原因（执行器忙 / 引擎已停止 / 执行器已退出）。
     /// 需要结果的调用方传 result（变更结束时完成，结果为 null=成功或中文原因）。
     /// </summary>
     internal string? Submit(TransitionRequest request, out Task<string?>? result)
@@ -212,6 +305,7 @@ internal sealed class TransitionExecutor : IDisposable
         {
             result = null;
             if (_stopping) return "引擎已停止，变更未执行";
+            if (_exited.Task.IsCompleted) return "角色变更执行器已退出，变更未执行——请重启 HotHA 服务";
             if (_busy == 1 || _pending is not null)
             {
                 var doing = _description ?? $"正在排队的{_pending?.Kind.ToString() ?? "变更"}";
@@ -228,8 +322,39 @@ internal sealed class TransitionExecutor : IDisposable
     }
 
     /// <summary>
+    /// 安全动作打断在途的可中断变更：取消它的令牌并标记「被打断」，安全动作排在它收尾之后执行。
+    /// 返回 null=已受理（result 在安全动作结束时完成）；否则=未受理的原因，调用方按普通提交处理（多半是忙）。
+    /// 在途变更已过不可逆点、或种类上不可打断（让出 / 降备 / 隔离…）时不受理——安全动作等它做完再说。
+    /// </summary>
+    internal string? Preempt(TransitionRequest request, out Task<string?>? result)
+    {
+        lock (_gate)
+        {
+            result = null;
+            if (_stopping) return "引擎已停止，变更未执行";
+            if (_exited.Task.IsCompleted) return "角色变更执行器已退出";
+            if (_busy != 1 || _pending is not null) return "执行器空闲或在途变更已排队";
+            var current = _current;
+            var ctx = _currentCtx;
+            if (current is null || ctx is null) return "没有在途变更";
+            if (!TransitionRequest.CanBePreempted(current.Kind)) return $"在途变更（{current.Kind}）不可打断";
+            if (ctx.IrreversibleReached) return "在途变更已过不可逆点";
+            var tcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _pending = request;
+            _pendingResult = tcs;
+            result = tcs.Task;
+            // 被打断的配置应用在安全动作之后重跑：它的结果任务已回给最初调用方，重跑只更新引擎状态
+            if (current.Kind == TransitionKind.ApplyConfig && !current.Resumed) _resume = current;
+            ctx.MarkPreempted();
+            try { _currentCts?.Cancel(); } catch { /* 已释放 */ }
+            _wake.Release();
+            return null;
+        }
+    }
+
+    /// <summary>
     /// 停止：取消在途变更并等它结束（宽限 grace 内；超时不强杀线程，停止流程照常继续做清理）。
-    /// 已排队未开始的变更以「引擎已停止」结束。
+    /// 已排队未开始的变更以「引擎已停止」结束。宽限超时后在途变更被遗弃：它迟到的续体不再能动共享资源。
     /// </summary>
     internal async Task StopAsync(TimeSpan grace)
     {
@@ -241,6 +366,7 @@ internal sealed class TransitionExecutor : IDisposable
                 var queued = _pendingResult;
                 _pending = null;
                 _pendingResult = null;
+                _resume = null;
                 if (queued is not null) queued.TrySetResult("引擎已停止，变更未执行");
                 var cts = _currentCts;
                 if (cts is not null) { try { cts.Cancel(); } catch { /* 已释放 */ } }
@@ -250,7 +376,11 @@ internal sealed class TransitionExecutor : IDisposable
         if (_exited.Task.IsCompleted) return;
         var timeout = Task.Delay(grace);
         if (await Task.WhenAny(_exited.Task, timeout).ConfigureAwait(false) != _exited.Task)
-            _logError($"角色变更执行器在 {grace.TotalSeconds:0}s 宽限内未结束（在途变更卡在某一步），停止流程不再等待");
+        {
+            _logError($"角色变更执行器在 {grace.TotalSeconds:0}s 宽限内未结束（在途变更卡在某一步），停止流程不再等待——"
+                + "该变更已被遗弃：它此后的步骤不再改动同步任务、切换日志与虚拟 IP");
+            lock (_gate) _currentCtx?.Abandon();
+        }
     }
 
     private void Loop()
@@ -277,12 +407,14 @@ internal sealed class TransitionExecutor : IDisposable
                     _pendingResult = null;
                     cts = _currentCts = CancellationTokenSource.CreateLinkedTokenSource(_stopToken);
                     _current = request;
+                    _currentResult = result;
                     _busy = 1;
                     _description = $"{TransitionRequest.ActionName(request.Kind)}中";
                 }
 
                 string? outcome;
                 var unexpected = false;
+                TransitionContext? ctx = null;
                 try
                 {
                     var id = request.SessionId ?? Guid.NewGuid().ToString("N");
@@ -293,15 +425,18 @@ internal sealed class TransitionExecutor : IDisposable
                         FromRole = request.FromRole.ToString(),
                         ToRole = request.ToRole.ToString(),
                     });
-                    var ctx = new TransitionContext(request, cts.Token, _journal, d =>
+                    ctx = new TransitionContext(request, cts.Token, _stopToken, _journal, d =>
                     {
                         lock (_gate) _description = d;
                     });
-                    outcome = _handler(ctx).GetAwaiter().GetResult();
+                    lock (_gate) _currentCtx = ctx;
+                    outcome = RunWithWatchdog(ctx);
                 }
                 catch (OperationCanceledException)
                 {
-                    outcome = "变更已被取消（引擎停止或热重载）";
+                    outcome = ctx?.Preempted == true
+                        ? "变更已被安全动作打断（隔离自停 / 双主收敛优先）"
+                        : "变更已被取消（引擎停止或热重载）";
                 }
                 catch (Exception ex)
                 {
@@ -315,7 +450,9 @@ internal sealed class TransitionExecutor : IDisposable
                     {
                         if (!unexpected) _journal.Clear(); // 成功或已回滚；未预期异常保留日志供重启时收敛
                         _currentCts = null;
+                        _currentCtx = null;
                         _current = null;
+                        _currentResult = null;
                         cts.Dispose();
                         _busy = 0;
                         _description = null;
@@ -325,6 +462,20 @@ internal sealed class TransitionExecutor : IDisposable
                 result?.TrySetResult(outcome);
                 try { _onCompleted(new TransitionCompletedEventArgs(request, outcome, unexpected)); }
                 catch (Exception ex) { _logError($"变更结束回调异常: {ex.Message}"); }
+
+                // 被安全动作打断的配置应用在安全动作之后重跑：磁盘上的配置已是新的，任务运行时必须跟上。
+                // 打断它的那次安全动作此刻还排在队列里，要等它做完才轮到重跑
+                lock (_gate)
+                {
+                    if (_resume is not null && !_stopping && _pending is null)
+                    {
+                        var tcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        _pending = _resume.AsResumed();
+                        _pendingResult = tcs;
+                        _resume = null;
+                        _wake.Release();
+                    }
+                }
             }
         }
         catch (Exception ex)
@@ -334,15 +485,41 @@ internal sealed class TransitionExecutor : IDisposable
         }
         finally
         {
+            TaskCompletionSource<string?>? current;
             lock (_gate)
             {
                 _pendingResult?.TrySetResult("引擎已停止，变更未执行");
                 _pending = null;
+                current = _currentResult;
+                _currentResult = null;
                 _busy = 0;
             }
+            // 在途变更的结果任务不得悬空：执行器线程已不在，没有任何人会给它结果
+            current?.TrySetResult("角色变更执行器异常退出，变更结果未知——请重启 HotHA 服务");
             _exited.TrySetResult(true);
         }
     }
+
+    /// <summary>执行变更体并盯着看门狗：超过预算先告警（节点置 Degraded），然后继续等它做完。</summary>
+    private string? RunWithWatchdog(TransitionContext ctx)
+    {
+        var handler = _handler(ctx);
+        var budget = BudgetOf(ctx.Request.Kind);
+        var watchdog = Task.Delay(budget);
+        if (Task.WhenAny(handler, watchdog).GetAwaiter().GetResult() != handler)
+        {
+            _logError($"角色变更（{ctx.Request.Kind}，{ctx.Request.Reason}）已运行 {budget.TotalMinutes:0} 分钟仍未结束——"
+                + "某一步（宿主 / 受控服务 / 对端指令）疑似挂死，节点置 Degraded；引擎不会强行中断它（不可逆点之后中断会留下半截状态），"
+                + "请检查日志并按需重启 HotHA 服务");
+            _onStalled?.Invoke();
+        }
+        return handler.GetAwaiter().GetResult();
+    }
+
+    private Action? _onStalled;
+
+    /// <summary>变更超出看门狗预算时的通知（引擎把节点置 Degraded 并透出到快照）。</summary>
+    internal Action? OnStalled { get => _onStalled; set => _onStalled = value; }
 
     /// <summary>无托管资源需要释放；信号量刻意不释放——宽限超时后仍在途的变更返回时，执行器线程还会回到等待，
     /// 释放会让它抛 ObjectDisposedException 并被误报为「执行器故障」。</summary>

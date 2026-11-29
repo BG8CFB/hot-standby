@@ -98,6 +98,9 @@ public sealed class FakeMySqlWorld
     public bool ThrowOnStatus;
     public bool ThrowOnCreateUser;
 
+    /// <summary>故障注入：RESET MASTER / RESET BINARY LOGS AND GTIDS 报这个错误号（复制线程未停时服务端会拒绝）。</summary>
+    public int? ResetMasterError;
+
     public FakeMySqlNode Add(string host, int port, string version = "8.0.46", bool gtid = false)
     {
         var node = new FakeMySqlNode { Host = host, Port = port, Version = version, Gtid = gtid };
@@ -191,7 +194,12 @@ public sealed class FakeMySqlWorld
         if (upper is "START REPLICA" or "START SLAVE") { if (n.Replica is not null) n.Replica.Running = true; return 0; }
         if (upper is "STOP REPLICA" or "STOP SLAVE") { if (n.Replica is not null) n.Replica.Running = false; return 0; }
         if (upper is "RESET REPLICA ALL" or "RESET SLAVE ALL") { n.Replica = null; return 0; }
-        if (upper == "RESET MASTER" || upper.StartsWith("RESET BINARY LOGS")) { n.GtidExecuted = ""; return 0; }
+        if (upper == "RESET MASTER" || upper.StartsWith("RESET BINARY LOGS"))
+        {
+            if (ResetMasterError is { } errno) throw Err(errno, $"fake: RESET MASTER rejected ({errno})");
+            n.GtidExecuted = "";
+            return 0;
+        }
 
         var account = AccountRef.Match(sql);
         var key = account.Success ? account.Groups[1].Value + "@" + account.Groups[2].Value : "";
@@ -468,6 +476,8 @@ public abstract class MySqlEnvBase : IDisposable
         MySqlSyncProvider.SeedBackoffCeiling = TimeSpan.FromMinutes(30);
         MySqlSyncProvider.HoldRetryInterval = TimeSpan.FromSeconds(30);
         MySqlSyncProvider.ReplicaHandshakeWindow = TimeSpan.FromSeconds(15);
+        MySqlSyncProvider.PeerWarnInterval = TimeSpan.FromMinutes(5);
+        MySqlSyncProvider.ReadOnlyHealInterval = TimeSpan.FromSeconds(30);
     }
 
     /// <summary>收紧复制线程确认窗：挂载后等 2s 即判未起来（生产值 15s）。</summary>

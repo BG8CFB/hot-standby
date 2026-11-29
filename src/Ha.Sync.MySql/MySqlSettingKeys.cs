@@ -55,7 +55,15 @@ public static class MySqlSettingKeys
     /// <summary>复制源端口（备库视角；缺省与 PeerPort 同值）。容器部署对内端口与宿主映射端口不同时填写。</summary>
     public const string ReplicationSourcePort = "ReplicationSourcePort";
 
+    /// <summary>种子导出（mysqldump）与导入（mysql 客户端）的进程超时秒数，缺省 7200（2 小时）。大库按体量调大
+    ///（超时按种子失败处理并退避重试，超时偏小会让大库永远种不完）；范围 60~604800，越界回退缺省。</summary>
+    public const string SeedTimeoutSec = "SeedTimeoutSec";
+
+    /// <summary>主侧导出用的本机暂存目录。缺省 %TEMP%\hotha-mysql-seed；系统盘放不下整份 dump 时指到数据盘。</summary>
+    public const string SeedTempDir = "SeedTempDir";
+
     public const int DefaultPort = 3306;
+    public const int DefaultSeedTimeoutSec = 7200;
 }
 
 /// <summary>从 SyncJobDefinition.Settings 解析出的强类型配置。密码仅存在内存，禁止 ToString/日志输出。</summary>
@@ -80,6 +88,12 @@ internal sealed class MySqlJobSettings
 
     /// <summary>复制源端口（备库视角）；null=沿用 PeerPort。</summary>
     public int? ReplicationSourcePort { get; init; }
+
+    /// <summary>种子导出 / 导入的进程超时秒数（SeedTimeoutSec；非法或越界回退缺省 7200）。</summary>
+    public int SeedTimeoutSec { get; init; } = MySqlSettingKeys.DefaultSeedTimeoutSec;
+
+    /// <summary>主侧导出暂存目录（SeedTempDir）；null=系统临时目录下的固定子目录。</summary>
+    public string? SeedTempDir { get; init; }
 
     /// <summary>对端地址：PeerHost 显式填写优先，缺省回落 SyncRuntime.PeerAddress（心跳地址），再缺省与 Host 同值。</summary>
     public string EffectivePeerHost(string? runtimePeerAddress) =>
@@ -106,7 +120,24 @@ internal sealed class MySqlJobSettings
         ReplicationSourcePort = GetInt(s, MySqlSettingKeys.ReplicationSourcePort, 0) > 0
             ? GetInt(s, MySqlSettingKeys.ReplicationSourcePort, 0)
             : null,
+        SeedTimeoutSec = GetSeedTimeoutSec(s),
+        SeedTempDir = GetOrNull(s, MySqlSettingKeys.SeedTempDir),
     };
+
+    /// <summary>种子超时秒数（1 分钟 ~ 7 天）：越界或非法回退缺省。不走 GetInt——它把 >65535 的值当成非法。</summary>
+    private static int GetSeedTimeoutSec(IDictionary<string, string> s) =>
+        int.TryParse(Get(s, MySqlSettingKeys.SeedTimeoutSec, ""), out var v) && v >= 60 && v <= 604800
+            ? v : MySqlSettingKeys.DefaultSeedTimeoutSec;
+
+    /// <summary>Port / PeerPort 显式填写却不是 1~65535 的整数时的报错：静默回退缺省端口会连到别的实例上，
+    /// 后面的校验全部落到错误的实例上。返回 null=合法或未填。</summary>
+    internal static string? ValidatePorts(IDictionary<string, string> s)
+    {
+        foreach (var (key, label) in new[] { (MySqlSettingKeys.Port, "Port"), (MySqlSettingKeys.PeerPort, "PeerPort") })
+            if (TryGet(s, key, out var raw) && !string.IsNullOrWhiteSpace(raw) && GetInt(s, key, 0) == 0)
+                return $"{label} 取值非法（{raw.Trim()}）：必须是 1~65535 的整数";
+        return null;
+    }
 
     /// <summary>大小写不敏感兜底读取（2026-10-24 修复：GUI 1.3.20 及更早写小写键 host/port/password/...，
     /// 大小写敏感 TryGetValue 让 GUI 建的 MySQL 任务丢密码/binDir 等全部配置；权威拼法仍以本类常量为准）。</summary>

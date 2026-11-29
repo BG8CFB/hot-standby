@@ -298,6 +298,13 @@ internal static partial class Program
             Type(heartbeat, "TbWitness", "192.168.1.1");
             Type(heartbeat, "TbPeer", ShotPeerIp);
             heartbeat.ValidateAll();
+            // R3G-09：1366×768@150% 的逻辑工作区（约 911×480）：最小高度压进工作区、内容区滚动、底部按钮可达
+            DialogSizing.Fit(win, 911, 520);
+            ShotAt(win, 895, 440, "wiz-create-03e-heartbeat-lowwork", "创建支 ③ 心跳网络（911×480 工作区：内容区滚动、按钮可达）");
+            win.MinWidth = 800;
+            win.MinHeight = 560;
+            win.MaxWidth = double.PositiveInfinity;
+            win.MaxHeight = double.PositiveInfinity;
 
             // 虚拟 IP
             Step(win, WizardStep.Vip);
@@ -321,6 +328,15 @@ internal static partial class Program
             Shot(win, "wiz-create-06-switch", "创建支 ⑥ 切换设置（默认：手动回切、网络隔离时停止受控服务）");
             Step(win, WizardStep.Confirm);
             Shot(win, "wiz-create-07-confirm", "创建支 ⑦ 确认并启动（摘要）");
+
+            // 拒绝且无字段清单：服务端原话透出到结果区的「详细信息」（R3G-02）
+            service.OnSave = (_, _) => PipeResult<ConfigSaveResultDto?>.Fail(
+                new PipeFailure(PipeFailureKind.Rejected, "心跳端口须在 1024~65535", null));
+            RunAsync(() => win.PrimaryAsync());
+            var rejected = win.Page<ConfirmStep>();
+            (rejected.FindName("DetailFold") as System.Windows.Controls.Expander)!.IsExpanded = true;
+            Pump(200);
+            Shot(win, "wiz-create-07e-confirm-rejected", "创建支 ⑦ 保存被拒（无字段清单）：结果区给出服务端原因");
 
             // 执行中 → 结果 A：保存之后集群引擎在运行、等待对端加入
             service.OnSave = (_, _) =>

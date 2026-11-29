@@ -25,7 +25,7 @@ $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 . (Join-Path (Split-Path $PSScriptRoot -Parent) 'host-guard.ps1')
 $cfgDir = Join-Path $env:ProgramData 'HotHA'
 $MarkerName = '.hotha-insttest.own'
-$cli = Join-Path $root 'dist\cli\Ha.Cli.exe'
+$cli = Join-Path $root 'dist\cli\hotha.exe'
 $fail = 0
 function Check($n,$ok,$d=''){ if($ok){Write-Host "[PASS] $n" -f Green}else{Write-Host "[FAIL] $n $d" -f Red;$script:fail++} }
 
@@ -160,7 +160,7 @@ try {
     Check "安装退出码 0" ($p.ExitCode -eq 0) "exit=$($p.ExitCode)"
     Check '安装目录存在' (Test-Path "$InstallDir\Ha.Agent.exe")
     Check 'GUI 主程序存在' (Test-Path "$InstallDir\HotHA.Gui.exe")
-    Check 'CLI 存在' (Test-Path "$InstallDir\Ha.Cli.exe")
+    Check 'CLI 存在' (Test-Path "$InstallDir\hotha.exe")
 
     # 2) 服务
     Start-Sleep 3
@@ -191,7 +191,9 @@ try {
     # 5) 静默卸载（数据默认保留）
     $uninst = Get-ChildItem "$InstallDir" -Filter 'unins*.exe' | Select-Object -First 1
     if ($uninst) {
-        $p3 = Start-Process -FilePath $uninst.FullName -ArgumentList '/VERYSILENT','/NORESTART' -Wait -PassThru
+        # /SUPPRESSMSGBOXES 必带：卸载器的 SuppressibleMsgBox（数据删除询问等）只被该参数抑制，
+        # 裸 /VERYSILENT 不抑制，无人值守会挂在弹框上（R3IN-01；-Wait 无超时即永久挂死）
+        $p3 = Start-Process -FilePath $uninst.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
         Check '静默卸载退出码 0' ($p3.ExitCode -eq 0)
         Start-Sleep 2
         Check '服务已卸载' ($null -eq (Get-Service HotHA -ErrorAction SilentlyContinue))
@@ -209,7 +211,7 @@ finally {
     Get-Service HotHA -ErrorAction SilentlyContinue | Stop-Service -Force -ErrorAction SilentlyContinue
     if (Get-Service HotHA -ErrorAction SilentlyContinue) {
         $leftover = Get-ChildItem $InstallDir -Filter 'unins*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($leftover) { Start-Process -FilePath $leftover.FullName -ArgumentList '/VERYSILENT','/NORESTART' -Wait -PassThru | Out-Null }
+        if ($leftover) { Start-Process -FilePath $leftover.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru | Out-Null }
         elseif (Test-Path $cli) { & $cli uninstall 2>$null | Out-Null }
     }
     Stop-TestAgentProcesses

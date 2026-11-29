@@ -416,12 +416,16 @@ public class EngineCoordinatorTests : IDisposable
         cfg.Heartbeat.StopAppsWhenIsolated = true;
         cfg.GuardedServices = new List<string> { "HothaNoSuchServiceX" };
         var engine = NewEngine(cfg, log, host, vip);
-        engine.PingOverride = _ => Task.FromResult(false); // 对端与见证全部不可达
+        // 启动时见证可达（启动单机升主须有仲裁）；成主之后对端与见证全部不可达
+        var witnessUp = true;
+        engine.PingOverride = ip => Task.FromResult(witnessUp && ip == "127.0.0.2");
         await engine.StartAsync(CancellationToken.None);
         using var forger = new EngineDoubles.HeartbeatForger(NodeStateStore.GetOrCreateToken().Token);
         Task? peerTask = null;
         try
         {
+            await WaitFor(() => engine.Snapshot().MyRole == NodeRole.Primary, TimeSpan.FromSeconds(20), "见证可达：单机成主");
+            witnessUp = false;
             await WaitFor(() => engine.Snapshot().Isolated, TimeSpan.FromSeconds(30), "双不可达应进入隔离自停");
             Assert.False(vip.Held);
             Assert.Equal(NodeRole.Primary, engine.Snapshot().MyRole); // 隔离停止不是让位
@@ -498,7 +502,7 @@ public class EngineCoordinatorTests : IDisposable
             await WaitForIdle(a, b);
             var first = a.ManualFailoverAsync(); // 走到排空就停在闸门上：变更确定在途
             await WaitFor(() => timeline.Count("A.Host.Drain") == 1, TimeSpan.FromSeconds(10), "第一次倒换进入排空");
-            Assert.Equal("计划内切换中：第 3/7 步 排空数据", a.Snapshot().Transition);
+            Assert.Equal("计划内切换中：第 4/8 步 终排空数据（业务已停止）", a.Snapshot().Transition);
 
             var second = await a.ManualFailoverAsync(); // 后到的：执行器忙
             Assert.Contains("进行中", second);
@@ -654,10 +658,15 @@ public class EngineCoordinatorTests : IDisposable
         var log = new RingEventLog();
         var promoteReached = false;
         var a = NewEngine(cfg, log, host, vip, services, peerTakeover: (_, _) => { promoteReached = true; return Task.FromResult<string?>("不应到达"); });
+        using var forger = new EngineDoubles.HeartbeatForger(NodeStateStore.GetOrCreateToken().Token);
+        Task? peerTask = null;
         await a.StartAsync(CancellationToken.None);
         try
         {
             await WaitFor(() => a.Snapshot().MyRole == NodeRole.Primary, TimeSpan.FromSeconds(20), "协商成主");
+            // 显式前置：协商当选的升主还有启动受控服务等收尾步骤，此刻提交切换会撞上「执行器忙」的拒绝
+            // （对端指令类提交不等自动变更收尾）——等到执行器真正空闲，用例的因果链才确定
+            await WaitFor(() => a.Snapshot().Transition is null, TimeSpan.FromSeconds(10), "协商升主收尾完毕（执行器空闲）");
             var err = await a.AcceptPeerSwitchoverAsync("sess-drain-fail", 0);
             Assert.NotNull(err);
             Assert.Contains("未能排空", err);
@@ -670,13 +679,21 @@ public class EngineCoordinatorTests : IDisposable
             Assert.Equal(1, timeline.Count("A.Host.Unfreeze"));
             Assert.Contains(log.Snapshot(), e => e.Message.Contains("取消本机降级"));
 
+            // 人工倒换同样坚持排空（对端须在线：对端离线时倒换直接拒绝，不停服）
+            peerTask = ForgerLoopAsync(forger, P + 12, "CO-PEER", NodeRole.Standby, 3);
+            await WaitFor(() => a.Snapshot().PeerAlive, TimeSpan.FromSeconds(5), "对端在线");
             var manual = await a.ManualFailoverAsync();
-            Assert.Contains("未能排空", manual); // 人工倒换同样坚持排空
+            Assert.Contains("未能排空", manual);
             Assert.False(promoteReached);
             Assert.Equal(NodeRole.Primary, a.Snapshot().MyRole);
             Assert.Equal(0, timeline.Count("A.Vip.Unbind(held=True)"));
         }
-        finally { await a.DisposeAsync(); }
+        finally
+        {
+            _peerSending = false;
+            if (peerTask is not null) await peerTask;
+            await a.DisposeAsync();
+        }
     }
 
     [Fact]
@@ -699,9 +716,16 @@ public class EngineCoordinatorTests : IDisposable
             await WaitFor(() => a.Snapshot().Transition is null, TimeSpan.FromSeconds(10), "让出后的收尾执行完毕");
             Assert.Equal((null, false), new TransitionJournal().Read());
 
-            // 请求方还活着、却迟迟不以主节点身份出现（双备）：T2（15s）后本机收回，而不是等 20s 的双备收敛
+            // 请求方还活着、却迟迟不以主节点身份出现（双备，也不在升主会话里）：交接时限 T2（随追平预算伸缩，缺省 38s）后本机收回，
+            // 而不是等 20s 的双备收敛抢先升主——所以收回应发生在 T2 之后
             peerTask = ForgerLoopAsync(forger, P + 13, "CO-PEER", NodeRole.Standby, 1);
-            await WaitFor(() => a.Snapshot().MyRole == NodeRole.Primary, TimeSpan.FromSeconds(25), "逾期应收回主角色");
+            var swReclaim = System.Diagnostics.Stopwatch.StartNew();
+            await WaitFor(() => a.Snapshot().MyRole == NodeRole.Primary, TimeSpan.FromSeconds(55), "逾期应收回主角色");
+            Assert.True(swReclaim.Elapsed >= TimeSpan.FromSeconds(30), $"收回过早（{swReclaim.Elapsed.TotalSeconds:0}s）：双备收敛抢在交接时限之前升了主");
+            // 角色翻转发生在变更执行中，切换日志要等整条变更走完才在收尾里清掉：直接读会撞上 Kind=Reclaim 残留
+            // （满载时收尾被拉长，六波回归实测）——与上面「让出后」的等待同构，先等执行器空闲再断言
+            await WaitFor(() => a.Snapshot().Transition is null, TimeSpan.FromSeconds(10), "收回主角色的变更收尾完毕");
+            Assert.DoesNotContain(log.Snapshot(), e => e.Message.Contains("双备收敛"));
             Assert.True(vip.Held);
             Assert.Contains(log.Snapshot(), e => e.Message.Contains("收回主角色"));
             Assert.Equal((null, false), new TransitionJournal().Read());
@@ -1018,36 +1042,52 @@ public class EngineCoordinatorTests : IDisposable
     }
 
     [Fact]
-    public async Task ENG24_自动回切卡在数据未追平时_快照说明卡在哪()
+    public async Task ENG24_自动回切卡在数据未追平时_快照说明卡在哪_追平后先让出再升主()
     {
+        // 真实双引擎：现任主机 P 先单机成主，R 以备回归；R 的自动回切须经「请求 P 让出 → P 解绑 VIP 降备 → R 升主」，
+        // 不能像此前那样对端仍是主就直接升主（ENG2-01）
         var timeline = new EngineDoubles.Timeline();
-        var vip = new EngineDoubles.FakeVip(timeline, "R");
-        var host = new EngineDoubles.HookHost(timeline, "R", "mysql-prod") { JobState = "Syncing", JobLagSeconds = "12" };
-        var cfg = Cfg("CO-R", "CO-PEER", P + 26, null, true);
-        cfg.Failback = new FailbackConfig { Policy = "Auto", PeerStableSec = 1, ResyncGateSec = 1 };
-        var engine = NewEngine(cfg, new RingEventLog(), host, vip);
-        using var forger = new EngineDoubles.HeartbeatForger(NodeStateStore.GetOrCreateToken().Token);
-        var peerTask = ForgerLoopAsync(forger, P + 26, "CO-PEER", NodeRole.Primary, 500);
-        await engine.StartAsync(CancellationToken.None);
+        var vipR = new EngineDoubles.FakeVip(timeline, "R");
+        var vipP = new EngineDoubles.FakeVip(timeline, "P");
+        var hostR = new EngineDoubles.HookHost(timeline, "R", "mysql-prod") { JobState = "Syncing", JobLagSeconds = "12" };
+        var hostP = new EngineDoubles.HookHost(timeline, "P", "mysql-prod");
+        var logP = new RingEventLog();
+        var cfgP = Cfg("CO-P", "CO-R", P + 27, P + 26, false);
+        var p = NewEngine(cfgP, logP, hostP, vipP);
+        var cfgR = Cfg("CO-R", "CO-P", P + 26, P + 27, true);
+        cfgR.Failback = new FailbackConfig { Policy = "Auto", PeerStableSec = 1, ResyncGateSec = 1 };
+        var r = new ClusterEngine(cfgR, new RingEventLog(), hostR, peerSwitchover: (_, sid, _, _) => p.AcceptPeerSwitchoverAsync(sid));
+        r.VipController = vipR;
+        await p.StartAsync(CancellationToken.None);
         try
         {
-            await WaitFor(() => engine.Snapshot().MyRole == NodeRole.Standby, TimeSpan.FromSeconds(15), "对端是主：本机以备回归");
+            await WaitFor(() => p.Snapshot().MyRole == NodeRole.Primary, TimeSpan.FromSeconds(20), "P 单机成主");
+            await r.StartAsync(CancellationToken.None);
+            await WaitFor(() => r.Snapshot().MyRole == NodeRole.Standby, TimeSpan.FromSeconds(15), "对端是主：本机以备回归");
             // 时间门（稳定 1s）早已满足，卡的是数据：快照必须说出来，而不是只能翻日志
-            await WaitFor(() => engine.Snapshot().FailbackGate?.Contains("等待数据追平") == true, TimeSpan.FromSeconds(8), "快照应说明卡在数据追平");
-            Assert.Contains("mysql-prod", engine.Snapshot().FailbackGate);
-            Assert.Contains("滞后 12", engine.Snapshot().FailbackGate);
-            Assert.Equal(NodeRole.Standby, engine.Snapshot().MyRole); // 没有被自动回切
+            await WaitFor(() => r.Snapshot().FailbackGate?.Contains("等待数据追平") == true, TimeSpan.FromSeconds(8), "快照应说明卡在数据追平");
+            Assert.Contains("mysql-prod", r.Snapshot().FailbackGate);
+            Assert.Contains("滞后 12", r.Snapshot().FailbackGate);
+            Assert.Equal(NodeRole.Standby, r.Snapshot().MyRole); // 没有被自动回切
+            Assert.Equal(0, timeline.Count("R.Vip.Bind"));
 
-            host.JobState = "CaughtUp";
-            host.JobLagSeconds = null;
-            await WaitFor(() => engine.Snapshot().MyRole == NodeRole.Primary, TimeSpan.FromSeconds(15), "追平并保持 1s 后应自动回切");
-            Assert.Equal("AutoFailback", engine.Snapshot().LastFailoverReason);
+            hostR.JobState = "CaughtUp";
+            hostR.JobLagSeconds = null;
+            await WaitFor(() => r.Snapshot().MyRole == NodeRole.Primary && p.Snapshot().MyRole == NodeRole.Standby, TimeSpan.FromSeconds(20),
+                "追平并保持 1s 后应自动回切");
+            Assert.Equal("AutoFailback", r.Snapshot().LastFailoverReason);
+            Assert.Equal("PeerDirected", p.Snapshot().LastFailoverReason); // 对端是被叫让出的，不是被双主仲裁打回备机的
+            // 先让出、后升主：现任主机解绑 VIP 在本机数据升主与绑定之前，全程不存在双主 / 双 VIP
+            Assert.True(timeline.IndexOf("P.Vip.Unbind(held=True)") < timeline.IndexOf("R.Host.PromoteAll"), timeline.ToString());
+            Assert.True(timeline.IndexOf("P.Vip.Unbind(held=True)") < timeline.IndexOf("R.Vip.Bind(force=False)"), timeline.ToString());
+            Assert.DoesNotContain(logP.Snapshot(), e => e.Message.Contains("双主冲突"));
+            Assert.False(vipP.Held);
+            Assert.True(vipR.Held);
         }
         finally
         {
-            _peerSending = false;
-            await peerTask;
-            await engine.DisposeAsync();
+            await r.DisposeAsync();
+            await p.DisposeAsync();
         }
     }
 

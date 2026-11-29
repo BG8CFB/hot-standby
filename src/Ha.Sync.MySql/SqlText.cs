@@ -226,6 +226,9 @@ public static class SqlText
             "--routines",
             "--events",
             "--hex-blob",
+            // 不导出表空间信息：8.0.21+ 的 mysqldump 读表空间需要 PROCESS 权限，管理员账号被收紧时导出直接失败；
+            // 种子也不需要它（5.7 / 8.0 / 8.4 的 mysqldump 都认这个选项）
+            "--no-tablespaces",
             // 完全镜像语义：每个业务库先 DROP DATABASE IF EXISTS 再重建——否则备机上「源库已删除/从未有过」
             // 的表会残留在重新种子的副本里（dump 内只有各表的 DROP TABLE，覆盖不到多出来的表）
             "--add-drop-database",
@@ -484,11 +487,13 @@ public static class SqlText
     }
 
     /// <summary>
-    /// CatchUp 判定：IO/SQL 两线程运行、无复制错误，且 Seconds_Behind 收敛到 0；
-    /// Seconds_Behind 为 NULL 时以「已接收的事务全部回放完」判定追平，无法量化（未知）不算追平。
+    /// CatchUp 判定：IO/SQL 两线程运行、无复制错误、已接收的事务全部回放完（无法量化时按未知，不算追平），
+    /// 且 Seconds_Behind 收敛到 0（或为 NULL）。先看 GTID 积压再看 SBM：积压都是 1 秒内的事务时 SBM=0
+    /// 但并未回放完——判追平会让升主丢掉中继日志里的事件，自动回切时旧主还会因此被误报分叉。
     /// </summary>
     public static bool IsCaughtUp(ReplicaStatus? s) =>
         s is not null && s.Value.IsHealthy
+        && OutstandingTransactions(s) is not > 0
         && (s.Value.SecondsBehind == 0
             || (s.Value.SecondsBehind is null && OutstandingTransactions(s) == 0));
 
@@ -615,6 +620,19 @@ public static class SqlText
     }
 
     private static bool IsYes(string? v) => string.Equals(v, "Yes", StringComparison.OrdinalIgnoreCase);
+
+    private static readonly Regex ClientErrorLine = new(@"ERROR\s+(\d+)\s+\(([A-Z0-9]+)\)(?:\s+at line\s+(\d+))?", RegexOptions.Compiled);
+
+    /// <summary>mysql 客户端 stderr 的可外发摘要：只取第一个「ERROR 错误号 (SQLSTATE) [at line N]」。
+    /// 客户端的错误消息会回显出错点附近的语句原文（INSERT 的值、口令哈希字面量都可能出现），整段进事件日志
+    /// 等于把数据写进日志；排障真正需要的是错误号与行号，原文请到备机上手工重放定位。</summary>
+    public static string DescribeClientError(string stderr)
+    {
+        var m = ClientErrorLine.Match(stderr ?? "");
+        if (!m.Success) return "客户端未给出错误号（请在备机上手工导入种子文件定位）";
+        var line = m.Groups[3].Success ? $"，第 {m.Groups[3].Value} 行" : "";
+        return $"错误号 {m.Groups[1].Value}（SQLSTATE {m.Groups[2].Value}）{line}";
+    }
 
     private static string? FirstNonEmpty(params string?[] vals) => vals.FirstOrDefault(x => !string.IsNullOrEmpty(x));
 

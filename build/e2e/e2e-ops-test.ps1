@@ -7,7 +7,7 @@ $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 . (Join-Path (Split-Path $PSScriptRoot -Parent) 'host-guard.ps1')   # 宿主机保护：本机装有真实 HotHA 产品/配置时默认拒跑（-Force 才继续）
 Assert-HotHaE2EHost -Force:$Force
 $binDir = Join-Path $root 'dist\agent'
-$cliExe = Join-Path $root 'dist\cli\Ha.Cli.exe'
+$cliExe = Join-Path $root 'dist\cli\hotha.exe'
 $e2e = Join-Path $env:TEMP ("hotha-ops-" + [guid]::NewGuid().ToString('N').Substring(0,8))
 New-Item -ItemType Directory -Force -Path "$e2e\HotHA" | Out-Null
 

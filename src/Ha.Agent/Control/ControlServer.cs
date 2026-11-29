@@ -90,6 +90,9 @@ public sealed class ControlServer : IAsyncDisposable
 
     private async Task AcceptLoopAsync(CancellationToken ct)
     {
+        var lastError = "";
+        var lastErrorLoggedUtc = DateTime.MinValue;
+        var suppressed = 0;
         while (!ct.IsCancellationRequested)
         {
             NamedPipeServerStream? pipe = null;
@@ -110,7 +113,20 @@ public sealed class ControlServer : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                _log.Error($"控制管道异常: {ex.Message}");
+                // 管道名被占（同名服务在跑）等持续失败每 500ms 重试一次：失败本身要可见，但同类失败
+                // 不加节流会把文件日志/事件日志/告警邮件按每秒 2 条刷爆（SEC-07）——同类失败 1 分钟至多
+                // 一条 ERROR，期间累计条数随下一条一起报出；失败原因变化立即上报
+                var now = DateTime.UtcNow;
+                if (ex.Message == lastError && now - lastErrorLoggedUtc < TimeSpan.FromMinutes(1))
+                    suppressed++;
+                else
+                {
+                    var tail = suppressed > 0 ? $"（此前同类失败已静默 {suppressed} 次）" : "";
+                    _log.Error($"控制管道异常: {ex.Message}{tail}");
+                    suppressed = 0;
+                    lastError = ex.Message;
+                    lastErrorLoggedUtc = now;
+                }
                 try { pipe?.Dispose(); } catch { /* 关闭路径 */ }
                 await Task.Delay(500, ct).ContinueWith(_ => { });
             }
@@ -152,12 +168,12 @@ public sealed class ControlServer : IAsyncDisposable
             System.Text.Encoding.UTF8.GetBytes(presented),
             System.Text.Encoding.UTF8.GetBytes(NodeStateStore.GetOrCreateToken().Token));
 
-    /// <summary>op 分发（统一入口，Token 鉴权先行）。当前共 25 个操作（与 switch 分支一一对应，新增 op 时同步本清单）：
+    /// <summary>op 分发（统一入口，Token 鉴权先行）。当前共 26 个操作（与 switch 分支一一对应，新增 op 时同步本清单）：
     /// ① status ② logs ③ config.get ④ config.save ⑤ engine.start ⑥ engine.stop ⑦ failover（手动倒换）
     /// ⑧ probe.net ⑨ takeover（强制本机升主）⑩ job.status ⑪ maintenance.on ⑫ maintenance.off
     /// ⑬ probe.db ⑭ probe.ports ⑮ pause ⑯ resume ⑰ diag.collect ⑱ pair.code（向导签发一次性配对码）
-    /// ⑲ elect.source ⑳ job.resync（单任务完全镜像）㉑ job.verify ㉒ job.verify.stop
-    /// ㉓ takeover.guarded（备机侧协调接管）㉔ config.clear ㉕ stats（资源监控）。
+    /// ⑲ pair.current（只读查看当前配对码）⑳ elect.source ㉑ job.resync（单任务完全镜像）㉒ job.verify
+    /// ㉓ job.verify.stop ㉔ takeover.guarded（备机侧协调接管）㉕ config.clear ㉖ stats（资源监控）。
     /// pause/resume 带 JobId 时为单任务定向（数据菜单 per-Job 语义），不带=全部任务（旧语义）。
     /// 对端协调倒换指令不在此列（peer.takeover / peer.demote 走 HTTP，见类注释）。</summary>
     private async Task<ControlResponse> DispatchAsync(ControlRequest req, CancellationToken ct)
@@ -208,26 +224,58 @@ public sealed class ControlServer : IAsyncDisposable
                 case "config.save":
                 {
                     if (req.Config is null) return ControlResponse.Fail("缺少配置体");
-                    // 基本校验
-                    var verr = ValidateConfig(req.Config);
-                    if (verr is not null) return ControlResponse.Fail(verr);
+                    // 基线校验（AGT-16）：客户端打开编辑界面所基于的修订号与磁盘不一致，说明对端或另一个
+                    // 控制台期间更新过配置——整份回写会删掉别处刚新建的任务。GUI 直写配置文件的旁路已拆除
+                    //（ServerPropertiesDialog 只走本管道），磁盘修订号即真实基线
+                    var onDisk = ConfigStore.TryLoad();
+                    var baseConflict = Engine.ConfigSyncService.CheckBaseRevision(onDisk, req.BaseRevision);
+                    if (baseConflict is not null)
+                        return new ControlResponse { Ok = false, Error = baseConflict,
+                            ConfigSave = new ConfigSaveResultDto { Errors = { new FieldErrorDto("", baseConflict) } } };
+                    // 统一校验（AGT-04）：与 /config-sync、pair import 同一套规则（NormalizeAndValidate +
+                    // ExtraRuleErrors + Provider 级跨任务校验），字段级原因填进 ConfigSave.Errors 供界面定位。
+                    // 端口口径以 ConfigValidator 为准（1~65535）：Windows 无「<1024 需特权」概念，服务以
+                    // SYSTEM 运行可绑任意端口；低端口与常见服务的冲突由向导 probe.ports 预检暴露
+                    var (normalized, errors) = ConfigValidator.NormalizeAndValidate(req.Config);
+                    var allErrors = new List<string>(errors);
+                    allErrors.AddRange(Engine.ConfigSyncService.ExtraRuleErrors(normalized));
+                    allErrors.AddRange(_configSync?.ValidateJobSet(normalized) ?? Array.Empty<string>());
+                    if (allErrors.Count > 0)
+                    {
+                        var rejected = new ConfigSaveResultDto();
+                        foreach (var e in allErrors) rejected.Errors.Add(new FieldErrorDto("", e));
+                        return new ControlResponse
+                        {
+                            Ok = false,
+                            Error = $"配置未通过校验（共 {allErrors.Count} 项）：{allErrors[0]}",
+                            ConfigSave = rejected,
+                        };
+                    }
                     // 修订号推进（P1#8 配置跨节点同步）：以本机落盘文件为权威基准，不信任管道来值——
                     // 防止旧 GUI/回放帧把修订号拉回去触发对端旧配置覆盖新配置
-                    req.Config.ConfigRevision = Engine.ConfigSyncService.NextRevision(ConfigStore.TryLoad(), req.Config.ConfigRevision);
-                    ConfigStore.Save(req.Config);
-                    _log.Info($"配置已保存并热加载（revision {req.Config.ConfigRevision}）");
-                    // 热重载引擎
-                    await _holder.ReloadAsync();
+                    normalized.ConfigRevision = Engine.ConfigSyncService.NextRevision(onDisk, normalized.ConfigRevision);
+                    ConfigStore.Save(normalized);
+                    // 分级生效（AGT-09）：不再无条件重启引擎——只改任务/集群级字段时原地或热应用，VIP 与心跳不受影响
+                    var dto = await ApplySavedConfigAsync(normalized);
+                    if (dto.Errors.Count > 0)
+                    {
+                        // 已落盘但未生效（引擎正忙于角色切换 / 后台重启未完成）：如实报告让界面提示重试，
+                        // 不能应答成功让运维以为已生效
+                        _log.Error($"配置已落盘（revision {normalized.ConfigRevision}）但未能生效：{dto.Errors[0].Message}");
+                        return new ControlResponse { Ok = false, Error = $"配置已保存到磁盘，但未能生效：{dto.Errors[0].Message}", ConfigSave = dto };
+                    }
                     // 推送到对端（fire-and-forget：对端离线由周期重推兜底）
                     _configSync?.NotifyLocalSaved();
-                    return ControlResponse.OkObj();
+                    return new ControlResponse { Ok = true, ConfigSave = dto };
                 }
 
                 case "engine.start":
                 {
                     if (_holder.Engine is not null && _holder.Engine.IsRunning) return ControlResponse.OkObj();
-                    await _holder.StartEngineAsync();
-                    return ControlResponse.OkObj();
+                    // 首次失败即应答失败并说明后台重试（AGT-05）：不再让请求路径等 10s×30 的重试循环——
+                    // GUI 超时误报、CLI 30s 预算小于服务端窗口会「报失败后引擎又起来」
+                    var startError = await _holder.StartEngineAsync();
+                    return startError is null ? ControlResponse.OkObj() : ControlResponse.Fail(startError);
                 }
 
                 case "engine.stop":
@@ -426,8 +474,16 @@ public sealed class ControlServer : IAsyncDisposable
                             removed.Add(Path.GetFileName(p));
                         }
                     }
-                    // 此后不再被对端的配置同步自动拉回集群，直到本机重新有了配置
-                    Engine.ConfigSyncService.MarkCleared();
+                    // 此后不再被对端的配置同步自动拉回集群，直到本机重新有了配置。
+                    // 标记写失败必须如实上报（R3C-17）：文件已删而标记缺失时，对端的周期推送会把节点
+                    // 拉回刚退出的集群——不能应答「已清除」让运维以为退出完成
+                    if (!Engine.ConfigSyncService.MarkCleared())
+                    {
+                        _log.Error("集群配置文件已删除，但「已清除」标记写入失败（磁盘满或目录只读）："
+                            + "对端的配置同步可能把本机拉回集群。请修复配置目录后重新执行清除，或先停止对端服务");
+                        return ControlResponse.Fail("配置已删除，但未能写下「退出集群」标记（磁盘满或目录只读）——"
+                            + "对端可能把本机拉回集群；请修复配置目录后重新清除");
+                    }
                     _log.Warn(removed.Count == 0
                         ? "集群配置已清除（无配置文件可删）；Token 保留，重跑配置向导可重新配置"
                         : $"集群配置已清除（{string.Join("、", removed)}）；Token 保留，重跑配置向导可重新配置");
@@ -456,6 +512,21 @@ public sealed class ControlServer : IAsyncDisposable
                     var code = _pairing.IssueCode();
                     _log.Info("向导签发一次性配对码（30 分钟内有效、单次使用、错误 5 次作废；对端向导选「加入现有集群」输入即可）");
                     return new ControlResponse { Ok = true, Error = code }; // Error 字段复用携带正文（diag.collect 同例）
+                }
+
+                case "pair.current":
+                {
+                    // 只读查看当前已签发的配对码（GUIS-08）：不签发、不作废、不计次——向导重开「显示配对码」
+                    // 窗口时回显用（重新 pair.code 会作废对端正输入到一半的码）。无可用码时 Pairing 为 null
+                    var active = _pairing.PeekActiveCode();
+                    return new ControlResponse
+                    {
+                        Ok = true,
+                        Pairing = active is null ? null : new PairingCodeDto
+                        {
+                            Code = active.Code, ExpiresUtc = active.ExpiresUtc, RemainingAttempts = active.RemainingAttempts,
+                        },
+                    };
                 }
 
                 default:
@@ -504,11 +575,14 @@ public sealed class ControlServer : IAsyncDisposable
     }
 
     /// <summary>netstat 找端口监听行，返回 "PID x（进程名）"；null=未见监听。
-    /// UDP 行 4 列（无状态列）、TCP 行 5 列（含 LISTENING），末列均为 PID。
+    /// 只认「本地地址列」（第 2 列）的精确 host:port：任意列子串匹配会先命中 ESTABLISHED 行的
+    /// 远程地址列（本机某客户端连着对端 5391 时，会把客户端进程误报成端口占用人，R3C-13）。
+    /// UDP 行 4 列（无状态列）、TCP 行 5 列（LISTENING），末列均为 PID；TCP 只统计 LISTENING 行。
     /// PID 4 = http.sys 内核监听：HttpListener 型服务（含本服务传输端口）由内核代理、
     /// 进程归属不可见，标注形态供调用方区分，勿当普通 System 进程冲突处理。</summary>
     private static string? GetPortOwner(string proto, int port)
     {
+        var isUdp = proto.Equals("UDP", StringComparison.OrdinalIgnoreCase);
         try
         {
             var psi = new System.Diagnostics.ProcessStartInfo("netstat", $"-ano -p {proto.ToLowerInvariant()}")
@@ -520,17 +594,18 @@ public sealed class ControlServer : IAsyncDisposable
             p.WaitForExit(5000);
             foreach (var line in output.Split('\n'))
             {
-                if (!line.Contains($":{port} ")) continue;
                 var parts = line.Trim().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                var minCols = proto.Equals("UDP", StringComparison.OrdinalIgnoreCase) ? 4 : 5;
-                if (parts.Length >= minCols && int.TryParse(parts[^1], out var pid))
-                {
-                    if (pid == 4)
-                        return "PID 4（http.sys 内核监听：HttpListener 服务端口属正常形态，netsh http show servicestate 可查注册方）";
-                    var name = "?";
-                    try { name = System.Diagnostics.Process.GetProcessById(pid).ProcessName; } catch { }
-                    return $"PID {pid}（{name}）";
-                }
+                var minCols = isUdp ? 4 : 5;
+                if (parts.Length < minCols || !int.TryParse(parts[^1], out var pid)) continue;
+                if (!isUdp && !string.Equals(parts[3], "LISTENING", StringComparison.OrdinalIgnoreCase)) continue;
+                var local = parts[1];
+                var colon = local.LastIndexOf(':');
+                if (colon < 0 || local[(colon + 1)..] != port.ToString()) continue;
+                if (pid == 4)
+                    return "PID 4（http.sys 内核监听：HttpListener 服务端口属正常形态，netsh http show servicestate 可查注册方）";
+                var name = "?";
+                try { name = System.Diagnostics.Process.GetProcessById(pid).ProcessName; } catch { }
+                return $"PID {pid}（{name}）";
             }
             return null;
         }
@@ -552,22 +627,50 @@ public sealed class ControlServer : IAsyncDisposable
             || fileName.Contains(".corrupt-", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string? ValidateConfig(ClusterConfig cfg)
+    /// <summary>
+    /// 已落盘配置的分级生效（AGT-09 / R3C-07③）。按 <see cref="ClusterEngine.PlanConfigReload"/> 分级：
+    /// 只改任务或集群级字段（JobsOnly / HotApply / None）且本机有可热应用的引擎时，交引擎原地/热应用——
+    /// 引擎不重启、VIP 与心跳不受影响；动了网络通道 / VIP / 端口 / 集群名、或本机没有运行中的引擎时停旧起新。
+    /// 返回应答 DTO（EngineReloaded / ProvidersReloadedOnly / RestartRequired 如实填写）；
+    /// Errors 非空表示「已落盘但未生效」，原因见 Message（调用方据此拒绝应答成功）。
+    /// </summary>
+    private async Task<ConfigSaveResultDto> ApplySavedConfigAsync(ClusterConfig cfg)
     {
-        if (!System.Net.IPAddress.TryParse(cfg.Vip.Ip, out _)) return "虚拟 IP 格式无效";
-        if (cfg.Vip.PrefixLength is < 8 or > 32) return "子网前缀长度须在 8~32";
-        // 对端地址允许为空=「待配对」形态（向导「稍后添加对端」）：引擎进入 PendingPair 态，
-        // 对端凭配对码加入时由 /pair 按加入来源地址回写（同 k8s 节点自报地址的语义）
-        if (!string.IsNullOrWhiteSpace(cfg.Peer.PeerAddress) &&
-            !System.Net.IPAddress.TryParse(cfg.Peer.PeerAddress, out _)) return "对端地址格式无效";
-        if (cfg.Heartbeat.Port is < 1024 or > 65535) return "心跳端口须在 1024~65535";
-        // P1 修复：心跳参数此前无校验——DeadThreshold=0 会让引擎恒判死对端（误接管风暴），
-        // IntervalMs≤0 则心跳发送退化为忙循环。范围取实际有意义的界（行规 1~3s、3~10 次）
-        if (cfg.Heartbeat.IntervalMs is < 100 or > 60000) return "心跳间隔须在 100ms~60s";
-        if (cfg.Heartbeat.DeadThreshold is < 1 or > 60) return "心跳判死阈值须在 1~60";
-        if (cfg.TransferPort is < 1024 or > 65535) return "传输端口须在 1024~65535";
-        if (string.IsNullOrWhiteSpace(cfg.Self.Name)) return "本机节点名无效";
-        return null;
+        var dto = new ConfigSaveResultDto { ConfigRevision = cfg.ConfigRevision };
+        var engine = _holder.Engine;
+        var tier = engine is not null ? ClusterEngine.PlanConfigReload(engine.CurrentConfig, cfg).Tier
+            : ConfigReloadTier.EngineRestart;
+        var hotApplicable = engine is not null && engine.IsRunning && !engine.IsPendingPair
+            && tier is ConfigReloadTier.None or ConfigReloadTier.JobsOnly or ConfigReloadTier.HotApply;
+        if (hotApplicable)
+        {
+            var applied = await engine!.ApplyConfigAsync(cfg);
+            if (applied.Errors.Count == 0)
+            {
+                dto.ProvidersReloadedOnly = applied.ProvidersReloadedOnly;
+                _log.Info(applied.ProvidersReloadedOnly
+                    ? $"配置已保存并原地重载任务（revision {cfg.ConfigRevision}；引擎未重启，VIP 与心跳不受影响）"
+                    : $"配置已保存并热应用（revision {cfg.ConfigRevision}；引擎未重启）");
+                return dto;
+            }
+            // 引擎此刻应用不了（角色切换进行中 / 启动协商未落定）：磁盘已新、运行时还旧——如实带回错误，
+            // 调用方按「已保存未生效」应答，运维重试一次保存即可触发重新应用
+            dto.Errors.AddRange(applied.Errors);
+            return dto;
+        }
+        // 需要重建引擎（地址 / VIP / 端口 / 集群名）或本机没有可热应用的引擎：停旧起新。
+        // StartEngineAsync 首次失败不在请求路径里等重试循环（AGT-05）——转后台重试，此处按「未生效」如实应答
+        await _holder.ReloadAsync();
+        if (_holder.Engine is { IsRunning: true })
+        {
+            dto.EngineReloaded = true;
+            dto.RestartRequired = tier == ConfigReloadTier.ServiceRestart; // 传输端口属服务级资源：重启 HotHA 服务才完全生效
+            _log.Info($"配置已保存，引擎已按新配置重启（revision {cfg.ConfigRevision}"
+                      + (dto.RestartRequired ? "；传输端口变更须重启 HotHA 服务才完全生效" : "") + "）");
+            return dto;
+        }
+        dto.Errors.Add(new FieldErrorDto("", "引擎按新配置重启尚未完成（启动失败，正在后台每 10s 重试，详见服务日志；期间执行 engine.stop 可取消重试）"));
+        return dto;
     }
 
     private static string? GetDefaultGateway()
@@ -617,6 +720,9 @@ public sealed class ClusterEngineHolder
     private readonly Action? _onReloaded;
     public ClusterEngine? Engine { get; private set; }
     private readonly SemaphoreSlim _sem = new(1, 1);
+    private readonly object _retryGate = new();
+    private CancellationTokenSource? _startRetryCts;
+    private Task? _startRetryTask;
 
     /// <param name="onReloaded">热重载完成后回调（Program.cs 注入 SyncRuntime 刷新：对端地址/Token 可能已变）。</param>
     public ClusterEngineHolder(RingEventLog log, Func<ClusterEngine> engineFactory, Action? onReloaded = null)
@@ -626,50 +732,100 @@ public sealed class ClusterEngineHolder
         _onReloaded = onReloaded;
     }
 
-    public async Task StartEngineAsync()
+    /// <summary>
+    /// 启动引擎。返回 null=已运行；非 null=未启动的人可读原因。
+    /// 首次失败不在调用方（管道请求路径）里等待重试（AGT-05：此前 10s×30 的重试循环会把 config.save /
+    /// engine.start 的请求占住最长 5 分钟——GUI 超时误报「未保存」，CLI 30s 预算小于服务端窗口，
+    /// 报「调用失败」后引擎又自己起来了）。瞬态失败（开机期端口占用 / 文件锁）的余下重试转入后台单飞任务
+    /// （每 10s、累计 5 分钟窗口），engine.stop / 服务停止会取消它；「无集群配置」不重试——那是人工待办。
+    /// </summary>
+    public async Task<string?> StartEngineAsync()
     {
-        // 启动失败不得静默（Hyper-V 矩阵实测缺陷）：调用点为 fire-and-forget（_ = StartEngineAsync()），
-        // 异常会被吞——服务呈现「运行中」而引擎已死，备机长期蛰伏、对端误判其重入列失败。
-        // 开机期端口占用/文件锁等瞬态原因重试 3 次；持续失败大声上报（下次热重载/SCM 重启再试）
-        for (var attempt = 1; ; attempt++)
+        var (error, retryable) = await TryStartOnceAsync().ConfigureAwait(false);
+        if (error is null) return null;
+        if (!retryable) return error;
+        BeginBackgroundStartRetry(error);
+        return $"{error}——服务将在后台每 10s 重试（最长 5 分钟），期间执行 engine.stop 可取消重试";
+    }
+
+    /// <summary>单次启动尝试（持 _sem，与角色变更串行）。错误为 null=已运行或本次成功。</summary>
+    private async Task<(string? Error, bool Retryable)> TryStartOnceAsync()
+    {
+        await _sem.WaitAsync().ConfigureAwait(false);
+        try
         {
-            await _sem.WaitAsync();
+            if (Engine is not null && Engine.IsRunning) return (null, false);
+            var cfg = ConfigStore.TryLoad();
+            if (cfg is null)
+            {
+                _log.Error("无集群配置，引擎不启动（请先完成向导）");
+                return ("无集群配置，引擎不启动（请先完成向导）", false);
+            }
+            var engine = _engineFactory();
             try
             {
-                if (Engine is not null && Engine.IsRunning) return;
-                var cfg = ConfigStore.TryLoad();
-                if (cfg is null) { _log.Error("无集群配置，引擎不启动（请先完成向导）"); return; }
-                var engine = _engineFactory();
-                try
-                {
-                    await engine.StartAsync(CancellationToken.None);
-                    Engine = engine;
-                    return;
-                }
-                catch (Exception ex)
-                {
-                    try { await engine.DisposeAsync(); } catch { /* 半初始化实例尽力释放 */ }
-                    // 实测（矩阵 r20）：服务快速重启时老进程的 UDP/TCP 套接字可残留 ~20-30s，
-                    // 3×10s 撞窗后放弃会让本节点引擎长期死亡（对端宕机时无接管）。拉长到 5 分钟内
-                    // 每 10s 重试——覆盖老进程最坏退出时长；仍失败才放弃（下次热重载/SCM 重启再试）
-                    if (attempt >= 30)
-                    {
-                        _log.Error($"引擎启动失败（已试 {attempt} 次，放弃本次）: {ex.Message}");
-                        return;
-                    }
-                    _log.Warn($"引擎启动失败，10s 后重试（{attempt}/30）: {ex.Message}");
-                }
+                await engine.StartAsync(CancellationToken.None).ConfigureAwait(false);
+                Engine = engine;
+                return (null, false);
             }
-            finally { _sem.Release(); }
-            await Task.Delay(TimeSpan.FromSeconds(10));
+            catch (Exception ex)
+            {
+                try { await engine.DisposeAsync().ConfigureAwait(false); } catch { /* 半初始化实例尽力释放 */ }
+                return (ex.Message, true);
+            }
+        }
+        finally { _sem.Release(); }
+    }
+
+    /// <summary>后台重试循环（单飞：已有循环在跑时不叠第二层）。</summary>
+    private void BeginBackgroundStartRetry(string firstError)
+    {
+        lock (_retryGate)
+        {
+            if (_startRetryTask is not null && !_startRetryTask.IsCompleted) return;
+            _startRetryCts = new CancellationTokenSource();
+            var cts = _startRetryCts;
+            _startRetryTask = Task.Run(() => RetryStartLoopAsync(cts.Token));
+        }
+        _log.Warn($"引擎启动失败：{firstError}——转后台每 10s 重试（最长 5 分钟），期间 engine.stop 可取消");
+    }
+
+    /// <summary>
+    /// 重试节拍：实测（矩阵 r20）服务快速重启时老进程的 UDP/TCP 套接字可残留 ~20-30s，短暂重试撞窗后放弃
+    /// 会让本节点引擎长期死亡（对端宕机时无接管）。5 分钟内每 10s 重试覆盖老进程最坏退出时长；
+    /// 仍失败才放弃（下次热重载 / SCM 重启再试）。异常不上抛（fire-and-forget 任务）。
+    /// </summary>
+    private async Task RetryStartLoopAsync(CancellationToken ct)
+    {
+        for (var attempt = 2; attempt <= 30; attempt++)
+        {
+            try { await Task.Delay(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false); }
+            catch (TaskCanceledException) { return; }
+            if (ct.IsCancellationRequested) return;
+            var (error, _) = await TryStartOnceAsync().ConfigureAwait(false);
+            if (error is null) { _log.Info("引擎已在后台重试中启动成功"); return; }
+            if (attempt == 30) _log.Error($"引擎启动失败（已重试 {attempt} 次，放弃本次）: {error}");
+            else _log.Warn($"引擎启动失败，10s 后重试（{attempt}/30）: {error}");
         }
     }
 
     public async Task StopEngineAsync()
     {
+        // 先取消后台启动重试并等它退出，再停引擎：重试的每次尝试都要过 _sem，持有 _sem 等它会死锁；
+        // 「引擎没起来」也不等于「重试已停」——只看 Engine is null 就返回，停机中的服务会被重试循环
+        // 再把引擎拉起来（AGT-05：engine.stop 必须能取消重试）
+        Task? retry;
+        lock (_retryGate)
+        {
+            _startRetryCts?.Cancel();
+            retry = _startRetryTask;
+            _startRetryTask = null;
+            _startRetryCts = null;
+        }
+        if (retry is not null) { try { await retry.ConfigureAwait(false); } catch { /* 后台循环异常不阻断停止 */ } }
         await _sem.WaitAsync();
         try
-    {
+        {
             if (Engine is null) return;
             await Engine.StopAsync();
             await Engine.DisposeAsync();

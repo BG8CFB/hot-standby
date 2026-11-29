@@ -24,7 +24,7 @@ namespace Ha.Gui;
 /// 全部管道调用经 IControlService（异步、带超时、失败分类）；写操作走 OperationRunner 单飞并在事件页留操作记录；
 /// 窗口关闭即取消在途调用。隐藏到通知区域后只拉状态更新托盘提示，不重绘页面（GUI-37）。
 /// </summary>
-public partial class MainWindow : Window, IShell
+public partial class MainWindow : Window, IShell, ILifetimeSource
 {
     /// <summary>切换 / 接管 / 强制接管 / 以本机数据为准共用的单飞键：同一时刻只能有一个角色类操作在进行。</summary>
     private const string RoleKey = "role";
@@ -57,6 +57,8 @@ public partial class MainWindow : Window, IShell
     private ServiceFailure? _failure;
     private int _cfgMisses;
     private bool _configReadFailed;
+    /// <summary>配置文件在位却读不出来（损坏、访问被拒绝）时的原因；非空时界面不进入「未配置」态、不引导重跑配置向导。</summary>
+    private string? _configError;
     private bool _hidden;
     private bool _polling;
     private int _statsTick;
@@ -99,6 +101,11 @@ public partial class MainWindow : Window, IShell
         _toastTimer.Tick += (_, _) => { _toastTimer.Stop(); ToastText.Visibility = Visibility.Collapsed; };
         _eventLimit = LimitOf(prefs.MessageLimit);
 
+        // 命令必须先于各页面构造：页面构造期会把 Commands.X 的引用赋给控件（如「添加任务」菜单项的
+        // Command），属性赋值是当时的值拷贝——晚于页面构造再建命令，那些控件会定格为 null Command，
+        // 点击时 WPF 对 null command 静默不执行（菜单照关、无任何反应，2026-11-29 VM 实测踩坑）。
+        BuildCommands();
+
         _overview = new OverviewPage(this);
         _tasks = new TasksPage(this);
         _events = new EventsPage(this);
@@ -106,8 +113,8 @@ public partial class MainWindow : Window, IShell
         foreach (var page in new Control[] { _overview, _tasks, _events, _settings }) ContentHost.Children.Add(page);
         _events.SetLimit(_eventLimit);
         _settings.SetConsolePrefs(prefs.PollSeconds, _eventLimit);
+        _settings.ConsolePrefsChanged += ApplyConsolePrefs;
 
-        BuildCommands();
         BuildCommandBar();
         BuildNav();
         BuildMoreMenu();
@@ -135,6 +142,8 @@ public partial class MainWindow : Window, IShell
 
     public IControlService Service => _service;
     public OperationRunner Operations => _ops;
+    /// <summary>页面与对话框的在途操作随主窗口关闭而取消。</summary>
+    public CancellationToken Lifetime => _lifetime.Token;
     public ClusterViewState? View => _view;
     public ClusterConfig? Config => _cfg;
     public ShellCommands Commands => _commands;
@@ -190,48 +199,39 @@ public partial class MainWindow : Window, IShell
         await AddJobAsync(prefill);
     }
 
+    /// <summary>
+    /// 设置页各分组的去处：心跳与网络 / 仲裁见证 / 虚拟 IP / 回切策略 / 受控服务 / 控制台现在都是设置页上的表单，
+    /// 「对端节点」在心跳与网络分组里；配置目录在资源管理器里打开。服务离线时同样可以进设置页（GUI-31）。
+    /// </summary>
     public void OpenSetting(string key)
     {
         switch (key)
         {
-            case "cluster":
-                OpenServerProperties("TabNetwork");
-                break;
-            case "services":
-                OpenServerProperties("TabRes");
-                break;
-            case "peer":
-                Own(new ConnectionSettingsDialog()).ShowDialog();
-                _ = PollAsync();
-                break;
-            case "console":
-                OpenConsoleOptions();
-                break;
             case "configdir":
                 OpenConfigDirectory();
+                break;
+            case "services":
+                Navigate(PageKind.Settings);
+                _settings.SelectGroup("services");
+                break;
+            case "console":
+                Navigate(PageKind.Settings);
+                _settings.SelectGroup("console");
+                break;
+            case "cluster":
+            case "peer":
+                Navigate(PageKind.Settings);
+                _settings.SelectGroup("network");
                 break;
         }
     }
 
-    /// <summary>服务器属性对话框。服务离线时也允许打开（GUI-31）：常规页按空快照显示，修改保存后等服务启动再生效。</summary>
-    private void OpenServerProperties(string tabName)
+    /// <summary>设置页「控制台」分组应用之后立即生效。</summary>
+    private void ApplyConsolePrefs(int pollSeconds, int eventLimit)
     {
-        var dlg = Own(new ServerPropertiesDialog(_snap ?? new ClusterStatusSnapshot { EngineState = "Stopped" }));
-        if (dlg.FindName(tabName) is ToggleButton tab) tab.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
-        dlg.ShowDialog();
-        _ = PollAsync();
-    }
-
-    private void OpenConsoleOptions()
-    {
-        var prefs = GuiSettings.Load();
-        var dlg = Own(new OptionsDialog((int)_timer.Interval.TotalSeconds, LimitOf(prefs.MessageLimit)));
-        if (dlg.ShowDialog() != true) return;
-        _timer.Interval = TimeSpan.FromSeconds(dlg.PollSeconds);
-        _eventLimit = dlg.MessageLimit;
-        _events.SetLimit(_eventLimit);
-        _settings.SetConsolePrefs(dlg.PollSeconds, _eventLimit);
-        OperationLog.Record("修改控制台设置", true, $"刷新间隔 {dlg.PollSeconds} 秒，事件保留 {(_eventLimit == 0 ? "不限制" : _eventLimit + " 条")}");
+        _timer.Interval = TimeSpan.FromSeconds(pollSeconds);
+        _eventLimit = eventLimit;
+        _events.SetLimit(eventLimit);
         ShowToast("控制台设置已保存");
     }
 
@@ -286,7 +286,9 @@ public partial class MainWindow : Window, IShell
         }
         if (!SuppressAutoStart)
         {
-            if (ConfigStore.TryLoad() is null)
+            // 只有确实没有配置文件才自动打开配置向导；配置文件损坏时由告警条说明，不自动打开（重跑会在保存时覆盖它）
+            var loaded = ConfigStore.Load();
+            if (!loaded.FileExists && loaded.Config is null && loaded.Error is null)
             {
                 GuiLocalLog.Info("未检测到集群配置：请运行「配置集群」");
                 OpenWizard();
@@ -403,7 +405,7 @@ public partial class MainWindow : Window, IShell
                 failure = status.Failure.Service ?? ServiceFailure.Unknown(status.Failure.Error);
             }
             var snap = status.Ok ? status.Value : null;
-            var cfg = ReadConfig();
+            var cfg = await ReadConfigAsync();
             _snap = snap;
             _cfg = cfg;
             _failure = failure;
@@ -459,42 +461,49 @@ public partial class MainWindow : Window, IShell
     }
 
     /// <summary>
-    /// 读集群配置并做防抖（GUI-42）：服务端原子替换配置文件时文件可能瞬时缺失或读不出，
-    /// 这一轮保留上一轮的配置并标注「读取失败」，连续几轮都读不到才按「未配置」处理。
+    /// 刷新循环用的配置读取：ConfigStore.Load 要拿跨进程写锁（等待上限 30 秒），放到线程池上读，
+    /// 持锁进程卡住时 UI 线程不跟着冻结（R3G-10）。防抖字段只在刷新串行路径里读写，无并发。
+    /// </summary>
+    private Task<ClusterConfig?> ReadConfigAsync() => Task.Run((Func<ClusterConfig?>)ReadConfig);
+
+    /// <summary>
+    /// 读集群配置并做防抖（GUI-42）：服务端原子替换配置文件时文件可能瞬时缺失或读不出，这一轮保留上一轮的配置；
+    /// 连续几轮都读不到才按「未配置」处理。配置文件在位却读不出来（损坏、访问被拒绝）时走另一条路：
+    /// 短暂失败沿用上一轮读到的配置，持续失败就记下原因、由告警条说明——不能当成「未配置」（GUIS-01）。
     /// </summary>
     private ClusterConfig? ReadConfig()
     {
-        string path;
-        try { path = ConfigStore.DefaultPath; }
+        ConfigLoadResult loaded;
+        try { loaded = ConfigStore.Load(); }
         catch (Exception) { return _cfg; }
-        bool exists;
-        try { exists = File.Exists(path); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { exists = true; }
 
-        if (!exists)
+        if (loaded.Config is { } config)
         {
-            if (_cfg is null) return null;
-            if (++_cfgMisses < ConfigMissLimit) return _cfg;
             _cfgMisses = 0;
             _configReadFailed = false;
+            _configError = null;
+            return config;
+        }
+
+        if (loaded.Error is { } error)
+        {
+            // 有配置文件但读不出来：不是「没有配置」
+            if (_cfg is not null)
+            {
+                _configReadFailed = true;
+                return _cfg;
+            }
+            if (++_cfgMisses < ConfigMissLimit) return null;
+            _cfgMisses = 0;
+            _configError = error;
             return null;
         }
 
-        var cfg = ConfigStore.TryLoad();
-        if (cfg is not null)
-        {
-            _cfgMisses = 0;
-            _configReadFailed = false;
-            return cfg;
-        }
-        if (_cfg is not null)
-        {
-            _configReadFailed = true;
-            return _cfg;
-        }
-        if (++_cfgMisses < ConfigMissLimit) return null;
-        _configReadFailed = true;
+        // 没有配置文件
+        if (_cfg is null) return null;
+        if (++_cfgMisses < ConfigMissLimit) return _cfg;
         _cfgMisses = 0;
+        _configReadFailed = false;
         return null;
     }
 
@@ -510,6 +519,10 @@ public partial class MainWindow : Window, IShell
         _tasks.Apply(view, _cfg);
         _settings.Apply(view, _cfg);
         UpdateCompactMetrics();
+
+        // 切换 / 接管进行中：提示条跟着后台服务报告的当前步骤走（新版服务才给这个字段）
+        if (view.TransitionInProgress && _ops.IsBusy(RoleKey) && !string.IsNullOrEmpty(_snap?.Transition))
+            BusyBar.Show("正在切换：" + _snap!.Transition + "。请勿重复操作。");
 
         foreach (var button in new[] { _btnSwitch, _btnMaint, _btnPause, _btnDiag, _btnRetry })
             button.DisabledReason = UnavailableReason(button.Command, button.CommandParameter) ?? "";
@@ -531,6 +544,16 @@ public partial class MainWindow : Window, IShell
         CmdBadge.ToolTip = $"{view.BadgeText}：{view.Summary}";
         CmdSummary.Text = view.Summary;
         CmdSummary.ToolTip = view.Summary;
+        if (_configError is not null)
+        {
+            // 配置文件读不出来：状态映射器只认得「没有配置」，这里如实改成「无法读取」
+            CmdBadge.Text = "配置无法读取";
+            CmdBadge.Tone = StatusTone.Danger;
+            CmdBadge.Glyph = StatusGlyph.Close;
+            CmdBadge.ToolTip = "配置无法读取：集群配置文件无法读取，没有加载任何配置";
+            CmdSummary.Text = "集群配置文件无法读取，没有加载任何配置";
+            CmdSummary.ToolTip = CmdSummary.Text;
+        }
 
         var offline = !view.ServiceUp;
         _normalCommands.Visibility = offline ? Visibility.Collapsed : Visibility.Visible;
@@ -580,8 +603,18 @@ public partial class MainWindow : Window, IShell
         var items = new List<AlertItem>(view.Alerts);
         if (_configReadFailed)
             items.Add(new AlertItem(AlertLevel.Warning, "读取集群配置失败",
-                _cfg is not null ? "界面暂时沿用上一次读到的配置" : "无法读取配置文件",
-                "稍后会自动重试；持续出现请检查配置文件，或重新运行「配置集群」"));
+                "界面暂时沿用上一次读到的配置",
+                "稍后会自动重试；持续出现请检查配置文件，或用「更多 ▸ 恢复配置」从备份恢复"));
+
+        // 配置文件在位却读不出来：说清原因与出路，不引导重跑配置向导（重跑会在保存时覆盖它）
+        if (_configError is { } configError)
+        {
+            AlertBar.Show(new AlertBarModel("集群配置文件无法读取", StatusTone.Danger, StatusGlyph.Close,
+                new[] { new AlertItem(AlertLevel.Error, ClusterStatusMapper.FirstSentence(configError, 100), "集群配置没有加载，虚拟 IP 和数据同步都没有在运行",
+                    "用「更多 ▸ 恢复配置」从备份恢复，或手工修复配置文件；不要直接重跑配置向导") }, 1),
+                new[] { new AlertActionSpec("从备份恢复", _commands.Restore!, null, false) });
+            return;
+        }
 
         // 服务连不上：告警条换成错误色，写原因与办法；「诊断 / 重试」在命令栏里（规格 1/2 §3.1），这里不重复放
         if (!view.ServiceUp)
@@ -874,7 +907,9 @@ public partial class MainWindow : Window, IShell
     private bool Transition => _view?.TransitionInProgress == true;
     private bool RoleBusy => _ops.IsBusy(RoleKey) || Transition;
 
-    private string BusyReason => Transition ? "角色正在变更，完成后再操作" : "同样的操作正在进行中，请等它结束";
+    private string BusyReason => Transition
+        ? "角色正在变更（" + (string.IsNullOrEmpty(_snap?.Transition) ? "进行中" : _snap!.Transition) + "），完成后再操作"
+        : "同样的操作正在进行中，请等它结束";
     private string OfflineReason => "无法连接本机 HotHA 服务";
     private string EngineStoppedReason => "集群引擎没有运行";
     private string NoConfigReason => "还没有配置集群：先运行「配置集群」";
@@ -947,11 +982,12 @@ public partial class MainWindow : Window, IShell
             _ => Online && !EngineOn && _cfg is not null,
             _ => !Online ? OfflineReason : EngineOn ? "集群引擎已经在运行" : NoConfigReason);
         c.ElectSource = Cmd(_ => RunSafely("以本机数据为准", ElectSourceAsync),
-            _ => Online && EngineOn && IsStandby && !PeerAlive && ClusterSettled() && !RoleBusy && !_ops.AnyBusy,
+            _ => Online && EngineOn && IsStandby && !PeerAlive && ClusterSettled() && !RoleBusy && !_ops.AnyBusy && _snap?.Isolated != true,
             _ => !Online ? OfflineReason
                 : !EngineOn ? EngineStoppedReason
                 : PeerAlive ? "另一台服务器在线时不能以本机数据为准；在线场景请用「切换」"
                 : !IsStandby ? "只有本机是备节点、另一台服务器失联时才需要指定以本机数据为准"
+                : _snap?.Isolated == true ? "本机与另一台服务器、见证地址都失去了联系（网络隔离）：先恢复网络"
                 : _view?.State == ClusterState.WaitingPeer ? "另一台服务器还没有加入"
                 : Transition ? BusyReason
                 : _ops.AnyBusy ? "有操作正在进行，请等它结束"
@@ -1024,14 +1060,16 @@ public partial class MainWindow : Window, IShell
             var standby = snap.MyRole == NodeRole.Standby;
             var verb = standby ? "接管" : "切换";
             var vip = string.IsNullOrEmpty(snap.Vip) ? "虚拟 IP" : $"虚拟 IP {snap.Vip}";
-            var supplement = standby
-                ? $"{vip} 会转到本机，另一台服务器转为备节点。业务会中断 3 到 10 秒。切换前会先校验两端数据是否一致。"
-                : $"{vip} 会转到 {PeerDisplayName()}。业务会中断 3 到 10 秒。切换前会先校验两端数据是否一致。";
+            // 计划内切换先停止受控服务、等数据同步追平再让出角色：业务中断多久取决于数据延迟，不能再写一句固定的「3 到 10 秒」
+            const string process = "切换会先停止受控服务并等待数据同步追平，业务通常中断十几秒到 1 分钟左右（数据延迟大时可能更久），期间界面会显示进度。";
+            var supplement = (standby
+                ? $"{vip} 会转到本机，另一台服务器转为备节点。"
+                : $"{vip} 会转到 {PeerDisplayName()}。") + "切换前会先校验两端数据是否一致。" + process;
             if (!MessageBoxEx.ConfirmWarning(this, verb, standby ? "确定要让本机接管吗？" : "确定要切换到另一台服务器吗？", supplement, verb))
                 return PipeResult<bool>.Success(false);
 
             // 确认之后才显示提示条：有副作用、不能中途取消，所以只写明请稍候
-            _ops.Announce($"正在{verb}，通常需要 10 到 30 秒，最长约 2 分钟。请勿重复操作。");
+            _ops.Announce($"正在{verb}：先停止受控服务、再等待数据同步追平，通常十几秒到 1 分钟左右，最长约 2 分半。请勿重复操作。");
             var result = await _service.RunAsync(standby ? Ops.TakeoverGuarded : Ops.Failover, null, ct);
             await HandleSwitchResultAsync(result, standby, verb, vip, ct);
             return PipeResult<bool>.Success(true);
@@ -1058,7 +1096,7 @@ public partial class MainWindow : Window, IShell
                 Supplement = "另一台服务器上有比本机更新或多出来的数据。请先在那一台上处理；仍然切换的话，这些数据会被本机数据覆盖。",
                 Consequences = new[]
                 {
-                    $"{vip} 会转到 {peer}，业务会中断 3 到 10 秒",
+                    $"{vip} 会转到 {peer}，业务会中断，时长取决于数据同步追平的快慢",
                     "不再等待数据一致性检查：对端上多出的或更新的文件会被本机数据覆盖",
                     "对端上还没同步过来的数据可能丢失",
                 },
@@ -1071,7 +1109,7 @@ public partial class MainWindow : Window, IShell
                 return;
             }
             // 仍在同一个单飞键里：直接下发，不再经过 RunExclusiveAsync
-            _ops.Announce("正在强制切换，通常需要 10 到 30 秒，最长约 2 分钟。请勿重复操作。");
+            _ops.Announce("正在强制切换：同样要停止受控服务并等待数据同步追平，最长约 2 分半。请勿重复操作。");
             var forced = await _service.RunAsync(Ops.Failover, r => r.Force = true, ct);
             if (forced.Ok)
             {
@@ -1102,7 +1140,11 @@ public partial class MainWindow : Window, IShell
         return null;
     }
 
-    /// <summary>服务端把「被动侧存在偏差——N 个多余/更新文件」作为拒绝原因；检测不可用 / 异常的阻断不给强制入口。</summary>
+    /// <summary>
+    /// 服务端把「被动侧存在偏差——N 个多余/更新文件」作为拒绝原因；检测不可用 / 异常的阻断不给强制入口。
+    /// 占位说明（GUI-43 残留）：目前只能按错误文本含「存在偏差」识别——服务端应答没有结构化标记，
+    /// 控制面波次给 failover/takeover 的拒绝应答加专用错误码或字段后，此处改为读标记，文本匹配降级为旧版兼容。
+    /// </summary>
     internal static bool IsDeviationBlock(string? error) =>
         !string.IsNullOrEmpty(error) && error.Contains("存在偏差", StringComparison.Ordinal);
 
@@ -1115,7 +1157,8 @@ public partial class MainWindow : Window, IShell
             "只应在另一台服务器确认已经关机时使用。强制接管会跳过数据检查，立即让本机成为主节点。它的最后一次心跳：" + seen + "。\n\n" +
             "· 另一台服务器其实还在运行时，会出现两台主节点，可能损坏数据一致性\n" +
             "· 本机数据可能落后，会以旧数据对外服务\n" +
-            "· 所有自动防护都被跳过",
+            "· 所有自动防护都被跳过" +
+            (string.IsNullOrEmpty(_snap?.TakeoverBlockedReason) ? "" : "\n\n此前自动接管没有发生的原因：" + _snap!.TakeoverBlockedReason),
             "继续");
         if (!first) return;
 
@@ -1237,17 +1280,7 @@ public partial class MainWindow : Window, IShell
     {
         if (jobId is null || _cfg?.SyncJobs.FirstOrDefault(j => j.Id == jobId) is not { } job) return;
         var name = ClusterStatusMapper.JobName(job);
-        var what = job.Kind == SyncKind.Files ? "目录" : "数据库";
-        var danger = new DangerConfirm("完全重新同步", $"用「{name}」在本机的数据覆盖另一台服务器，确定继续吗？", "重新同步", "仍要重新同步")
-        {
-            Consequences = new[]
-            {
-                $"另一台服务器上「{name}」的{what}会被本机数据全部替换",
-                "另一台服务器上多出来的或更新的数据会丢失",
-                "数据量大时需要较长时间，期间以本机数据为准",
-            },
-            Irreversible = "被覆盖的数据无法恢复。",
-        };
+        var danger = JobNotes.ResyncConfirm(job, name);
         if (!MessageBoxEx.ConfirmDanger(this, danger)) return;
         var result = await _ops.RunExclusiveAsync("resync", "正在开始完全重新同步…",
             ct => _service.RunAsync(Ops.JobResync, r => r.JobId = jobId, ct), _lifetime.Token);
@@ -1263,7 +1296,7 @@ public partial class MainWindow : Window, IShell
     private async Task ElectSourceAsync()
     {
         if (_snap is null) return;
-        var dlg = Own(new ElectSourceDialog(_cfg?.Self?.Name ?? Environment.MachineName, PeerDisplayName()));
+        var dlg = Own(new ElectSourceDialog(() => _service.GetStatusAsync(_lifetime.Token), _cfg));
         if (dlg.ShowDialog() != true) return;
         var result = await _ops.RunExclusiveAsync(RoleKey, "正在以本机数据为准，全量覆盖另一台服务器。数据量大时需要几分钟，请勿重复操作。",
             ct => _service.RunAsync(Ops.ElectSource, null, ct), _lifetime.Token);
@@ -1333,13 +1366,9 @@ public partial class MainWindow : Window, IShell
             MessageBoxEx.Error(this, "添加同步任务", "还没有配置集群。", "请先运行「更多 ▸ 配置集群」。", null);
             return;
         }
-        var dlg = Own(new TaskEditorDialog(prefill, JobNames(cfg)));
-        if (dlg.ShowDialog() != true || dlg.Result is not { } job) return;
-        await CommitAsync($"添加同步任务「{ClusterStatusMapper.JobName(job)}」", latest =>
-        {
-            latest.SyncJobs.Add(job);
-            return true;
-        });
+        var dlg = Own(TaskEditorDialog.ForAdd(this, prefill, JobNames(cfg)));
+        dlg.ShowDialog();
+        await PollAsync();
     }
 
     private async Task EditJobAsync(string? id, bool readOnly)
@@ -1352,16 +1381,9 @@ public partial class MainWindow : Window, IShell
             view.ShowDialog();
             return;
         }
-        var dlg = TaskEditorDialog.ForModify(job, JobNames(_cfg!));
-        Own(dlg);
-        if (dlg.ShowDialog() != true || dlg.Result is not { } edited) return;
-        await CommitAsync($"修改同步任务「{ClusterStatusMapper.JobName(edited)}」", latest =>
-        {
-            var index = latest.SyncJobs.FindIndex(j => j.Id == edited.Id);
-            if (index < 0) return false;
-            latest.SyncJobs[index] = edited;
-            return true;
-        });
+        var dlg = Own(TaskEditorDialog.ForEdit(this, job, JobNames(_cfg!)));
+        dlg.ShowDialog();
+        await PollAsync();
     }
 
     private async Task DeleteJobAsync(string? id)
@@ -1494,6 +1516,13 @@ public partial class MainWindow : Window, IShell
 
     private void OpenWizard()
     {
+        if (_configError is not null)
+        {
+            // 配置文件读不出来时重跑向导，保存会覆盖它（保存前原文件另存为 .corrupt-<时间> 备份）：先确认，初始焦点在取消
+            if (!MessageBoxEx.ConfirmWarning(this, "配置集群", "集群配置文件损坏，无法读取。确定要重新配置吗？",
+                    "重新配置会在保存时用新配置替换损坏的文件（原文件会先另存为备份）。如果只是想找回原来的配置，请用「更多 ▸ 恢复配置」。", "仍然配置"))
+                return;
+        }
         if (_wizardWin is null || !_wizardWin.IsLoaded)
         {
             _wizardWin = Own(new WizardWindow());
@@ -1507,7 +1536,7 @@ public partial class MainWindow : Window, IShell
     {
         if (_logWin is null || !_logWin.IsLoaded)
         {
-            _logWin = Own(new LogViewerWindow());
+            _logWin = Own(new LogViewerWindow(_service, (int)_timer.Interval.TotalSeconds));
             _logWin.Show();
         }
         else _logWin.Activate();
@@ -1517,7 +1546,7 @@ public partial class MainWindow : Window, IShell
     {
         if (_resMonWin is null || !_resMonWin.IsLoaded)
         {
-            _resMonWin = Own(new ResourceMonitorWindow());
+            _resMonWin = Own(new ResourceMonitorWindow(_service));
             _resMonWin.Show();
         }
         else _resMonWin.Activate();
@@ -1536,14 +1565,18 @@ public partial class MainWindow : Window, IShell
 
     private void OpenBackup()
     {
-        Own(new BackupConfigDialog()).ShowDialog();
-        OperationLog.Record("备份配置", true, "");
+        // 成功时不弹提示框：窗口关闭、事件页记一条、状态栏一句轻提示（规格 2/2 §5.3）
+        var dlg = Own(new BackupConfigDialog());
+        var succeeded = dlg.ShowDialog() == true && dlg.Succeeded;
+        if (!succeeded) return;
+        OperationLog.Record("备份配置", true, "文件：" + System.IO.Path.GetFileName(dlg.BackupPath));
+        ShowToast("配置已备份");
     }
 
     private async Task OpenRestoreAsync()
     {
-        Own(new RestoreConfigDialog()).ShowDialog();
-        OperationLog.Record("恢复配置", true, "");
+        // 恢复经保存通道：成功与失败的记录由保存流程留
+        Own(new RestoreConfigDialog(this)).ShowDialog();
         await PollAsync();
     }
 

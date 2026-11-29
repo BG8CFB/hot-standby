@@ -191,6 +191,9 @@ public class PgRoleFlowTests : PgFlowBase
         await AsA(t, async () => { await Start(t.ProvA, t.JobA, NodeRole.Standby); });
         Assert.NotNull(t.ProvA.ReplicaReady(t.JobA));
         Assert.False(NodeStateStore.GetInitialSyncDone(t.Id));
+        // R3MP2-02：rewind 已完成但其后失败的降级同样置了重试标记——备角色启动即再试一次 pg_rewind
+        //（幂等、代价远低于全量重种子），而不是把已 rewind 的节点晾去等种子
+        Assert.True(ToolCallsFor("pg_rewind") >= 2, "备角色启动应重试降级（再次 pg_rewind）：" + string.Join("\n", World.ToolCalls));
     }
 
     [Fact]

@@ -7,8 +7,10 @@ namespace Ha.Cli;
 /// <summary>只在本机落地的命令：purge-data / pair export|import / selftest / diag / vip add|del。</summary>
 internal static class LocalCommands
 {
-    /// <summary>配置根目录的标记文件：HotHA 自己只在这三个文件里写集群配置、通信 Token 与节点状态，任一存在才认作配置目录。</summary>
-    private static readonly string[] ConfigMarkers = { "cluster.json", "token.txt", "node-state.json" };
+    /// <summary>配置根目录的标记文件：只认本产品独有的名字（cluster.json / node-state.json / config.clear 的
+    /// 「已清除」标记）。通名文件（token.txt）单独存在不算——HOTHA_CONFIG_DIR 指错到别的程序的数据目录
+    /// 且那里恰有一个 token.txt 时，无强标记的清空会误删无关数据（R3C-14）。</summary>
+    private static readonly string[] ConfigMarkers = { "cluster.json", "node-state.json", "cluster.cleared" };
 
     /// <summary>
     /// 清理配置根目录下的全部配置与状态（cluster.json 及备份、node-state.json、事件日志、诊断包、导出文件）。
@@ -163,6 +165,10 @@ internal static class LocalCommands
             return ExitCodes.Failure;
         }
 
+        // 主节点首配会把 Self.Name 留空等对端加入（向导路径在加入时用本机机器名补上）。
+        // 离线导入没有那个回填时机：导入侧在这里补齐，否则「本机节点名不能为空」校验会拒绝合法的导出文件
+        if (string.IsNullOrWhiteSpace(cfg.Self.Name)) cfg.Self.Name = Environment.MachineName;
+
         // 落盘前先过统一校验（与服务端 config.save 同一套规则）：非法配置写进去会让服务起不来或引擎反复异常。
         // 校验放在采纳 Token 之前——配置不被接受时不该已经把本机的通信凭据换掉
         var (normalized, errors) = ConfigValidator.NormalizeAndValidate(cfg);
@@ -173,6 +179,16 @@ internal static class LocalCommands
             return ExitCodes.Failure;
         }
         cfg = normalized;
+
+        // 导入侧净化（SEC-02，主控裁决）：配对文件只承载身份与传输材料——事件钩子等集群级策略字段
+        // 一律剥离，只能随两节点间的配置同步通道（经 Token 鉴权）到达；剥离项在此明示，不静默丢弃
+        var stripped = ConfigStore.StripClusterPolicyForPairImport(cfg);
+        if (stripped.Count > 0)
+        {
+            con.WriteLine("注意: 配对文件携带的以下集群级设置不随导入采纳（已重置为默认）：");
+            con.WriteLine("  " + string.Join("、", stripped));
+            con.WriteLine("这些设置只随集群配置同步通道下发；两台服务都启动后约半分钟内自动对齐，或在主节点重新保存配置。");
+        }
 
         if (!string.IsNullOrWhiteSpace(cfg.PairingToken))
         {

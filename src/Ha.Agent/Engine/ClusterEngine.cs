@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using Ha.Core.Contracts;
 using Ha.Core.Models;
@@ -32,8 +33,11 @@ public sealed partial class ClusterEngine : IAsyncDisposable
     /// <summary>启动协商窗：这段时间内没见到对端心跳，就按「对端不在线」决出角色。</summary>
     internal const int NegotiationWindowMs = 10_000;
 
-    /// <summary>计划内切换「排空」步骤的总预算（全部任务共享）。配置项待 ClusterModels 增加后可覆盖。</summary>
-    public static readonly TimeSpan SwitchoverDrainBudget = TimeSpan.FromSeconds(60);
+    /// <summary>计划内切换「排空」预算的缺省值（秒）：配置里没写 Switchover 节时的取值，全部任务共享。</summary>
+    public const int DefaultDrainBudgetSec = 60;
+
+    /// <summary>计划内切换「预排空」预算的缺省值（秒）：冻结之前、应用不停的那一段。</summary>
+    public const int DefaultPreDrainBudgetSec = 30;
 
     /// <summary>计划内切换升主前的最终追平预算。</summary>
     internal static readonly TimeSpan SwitchoverCatchUpBudget = TimeSpan.FromSeconds(30);
@@ -41,8 +45,8 @@ public sealed partial class ClusterEngine : IAsyncDisposable
     /// <summary>故障接管前尽力追平的预算。</summary>
     internal static readonly TimeSpan TakeoverCatchUpBudget = TimeSpan.FromSeconds(30);
 
-    /// <summary>等待对端执行升主 / 让出的指令超时。</summary>
-    internal static readonly TimeSpan PeerCommandTimeout = TimeSpan.FromSeconds(60);
+    /// <summary>命令对端升主的指令超时：对端的升主流程含最终追平（30s）、让出确认与受控服务启动（45s），须覆盖它们的和。</summary>
+    internal static readonly TimeSpan PeerCommandTimeout = TimeSpan.FromSeconds(120);
 
     /// <summary>停止时等在途变更到达安全点的宽限；超时后停止流程照常继续清理。</summary>
     internal static readonly TimeSpan ExecutorStopGrace = TimeSpan.FromSeconds(12);
@@ -59,9 +63,10 @@ public sealed partial class ClusterEngine : IAsyncDisposable
     /// <summary>请求对端让出主角色：(peerAddress, timeoutMs) → 错误或 null。备机侧发起的计划内切换先调用它。</summary>
     private readonly Func<string, int, Task<string?>>? _peerDemote;
     /// <summary>计划内切换、带会话 id 的两个通道（会话 id 随指令送达对端，双方据此在心跳里标识切换会话）：
-    /// 请求对端让出 (peerAddress, sessionId, timeoutMs) → 错误或 null；命令对端升主 (peerAddress, sessionId, timeoutMs) → 错误或 null。
-    /// 缺省为 null 时退回到上面两个不带会话的旧通道（测试直连回调与旧接线兼容）。</summary>
-    private readonly Func<string, string, int, Task<string?>>? _peerSwitchover;
+    /// 请求对端让出 (peerAddress, sessionId, 终排空预算 ms, 请求超时 ms) → 错误或 null；
+    /// 命令对端升主 (peerAddress, sessionId, timeoutMs) → 错误或 null。
+    /// 让出通道缺省为 null 时退回到不带会话的旧通道（测试直连回调与旧接线兼容）。</summary>
+    private readonly Func<string, string, int, int, Task<string?>>? _peerSwitchover;
     private readonly Func<string, string, int, Task<string?>>? _peerPromote;
     private readonly EventHookRunner? _hooks;
 
@@ -88,6 +93,35 @@ public sealed partial class ClusterEngine : IAsyncDisposable
     private int? _peerInfoProtocolVersion;
     private bool _nodeStateCorrupt;
     private IReadOnlyList<SyncJobStatus> _jobStatusCache = Array.Empty<SyncJobStatus>();
+    /// <summary>已成功持久化的代次（心跳里的「代次下限」取它）：与 <see cref="_epoch"/> 分开记，落盘失败时下限不抬高。</summary>
+    private long _epochFloorPersisted;
+    /// <summary>最近一次节点角色落盘是否失败（NodeStateStore.PersistenceFailure 在 SetLastRole 返回前同步触发）。</summary>
+    private int _rolePersistFailed;
+    private int _epochAlignPending;
+    /// <summary>未预期异常结束的变更尚未被下一次成功变更了结：健康评估据此保持 Degraded。</summary>
+    private bool _transitionFaulted;
+    /// <summary>受控服务没停下来（降备 / 隔离之后仍有服务在跑）：健康置 Degraded，备机 / 隔离态周期重试停服。</summary>
+    private bool _servicesStopPending;
+    /// <summary>停服未妥时写进快照 TransitionError 的原文（解除标记时精确清掉它，不动别的归因）。</summary>
+    private string? _servicesStopPendingText;
+    private DateTime _lastStopRetryUtc = DateTime.MinValue;
+    private readonly List<string> _servicesStopPendingNames = new();
+
+    // ---- 时长门控用的单调时钟：墙钟（DateTime.UtcNow）被 NTP 校正或手工拨动时会整体跳变，
+    //      交接回收、双备收敛、让位解除这类「持续了多久」的判定不能跟着跳。NowUtc = 起点墙钟 + 单调流逝；
+    //      持久化的截止时刻（维护窗）与日志时间戳仍用墙钟，两者只在各自内部比较。 ----
+    private readonly Stopwatch _mono = Stopwatch.StartNew();
+    private DateTime _monoOriginUtc = DateTime.UtcNow;
+    private DateTime NowUtc => ClockOverrideForTest?.Invoke() ?? _monoOriginUtc + _mono.Elapsed;
+
+    /// <summary>测试专用：替换时长门控读的时钟（生产恒 null）。用来证明门控只读这一个时钟、不读墙钟。</summary>
+    internal Func<DateTime>? ClockOverrideForTest { get; set; }
+
+    /// <summary>测试专用：替换计划内切换的最终追平预算（生产恒 null，取 <see cref="SwitchoverCatchUpBudget"/>）。
+    /// 交接回收的时限随它伸缩，测试把它压小以免等满半分钟。</summary>
+    internal TimeSpan? CatchUpBudgetOverrideForTest { get; set; }
+
+    private TimeSpan EffectiveCatchUpBudget => CatchUpBudgetOverrideForTest ?? SwitchoverCatchUpBudget;
 
     private readonly List<HeartbeatChannel> _hbChannels = new();
     private CancellationTokenSource? _cts;
@@ -96,6 +130,12 @@ public sealed partial class ClusterEngine : IAsyncDisposable
     private TransitionExecutor? _executor;
     private readonly TransitionJournal _journal;
     private readonly System.Net.NetworkInformation.Ping _ping = new();
+
+    /// <summary>计划内切换终排空预算（全部任务共享）。</summary>
+    private TimeSpan DrainBudget => TimeSpan.FromSeconds(_cfg.Switchover is { DrainBudgetSec: var s } && s > 0 ? s : DefaultDrainBudgetSec);
+
+    /// <summary>计划内切换预排空预算；0=跳过预排空。</summary>
+    private TimeSpan PreDrainBudget => TimeSpan.FromSeconds(_cfg.Switchover is { PreDrainBudgetSec: var s } && s > 0 ? s : 0);
 
     /// <summary>心跳发送线程读取的本机占用率（CPU%、内存%、系统盘已用%）。
     /// null=不携带。委托只许读采样器当前整数，不得做 WMI、不得拷贝历史；抛错按未上报。</summary>
@@ -106,7 +146,7 @@ public sealed partial class ClusterEngine : IAsyncDisposable
         Func<string, int, Task<string?>>? peerTakeover = null,
         Func<string, int, Task<string?>>? peerDemote = null,
         Ha.Core.Support.EventHookRunner? hooks = null,
-        Func<string, string, int, Task<string?>>? peerSwitchover = null,
+        Func<string, string, int, int, Task<string?>>? peerSwitchover = null,
         Func<string, string, int, Task<string?>>? peerPromote = null)
     {
         _cfg = cfg;
@@ -127,7 +167,19 @@ public sealed partial class ClusterEngine : IAsyncDisposable
         var (state, corrupt) = NodeStateStore.LoadDetailed();
         _nodeStateCorrupt = corrupt;
         _epoch = state.LastEpoch;
+        _epochFloorPersisted = state.LastEpoch;
+        _maintenanceUntilUtc = state.MaintenanceUntilUtc;
+        NodeStateStore.PersistenceFailure += OnStatePersistenceFailure;
     }
+
+    /// <summary>节点状态落盘失败的通知：只认「节点角色」这一操作——代次没写进去，心跳就不能声称它已持久化。</summary>
+    private void OnStatePersistenceFailure(string operation, Exception ex)
+    {
+        if (string.Equals(operation, "节点角色", StringComparison.Ordinal)) Volatile.Write(ref _rolePersistFailed, 1);
+    }
+
+    /// <summary>启动时从节点状态里读回的维护窗截止时刻（墙钟）；引擎启动后仍在有效期内的恢复进观测。</summary>
+    private DateTime? _maintenanceUntilUtc;
 
     public bool IsRunning { get { lock (_stateLock) return _running; } }
 
@@ -189,32 +241,35 @@ public sealed partial class ClusterEngine : IAsyncDisposable
     }
 
     /// <summary>暂停同步任务（Files 停消费不停 Watcher——长暂停靠周期全量收敛；DB 置 Paused 状态抑制告警，不动原生复制通道）。
-    /// 暂停不影响备机自动升主的资格（可用性优先）：已暂停的任务在升主前照常做副本就绪判定，快照里标出。</summary>
-    public async Task<string?> PauseSyncAsync()
-    {
-        await _providerHost.PauseAllAsync().ConfigureAwait(false);
-        _log.Warn("‖ 同步任务已暂停（文件变更仍在记录，恢复后统一补同步）");
-        return null;
-    }
+    /// 暂停不影响备机自动升主的资格（可用性优先）：已暂停的任务在升主前照常做副本就绪判定，快照里标出。
+    /// 经执行器与角色变更串行：升主途中的 PromoteAll 与这里的 StartAsync 并发会重复启动任务（StartAsync 不要求可重入）。</summary>
+    public Task<string?> PauseSyncAsync() => SubmitSyncControl(SyncControlAction.PauseAll, null);
 
-    /// <summary>恢复同步任务（按当前角色重启）。</summary>
-    public async Task<string?> ResumeSyncAsync()
+    /// <summary>恢复同步任务（按当前角色重启）。经执行器串行（见 <see cref="PauseSyncAsync"/>）。</summary>
+    public Task<string?> ResumeSyncAsync() => SubmitSyncControl(SyncControlAction.ResumeAll, null);
+
+    /// <summary>暂停/恢复单个任务（数据菜单 per-JobId 语义）。返回错误或 null。经执行器串行。</summary>
+    public Task<string?> PauseJobAsync(string jobId) => SubmitSyncControl(SyncControlAction.PauseJob, jobId);
+
+    public Task<string?> ResumeJobAsync(string jobId) => SubmitSyncControl(SyncControlAction.ResumeJob, jobId);
+
+    /// <summary>同步任务控制只在执行器不忙时受理：忙时立即返回原因，不让控制管道线程挂在一个长变更上。</summary>
+    private async Task<string?> SubmitSyncControl(SyncControlAction action, string? jobId)
     {
+        var executor = _executor;
+        if (executor is null) return "引擎未运行";
         NodeRole role;
         lock (_stateLock) role = _role;
-        await _providerHost.ResumeAllAsync(role).ConfigureAwait(false);
-        _log.Info($"▶ 同步任务已恢复（角色 {RoleName(role)}）");
-        return null;
-    }
-
-    /// <summary>暂停/恢复单个任务（数据菜单 per-JobId 语义）。返回错误或 null。</summary>
-    public Task<string?> PauseJobAsync(string jobId) => _providerHost.PauseJobAsync(jobId);
-
-    public async Task<string?> ResumeJobAsync(string jobId)
-    {
-        NodeRole role;
-        lock (_stateLock) role = _role;
-        return await _providerHost.ResumeJobAsync(jobId, role).ConfigureAwait(false);
+        var rejected = executor.Submit(new TransitionRequest
+        {
+            Kind = TransitionKind.SyncControl,
+            Reason = "同步任务控制",
+            FromRole = role,
+            SyncAction = action,
+            JobId = jobId,
+        }, out var result);
+        if (rejected is not null || result is null) return rejected ?? "引擎未运行";
+        return await result.ConfigureAwait(false);
     }
 
     /// <summary>状态快照（GUI 用）。Provider 状态与暂停清单在锁外先行取得，锁内只做字段拷贝——
@@ -228,7 +283,8 @@ public sealed partial class ClusterEngine : IAsyncDisposable
         lock (_stateLock)
         {
             var now = DateTime.UtcNow;
-            var inMaintenance = now < _obs.MaintenanceUntilUtc;
+            var inMaintenance = now < _obs.MaintenanceUntilUtc; // 维护窗是墙钟截止时刻
+            var gateNow = NowUtc;                               // 各门控的计时是单调时钟
             var peerSeen = _obs.PeerStateSeen;
             return new ClusterStatusSnapshot
             {
@@ -257,8 +313,8 @@ public sealed partial class ClusterEngine : IAsyncDisposable
                 PeerDiskPercent = _obs.PeerDisk,
                 Transition = _executor?.CurrentDescription,
                 TransitionError = _transitionError,
-                TakeoverBlockedReason = DescribeTakeoverBlockedLocked(now),
-                FailbackGate = RolePlanner.DescribeFailbackGate(BuildViewLocked(now, _jobStatusCache)),
+                TakeoverBlockedReason = DescribeTakeoverBlockedLocked(gateNow),
+                FailbackGate = RolePlanner.DescribeFailbackGate(BuildViewLocked(gateNow, _jobStatusCache)),
                 Isolated = _obs.Isolated,
                 ProtocolCompatible = (_peerProtocolVersion ?? _peerInfoProtocolVersion) is int v ? v == HeartbeatProtocol.Version : null,
                 InMaintenanceUntilLocal = inMaintenance ? _obs.MaintenanceUntilUtc.ToLocalTime() : null,
@@ -306,6 +362,7 @@ public sealed partial class ClusterEngine : IAsyncDisposable
         try
         {
             var cfg = _cfg;
+            _journal.Reopen();
             InspectPersistentState();
             if (_nodeStateCorrupt)
             {
@@ -326,6 +383,7 @@ public sealed partial class ClusterEngine : IAsyncDisposable
             _vip ??= VipController ?? CreateVipController(cfg);
             // 上次变更中途崩溃会残留 VIP：先于一切角色判定解绑——要当主会在协商后重新绑定并发免费 ARP
             await ReleaseResidualVipAsync();
+            RestoreMaintenanceWindow();
 
             var listenAddr = string.IsNullOrEmpty(cfg.Self.LocalAddress) ? "*" : cfg.Self.LocalAddress;
             // 心跳报文 HMAC：密钥与传输层同源（NodeStateStore 统一解析 Token）。
@@ -374,7 +432,7 @@ public sealed partial class ClusterEngine : IAsyncDisposable
 
             _log.Info($"引擎启动：本机 {cfg.Self.Name}，对端 {cfg.Peer.Name} ({cfg.Peer.PeerAddress})"
                 + $"，心跳链路 {_hbChannels.Count} 条，VIP {cfg.Vip.Ip}/{cfg.Vip.PrefixLength}");
-            _executor = new TransitionExecutor(RunTransitionAsync, _journal, OnTransitionCompleted, _log.Error, _cts.Token);
+            _executor = NewExecutor();
             _engineStartUtc = DateTime.UtcNow;
             _loop = Task.Run(() => EngineLoopAsync(_cts.Token));
         }
@@ -392,8 +450,25 @@ public sealed partial class ClusterEngine : IAsyncDisposable
         }
     }
 
-    /// <summary>构造 VIP 控制器：注入集群地址上下文，让「VIP 不得等于本机 / 对端节点地址」的校验与冲突探测的
-    /// 对端豁免生效（不注入时这两项校验不生效）。</summary>
+    /// <summary>构造执行器（启动与执行器故障自愈共用）：变更体、切换日志、结束回调与看门狗通知都指向本引擎。</summary>
+    private TransitionExecutor? NewExecutor()
+    {
+        var cts = _cts;
+        if (cts is null) return null;
+        var executor = new TransitionExecutor(RunTransitionAsync, _journal, OnTransitionCompleted, _log.Error, cts.Token);
+        executor.OnStalled = () =>
+        {
+            lock (_stateLock)
+            {
+                _health = NodeHealth.Degraded;
+                _transitionFaulted = true;
+            }
+        };
+        return executor;
+    }
+
+    /// <summary>构造 VIP 控制器：注入集群地址上下文，让「VIP 不得等于本机 / 对端节点地址」的校验生效
+    /// （不注入时该项校验不生效）。</summary>
     private IVipController CreateVipController(ClusterConfig cfg)
     {
         var self = new[] { cfg.Self.LocalAddress }
@@ -435,6 +510,28 @@ public sealed partial class ClusterEngine : IAsyncDisposable
         if (err is not null) _log.Error($"启动时发现本机残留 VIP 但解绑失败: {err}——对端绑定时会双机同答一个 IP，请手工检查网卡地址");
         else _log.Warn("启动时发现本机残留 VIP，已解绑（成为主节点后重新绑定）");
         lock (_stateLock) _vipHeldCache = false;
+    }
+
+    /// <summary>恢复仍在有效期内的维护窗（记在节点状态里、跨引擎热重载保持）；过期的陈旧值清掉。
+    /// 不恢复的话，热重载或服务重启之后运维以为还在维护窗内，自动接管 / 回切却已经恢复。</summary>
+    private void RestoreMaintenanceWindow()
+    {
+        var until = _maintenanceUntilUtc;
+        _maintenanceUntilUtc = null;
+        if (until is null) return;
+        if (until.Value <= DateTime.UtcNow)
+        {
+            NodeStateStore.SetMaintenance(null);
+            _log.Info("节点状态里残留已过期的维护窗，已清除");
+            return;
+        }
+        lock (_stateLock)
+        {
+            _obs.MaintenanceUntilUtc = until.Value;
+            _obs.MaintenanceExpiryLogged = false;
+        }
+        _log.Warn($"§ 维护模式仍然有效（至 {until.Value.ToLocalTime():yyyy-MM-dd HH:mm:ss}，自节点状态恢复）："
+            + "自动接管、自动回切与自动让位暂停；手动操作不受限");
     }
 
     /// <summary>
@@ -573,7 +670,7 @@ public sealed partial class ClusterEngine : IAsyncDisposable
         {
             return new HeartbeatExtension
             {
-                EpochFloor = _epoch,
+                EpochFloor = _epochFloorPersisted,
                 Transition = _obs.InSession ? _activeSessionTransition : null,
                 InMaintenance = DateTime.UtcNow < _obs.MaintenanceUntilUtc,
             };
@@ -583,26 +680,21 @@ public sealed partial class ClusterEngine : IAsyncDisposable
     /// <summary>进行中的计划内切换在心跳里的标识（「SwitchoverOut:会话id」或「SwitchoverIn:会话id」）；无会话为 null。</summary>
     private string? _activeSessionTransition;
 
-    /// <summary>收到对端心跳：只更新观测（存活、角色、丢包统计），不触发任何角色动作——双主冲突由判定器在下一节拍裁决。</summary>
+    /// <summary>收到对端心跳：只更新观测（存活、角色、丢包统计），不触发任何角色动作——双主冲突由判定器在下一节拍裁决。
+    /// 回调里不做任何文件 I/O：状态文件损坏后的代次对齐要落盘（跨进程互斥，最长等 30s），交给主循环去做。</summary>
     private void OnPeerHeartbeat(HeartbeatMessage msg, IPEndPoint from)
     {
         HeartbeatOutcome outcome;
-        long? epochFloor;
-        bool alignEpoch;
         lock (_stateLock)
         {
-            outcome = _obs.RecordHeartbeat(msg, from, DateTime.UtcNow);
+            outcome = _obs.RecordHeartbeat(msg, from, NowUtc);
             if (msg.ProtocolVersion is int v) _peerProtocolVersion = v;
-            epochFloor = _obs.LastPeerEpochFloor;
             // 状态文件损坏后代次从 0 起算：对齐到对端已持久化的下限，本机不至于在之后的双主仲裁里永远劣势
-            alignEpoch = _nodeStateCorrupt && _role != NodeRole.Primary && epochFloor is long floor && floor > _epoch;
-            if (alignEpoch) _epoch = epochFloor!.Value;
-        }
-        if (alignEpoch)
-        {
-            NodeStateStore.SetLastRole(_role == NodeRole.Standby ? "Standby" : "Unknown", _epoch);
-            _log.Warn($"节点状态曾损坏，本机代次已对齐到对端下限 {_epoch}");
-            lock (_stateLock) _nodeStateCorrupt = false;
+            if (_nodeStateCorrupt && _role != NodeRole.Primary && _obs.LastPeerEpochFloor is long floor && floor > _epoch)
+            {
+                _epoch = floor;
+                Volatile.Write(ref _epochAlignPending, 1);
+            }
         }
         if (outcome.ManualOverrideCleared)
             _log.Info("对端心跳重新出现：人工强制接管期间的隔离抑制解除");
@@ -675,6 +767,7 @@ public sealed partial class ClusterEngine : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await StopAsync().ConfigureAwait(false);
+        NodeStateStore.PersistenceFailure -= OnStatePersistenceFailure;
         _ping.Dispose();
         // 不把 _vip 置 null：停止流程之后仍可能有迟到的续体读它，置 null 只会把它们变成空引用异常
         _vip?.Dispose();

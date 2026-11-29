@@ -41,7 +41,7 @@ public class CliLocalTests
             Assert.Equal(ExitCodes.Failure, await rig.RunAsync("purge-data", "--yes"));
 
             Assert.Contains("拒绝清理：" + dir + " 不是 HotHA 配置目录", rig.Console.Output);
-            Assert.Contains("cluster.json / token.txt / node-state.json", rig.Console.Output);
+            Assert.Contains("cluster.json / node-state.json / cluster.cleared", rig.Console.Output);
             Assert.Contains("  unrelated-data.txt", rig.Console.Output);
             Assert.Equal("keep", File.ReadAllText(Path.Combine(dir, "unrelated-data.txt")));
         }
@@ -109,11 +109,34 @@ public class CliLocalTests
     }
 
     [Fact]
+    public async Task purge_只有通名文件token_txt_不算配置目录_拒绝()
+    {
+        // R3C-14：token.txt 是通名（别的程序也可能用），单独存在不构成「这是 HotHA 数据目录」的强标记
+        var dir = NewDir();
+        try
+        {
+            File.WriteAllText(Path.Combine(dir, "token.txt"), new string('k', 64));
+            var rig = new CliRig();
+            rig.Cluster.ConfigDir = dir;
+
+            Assert.Equal(ExitCodes.Failure, await rig.RunAsync("purge-data", "--yes"));
+
+            Assert.Contains("不是 HotHA 配置目录", rig.Console.Output);
+            Assert.True(File.Exists(Path.Combine(dir, "token.txt"))); // 内容原样保留
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task purge_交互确认未通过或无输入_返回3_内容原样保留()
     {
         var dir = NewDir();
         try
         {
+            File.WriteAllText(Path.Combine(dir, "cluster.json"), "{}");
             File.WriteAllText(Path.Combine(dir, "token.txt"), new string('k', 64));
             foreach (var answer in new string?[] { "n", null })
             {

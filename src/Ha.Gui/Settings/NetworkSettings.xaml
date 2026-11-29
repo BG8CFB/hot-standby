@@ -1,0 +1,221 @@
+<settings:SettingsForm x:Class="Ha.Gui.Settings.NetworkSettings"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:Ha.Gui.Controls"
+             xmlns:dlg="clr-namespace:Ha.Gui.Dialogs"
+             xmlns:settings="clr-namespace:Ha.Gui.Settings">
+    <!-- 设置 ▸ 心跳与网络：集群名、心跳参数、端口、附加传输地址、对端节点（含测试连接）、附加心跳链路（行内增删改） -->
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Styles.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Themes/Icons.xaml" />
+                <ResourceDictionary Source="/HotHA.Gui;component/Dialogs/DialogResources.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </UserControl.Resources>
+
+    <StackPanel>
+        <!-- 集群与心跳 -->
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="集群名" Style="{StaticResource FieldLabel}" />
+                <TextBox x:Name="TbClusterName" Style="{StaticResource InputBox}" MaxLength="64" />
+                <ctl:ValidationHint x:Name="ClusterNameHint" Target="{Binding ElementName=TbClusterName}" />
+            </StackPanel>
+            <StackPanel Grid.Column="2">
+                <TextBlock Text="心跳间隔" Style="{StaticResource FieldLabel}" />
+                <dlg:NumberBox x:Name="NumInterval" Min="0.1" Max="60" Step="0.5" Decimals="1" Unit="秒" />
+                <ctl:ValidationHint x:Name="IntervalHint" Target="{Binding ElementName=NumInterval}" />
+            </StackPanel>
+            <StackPanel Grid.Column="4">
+                <TextBlock Text="判定对端离线的丢失次数" Style="{StaticResource FieldLabel}" />
+                <dlg:NumberBox x:Name="NumDead" Min="1" Max="60" Step="1" Unit="次" />
+                <ctl:ValidationHint x:Name="DeadHint" Target="{Binding ElementName=NumDead}" />
+            </StackPanel>
+        </Grid>
+        <TextBlock Style="{StaticResource FieldHint}" Margin="0,6,0,0"
+                   Text="每隔几秒互相探测一次；连续丢失这么多次就认为对端已经离线。" />
+        <Grid Margin="0,12,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="本机心跳地址" Style="{StaticResource FieldLabel}" />
+                <TextBox x:Name="TbSelfIp" Style="{StaticResource InputBox}" IsReadOnly="True" />
+                <TextBlock Style="{StaticResource FieldHint}" Text="要修改请重新运行「配置集群」" />
+            </StackPanel>
+            <StackPanel Grid.Column="2">
+                <TextBlock Text="本机心跳端口" Style="{StaticResource FieldLabel}" />
+                <dlg:NumberBox x:Name="NumHbPort" Min="1" Max="65535" Step="1" />
+                <ctl:ValidationHint x:Name="HbPortHint" Target="{Binding ElementName=NumHbPort}" />
+            </StackPanel>
+            <StackPanel Grid.Column="4">
+                <DockPanel LastChildFill="False">
+                    <TextBlock DockPanel.Dock="Left" Text="本机传输端口" Style="{StaticResource FieldLabel}" />
+                    <Border DockPanel.Dock="Left" Background="{StaticResource BrushWarningLight}" CornerRadius="4" Padding="6,1"
+                            Margin="8,0,0,0" VerticalAlignment="Center" ToolTip="监听端口和防火墙规则只在 HotHA 服务启动时建立">
+                        <TextBlock Text="需重启服务" FontSize="12" Foreground="{StaticResource BrushWarningText}" />
+                    </Border>
+                </DockPanel>
+                <dlg:NumberBox x:Name="NumTransferPort" Min="1" Max="65535" Step="1" />
+                <ctl:ValidationHint x:Name="TransferPortHint" Target="{Binding ElementName=NumTransferPort}" />
+            </StackPanel>
+        </Grid>
+        <Expander Style="{StaticResource Fold}" Header="附加传输地址（高级）" Margin="0,12,0,0">
+            <StackPanel Margin="0,8,0,0">
+                <TextBox x:Name="TbTransferAddresses" Style="{StaticResource InputBox}" />
+                <TextBlock Style="{StaticResource FieldHint}" Text="主地址连不上时按顺序改用这些地址；多个 IPv4 地址用分号分隔。" />
+                <ctl:ValidationHint x:Name="TransferAddressesHint" Target="{Binding ElementName=TbTransferAddresses}" />
+            </StackPanel>
+        </Expander>
+
+        <!-- 对端节点 -->
+        <TextBlock Text="对端节点" Style="{StaticResource SectionTitle}" Margin="0,24,0,8" />
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="150" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="150" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="对端节点地址" Style="{StaticResource FieldLabel}" />
+                <TextBox x:Name="TbPeerAddr" Style="{StaticResource InputBox}" MaxLength="64" />
+                <ctl:ValidationHint x:Name="PeerAddrHint" Target="{Binding ElementName=TbPeerAddr}" />
+                <TextBlock Style="{StaticResource FieldHint}" Text="另一台服务器的心跳与数据传输地址；留空表示还没有加入。" />
+            </StackPanel>
+            <StackPanel Grid.Column="2">
+                <TextBlock Text="对端心跳端口" Style="{StaticResource FieldLabel}" />
+                <dlg:NumberBox x:Name="NumPeerPort" Min="1" Max="65535" Step="1" />
+                <ctl:ValidationHint x:Name="PeerPortHint" Target="{Binding ElementName=NumPeerPort}" />
+                <TextBlock Style="{StaticResource FieldHint}" Text="留空表示与本机相同" />
+            </StackPanel>
+            <StackPanel Grid.Column="4">
+                <TextBlock Text="对端传输端口" Style="{StaticResource FieldLabel}" />
+                <dlg:NumberBox x:Name="NumPeerTransferPort" Min="1" Max="65535" Step="1" />
+                <ctl:ValidationHint x:Name="PeerTransferHint" Target="{Binding ElementName=NumPeerTransferPort}" />
+                <TextBlock Style="{StaticResource FieldHint}" Text="留空表示与本机相同" />
+            </StackPanel>
+        </Grid>
+        <Grid Margin="0,8,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <ctl:CommandButton x:Name="BtnTestPeer" Style="{StaticResource BtnSecondary}" Content="测试连接" Click="BtnTestPeer_Click"
+                               Hint="向另一台服务器的传输端口发一次探测" />
+            <StackPanel x:Name="PeerTestResult" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed">
+                <ctl:StatusIcon x:Name="PeerTestIcon" Diameter="16" VerticalAlignment="Top" Margin="0,2,6,0" />
+                <TextBlock x:Name="PeerTestText" FontSize="13" Foreground="{StaticResource BrushText}" TextWrapping="Wrap" MaxWidth="560" VerticalAlignment="Center" />
+            </StackPanel>
+        </Grid>
+
+        <!-- 附加心跳链路 -->
+        <TextBlock Text="附加心跳链路" Style="{StaticResource SectionTitle}" Margin="0,24,0,4" />
+        <TextBlock Style="{StaticResource FieldHint}" Margin="0,0,0,8"
+                   Text="主心跳之外的第二条探测通道：任何一条链路能收到心跳就认为对端在线。两台服务器上要配置相同的一对地址和端口。" />
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="8" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <Border BorderBrush="{StaticResource BrushLine}" BorderThickness="1" CornerRadius="6" SnapsToDevicePixels="True">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="28" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Border BorderBrush="{StaticResource BrushLine}" BorderThickness="0,0,0,1">
+                        <Grid Margin="12,0,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="170" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="90" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="本机地址" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                            <TextBlock Grid.Column="1" Text="对端地址" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                            <TextBlock Grid.Column="2" Text="端口" Style="{StaticResource TextCaption}" VerticalAlignment="Center" />
+                        </Grid>
+                    </Border>
+                    <Grid Grid.Row="1" MinHeight="56">
+                        <ListBox x:Name="LinkList" Style="{StaticResource ListPlain}" ItemContainerStyle="{StaticResource RowEvent}"
+                                 SelectionChanged="LinkList_SelectionChanged" HorizontalContentAlignment="Stretch" MaxHeight="168">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid Margin="12,0,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="170" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="90" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="{Binding LocalText}" VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="1" Text="{Binding PeerText}" VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="2" Text="{Binding PortText}" VerticalAlignment="Center" />
+                                    </Grid>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                        <TextBlock x:Name="LinkEmpty" Style="{StaticResource TextCaption}" Text="还没有附加心跳链路。点右侧「添加」增加一条。"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+                    </Grid>
+                </Grid>
+            </Border>
+            <StackPanel Grid.Column="2" VerticalAlignment="Top">
+                <ctl:CommandButton x:Name="BtnLinkAdd" Style="{StaticResource BtnSecondary}" Content="添加" Click="BtnLinkAdd_Click" Margin="0,0,0,8" />
+                <ctl:CommandButton x:Name="BtnLinkEdit" Style="{StaticResource BtnSecondary}" Content="编辑" Click="BtnLinkEdit_Click" Margin="0,0,0,8" />
+                <ctl:CommandButton x:Name="BtnLinkRemove" Style="{StaticResource BtnGhost}" Content="删除" Click="BtnLinkRemove_Click" />
+            </StackPanel>
+        </Grid>
+
+        <!-- 行内编辑器：添加或修改一条链路 -->
+        <Border x:Name="LinkEditor" Style="{StaticResource SummaryCard}" Margin="0,8,0,0" Visibility="Collapsed" KeyDown="LinkEditor_KeyDown">
+            <StackPanel>
+                <TextBlock x:Name="LinkEditorTitle" Style="{StaticResource TextEmphasis}" />
+                <Grid Margin="0,8,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="12" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="12" />
+                        <ColumnDefinition Width="140" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel>
+                        <TextBlock Text="本机地址" Style="{StaticResource FieldLabel}" />
+                        <ComboBox x:Name="CbLinkLocal" Style="{StaticResource ComboIn}" />
+                        <ctl:ValidationHint x:Name="LinkLocalHint" Target="{Binding ElementName=CbLinkLocal}" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="2">
+                        <TextBlock Text="对端地址" Style="{StaticResource FieldLabel}" />
+                        <TextBox x:Name="TbLinkPeer" Style="{StaticResource InputBox}" MaxLength="64" />
+                        <ctl:ValidationHint x:Name="LinkPeerHint" Target="{Binding ElementName=TbLinkPeer}" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="4">
+                        <TextBlock Text="端口" Style="{StaticResource FieldLabel}" />
+                        <dlg:NumberBox x:Name="NumLinkPort" Min="1" Max="65535" Step="1" />
+                        <ctl:ValidationHint x:Name="LinkPortHint" Target="{Binding ElementName=NumLinkPort}" />
+                        <TextBlock Style="{StaticResource FieldHint}" Text="留空与心跳端口相同" />
+                    </StackPanel>
+                </Grid>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+                    <Button x:Name="BtnLinkSave" Style="{StaticResource BtnSecondary}" Content="确定" Click="BtnLinkSave_Click" Margin="0,0,8,0" />
+                    <Button x:Name="BtnLinkCancel" Style="{StaticResource BtnGhost}" Content="取消" Click="BtnLinkCancel_Click" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+    </StackPanel>
+</settings:SettingsForm>

@@ -95,4 +95,24 @@ public class WindowPlacementTests
         settings.WindowWidth = double.NaN;
         Assert.Null(settings.SavedWindow());
     }
+
+    [Fact]
+    public void 对话框与向导的最小尺寸压进工作区_低逻辑分辨率下底部按钮可达()   // R3G-09
+    {
+        // 1366×768@150% 的逻辑工作区约 911×480：向导 MinHeight=560 会压过 FitToWorkArea 的 MaxHeight
+        //（WPF 里 Min 优先），底部按钮被挤出屏幕。Fit 之后 Min ≤ Max，窗口缩得进工作区、按钮行留在窗内
+        var (minW, minH, maxW, maxH) = DialogSizing.Fit(800, 560, 911, 480);
+        Assert.Equal(895, maxW);
+        Assert.Equal(440, maxH);
+        Assert.Equal(800, minW);
+        Assert.Equal(440, minH);
+
+        // 宽敞的工作区：XAML 里声明的最小值原样保留
+        var (keepW, keepH, _, _) = DialogSizing.Fit(800, 560, 1856, 1040);
+        Assert.Equal((800, 560), (keepW, keepH));
+
+        // 极端小的工作区：保底 480×360，同样不出现 Min > Max
+        var (tinyW, tinyH, tinyMaxW, tinyMaxH) = DialogSizing.Fit(800, 560, 500, 300);
+        Assert.True(tinyW <= tinyMaxW && tinyH <= tinyMaxH);
+    }
 }

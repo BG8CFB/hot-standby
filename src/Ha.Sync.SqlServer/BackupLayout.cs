@@ -75,15 +75,19 @@ public static class BackupLayout
     public static string TaskDir(string backupDir, string database, string jobId) =>
         Path.Combine(backupDir, Slug(database, jobId));
 
-    /// <summary>平铺文件的归属判定（纯函数，输入由调用方从磁盘与配置读出）。</summary>
+    /// <summary>
+    /// 平铺文件的归属判定（纯函数，输入由调用方从磁盘与配置读出）。
+    /// 有清单且记录的是本任务的数据库：该目录没有别的任务共用时才认领——共用目录下清单只能证明分片是谁的，
+    /// 证明不了同处的 .trn 与唯一的旧版应用游标是谁的（认领会把别的任务的游标一并搬走，两个任务都得以陈旧副本重新种子）。
+    /// </summary>
     public static LegacyOwnership DecideLegacyOwnership(string? manifestText, string database, int siblingTaskCount)
     {
         var manifestDb = SeedBackup.ManifestDatabase(manifestText);
         if (manifestDb.Length > 0)
         {
-            return string.Equals(manifestDb, database, StringComparison.OrdinalIgnoreCase)
-                ? LegacyOwnership.Claim
-                : LegacyOwnership.NotOurs;
+            if (!string.Equals(manifestDb, database, StringComparison.OrdinalIgnoreCase))
+                return LegacyOwnership.NotOurs;
+            return siblingTaskCount == 0 ? LegacyOwnership.Claim : LegacyOwnership.Ambiguous;
         }
         return siblingTaskCount == 0 ? LegacyOwnership.Claim : LegacyOwnership.Ambiguous;
     }
@@ -95,7 +99,7 @@ public static class BackupLayout
         Claim,
         /// <summary>清单记录的是别的数据库：不动。</summary>
         NotOurs,
-        /// <summary>无清单且有多个任务共用该目录：无法判定，不动并告警。</summary>
+        /// <summary>多个任务共用该目录且无法逐个文件判定归属（无清单，或清单只证明了分片）：不动并告警。</summary>
         Ambiguous,
     }
 

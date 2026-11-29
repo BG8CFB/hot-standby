@@ -78,31 +78,27 @@ builder.Services.AddSingleton<ClusterEngineHolder>(sp =>
                 // 改与数据传输同源的地址列表（主地址在前 + TransferAddresses 备选，失败自动换路）
                 var client = Ha.Agent.HaAgentService.BuildTransferClientOrNull(cfg, token);
                 if (client is null) return Task.FromResult<string?>("对端地址未配置（待配对态无法发送协调指令）");
-                using var cts = new CancellationTokenSource(timeoutMs);
-                return client.PeerTakeoverAsync(cts.Token);
+                return Ha.Agent.HaAgentService.PeerCommandAsync(client.PeerTakeoverAsync, timeoutMs);
             },
             peerDemote: (peer, timeoutMs) =>
             {
                 // 旧式指令通道（对端为旧版本时使用）：服务端处理=TransferServer POST /peer/demote
                 var client = Ha.Agent.HaAgentService.BuildTransferClientOrNull(cfg, token);
                 if (client is null) return Task.FromResult<string?>("对端地址未配置（待配对态无法发送协调指令）");
-                using var cts = new CancellationTokenSource(timeoutMs);
-                return client.PeerDemoteAsync(cts.Token);
+                return Ha.Agent.HaAgentService.PeerCommandAsync(client.PeerDemoteAsync, timeoutMs);
             },
             // 计划内切换的带会话通道：POST /peer/switchover、/peer/promote；对端为旧版本（404）时客户端自行回退到旧端点
-            peerSwitchover: (peer, sessionId, timeoutMs) =>
+            peerSwitchover: (peer, sessionId, drainBudgetMs, timeoutMs) =>
             {
                 var client = Ha.Agent.HaAgentService.BuildTransferClientOrNull(cfg, token);
                 if (client is null) return Task.FromResult<string?>("对端地址未配置（待配对态无法发送协调指令）");
-                using var cts = new CancellationTokenSource(timeoutMs);
-                return client.PeerSwitchoverAsync(sessionId, (int)ClusterEngine.SwitchoverDrainBudget.TotalMilliseconds, cts.Token);
+                return Ha.Agent.HaAgentService.PeerCommandAsync(ct => client.PeerSwitchoverAsync(sessionId, drainBudgetMs, ct), timeoutMs);
             },
             peerPromote: (peer, sessionId, timeoutMs) =>
             {
                 var client = Ha.Agent.HaAgentService.BuildTransferClientOrNull(cfg, token);
                 if (client is null) return Task.FromResult<string?>("对端地址未配置（待配对态无法发送协调指令）");
-                using var cts = new CancellationTokenSource(timeoutMs);
-                return client.PeerPromoteAsync(sessionId, cts.Token);
+                return Ha.Agent.HaAgentService.PeerCommandAsync(ct => client.PeerPromoteAsync(sessionId, ct), timeoutMs);
             });
         engine.OsSample = () =>
         {
@@ -163,6 +159,8 @@ namespace Ha.Agent
         Ha.Agent.Engine.ConfigSyncService? configSync) : IHostedService
     {
         private TransferServer? _transfer;
+        private System.Threading.Timer? _logJanitorTimer;
+        private bool _notifySuppressed;
         private static readonly object LogLock = new();
         /// <summary>按天日志/events 的保留天数（LogJanitor 用）。常量防配置膨胀，需求出现再提升为配置项。</summary>
         private const int RetainDays = 14;
@@ -184,9 +182,36 @@ namespace Ha.Agent
             foreach (var note in Ha.Core.Support.SecureDirectory.NeutralizeUntrustedContent(cfgDir, hardened.UntrustedContent, log.Error))
                 log.Error("配置目录里有不受信的凭据文件：" + note);
 
-            // 日志保留期清理：按天双写此前无上限累积，慢性磁盘泄漏
+            // ACL 加固自检（R3C-07③ / SEC-01）：Ensure 之后目录仍与目标形态有差距（无 WRITE_DAC 改不动 DACL、
+            // 所有者不可转移等）时，凭据内容无法再凭 ACL 证明出自受信之手——配置里的事件钩子与配对 Token
+            // 剥掉（与 NeutralizeUntrustedContent 同一处置）、notify.json 不再加载（防告警外发被指向别处）。
+            // Token 不轮换：ACL 失效时轮换内容挡不住读取，根因只能由管理员修复 ACL
+            var aclViolations = Ha.Core.Support.SecureDirectory.Inspect(cfgDir);
+            _notifySuppressed = aclViolations.Count > 0;
+            if (_notifySuppressed)
+            {
+                log.Error($"配置目录加固自检不通过（{string.Join("；", aclViolations)}）——凭据内容按不可信处置；"
+                    + $"notify.json 本次不加载。修复：icacls \"{cfgDir}\" /setowner Administrators /inheritance:r "
+                    + "/grant \"SYSTEM:(OI)(CI)F\" /grant \"Administrators:(OI)(CI)F\" /T 后重启 HotHA 服务");
+                foreach (var note in DefangConfigWhenAclNonCompliant(cfgDir))
+                    log.Error("已按不可信内容处置：" + note);
+            }
+
+            // 日志保留期清理：按天双写此前无上限累积，慢性磁盘泄漏。
+            // 启动清一次之外常驻期还要周期清（AGT-27：HA 服务连续运行数月不重启是常态，只在启动时清等于
+            // 长期不清）——CleanupIfDue 自带 24h 节流，挂 1h 节拍即可；Timer 在 StopAsync 释放
             var removed = Ha.Core.Support.LogJanitor.Cleanup(logDir, RetainDays);
             if (removed > 0) log.Info($"已清理 {removed} 个超过 {RetainDays} 天的历史日志文件");
+            _logJanitorTimer?.Dispose();
+            _logJanitorTimer = new System.Threading.Timer(_ =>
+            {
+                try
+                {
+                    if (Ha.Core.Support.LogJanitor.CleanupIfDue(logDir, RetainDays, out var n) && n > 0)
+                        log.Info($"已清理 {n} 个超过 {RetainDays} 天的历史日志文件");
+                }
+                catch { /* 单次清理失败（日志被占用等）下个周期再试 */ }
+            }, null, TimeSpan.FromHours(1), TimeSpan.FromHours(1));
 
             // 节点状态文件写入失败（磁盘满、配置目录只读、文件被占用）在运行期没有返回值——不落日志就完全不可见：
             // 人工重新种子、维护模式、角色记录都会「设了没生效」。同一操作 60 秒内只留一条（磁盘满时每次保存都失败）
@@ -304,9 +329,40 @@ namespace Ha.Agent
 
         private Alerter? _alerter;
 
-        /// <summary>NotifyConfig 随 cluster.json 存储（notify 节；缺省仅事件日志告警）。</summary>
-        private static NotifyConfig LoadNotifyConfig()
+        /// <summary>
+        /// ACL 加固自检不达标时的配置净化（R3C-07③）：目录与目标形态仍有差距（Inspect 非空，方法内自查）
+        /// 才处置——对 cluster.json 剥掉能以服务身份执行命令的事件钩子与残留配对 Token；目录合规时不动
+        /// 任何内容（管理员显式配置的钩子不误剥）。幂等。返回处置说明（空=合规或无需处置），
+        /// 由调用方记 ERROR 并附 icacls 修法。
+        /// </summary>
+        internal static IReadOnlyList<string> DefangConfigWhenAclNonCompliant(string cfgDir)
         {
+            var notes = new List<string>();
+            if (Ha.Core.Support.SecureDirectory.Inspect(cfgDir).Count == 0) return notes;
+            var cfgPath = Path.Combine(cfgDir, "cluster.json");
+            try
+            {
+                if (!File.Exists(cfgPath)) return notes;
+                var text = File.ReadAllText(cfgPath);
+                var stripped = ConfigStore.StripDangerousSections(text);
+                if (stripped is not null && !string.Equals(stripped, text, StringComparison.Ordinal))
+                {
+                    Ha.Core.Support.AtomicFile.Write(cfgPath, stripped, protect: true);
+                    notes.Add("cluster.json 的事件钩子命令与配对 Token 已移除（其余配置保留，目录修复并重新保存后恢复）");
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                notes.Add($"cluster.json 净化失败：{ex.Message}——事件钩子仍可能随配置加载，请管理员手工检查");
+            }
+            return notes;
+        }
+
+        /// <summary>NotifyConfig 随 cluster.json 存储（notify 节；缺省仅事件日志告警）。
+        /// ACL 自检不达标时返回空配置：notify.json 的内容同样无法凭 ACL 证明来源，SMTP 指向与口令不可采信。</summary>
+        private NotifyConfig LoadNotifyConfig()
+        {
+            if (_notifySuppressed) return new NotifyConfig();
             try
             {
                 var cfgDir = ConfigStore.ConfigDirectory;
@@ -322,6 +378,8 @@ namespace Ha.Agent
         public async Task StopAsync(CancellationToken cancellationToken)
         {
             log.Info("HotHA Agent 服务停止中…");
+            _logJanitorTimer?.Dispose();
+            _logJanitorTimer = null;
             if (_transfer is not null) await _transfer.DisposeAsync();
             await holder.StopEngineAsync();
             await control.DisposeAsync();
@@ -336,6 +394,28 @@ namespace Ha.Agent
             var engine = holder.Engine;
             if (engine is null || !engine.IsRunning) return "引擎未运行";
             return await run(engine);
+        }
+
+        /// <summary>
+        /// 对端指令的超时：取消令牌的 using 覆盖整个 await（非 async 的 lambda 一返回 Task 令牌就被释放，
+        /// CancelAfter 的定时器随之销毁，超时永不触发——对端进程卡死时指令永不返回）；另以 WhenAny 硬超时兜底，
+        /// net4x 上 HttpClient 的取消在连接半开时不可靠。返回 null=对端已执行；非 null=对端给出的原因。
+        /// 超时抛 <see cref="TimeoutException"/>（不返回原因字符串）：调用方据此区分「对端没应答」与「对端明确拒绝」——
+        /// 前者对端可能仍在执行，计划内切换的主机侧不能据此收回主角色。
+        /// </summary>
+        internal static async Task<string?> PeerCommandAsync(Func<CancellationToken, Task<string?>> command, int timeoutMs)
+        {
+            var budget = Math.Max(1000, timeoutMs);
+            using var cts = new CancellationTokenSource(budget);
+            var io = command(cts.Token);
+            var done = await Task.WhenAny(io, Task.Delay(budget + 5000)).ConfigureAwait(false);
+            if (done != io)
+            {
+                _ = io.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+                throw new TimeoutException($"对端指令超过 {budget / 1000}s 未返回（对端 HotHA 进程卡死或连接半开）");
+            }
+            try { return await io.ConfigureAwait(false); }
+            catch (OperationCanceledException) { throw new TimeoutException($"对端指令超过 {budget / 1000}s 未返回（已取消）"); }
         }
 
         /// <summary>
@@ -395,6 +475,9 @@ namespace Ha.Agent
         internal static void ReconfigureSyncRuntime()
         {
             var cfg = ConfigStore.TryLoad();
+            // 替换前先释放旧客户端：它内部持有 HttpClient（连接池），弃置不释放会积压到 GC 回收连接——
+            // 热重载可能反复发生（配对、config.save）。TransferClient 实现 IDisposable 后本行即生效
+            if (SyncRuntime.Transfer is IDisposable old) old.Dispose();
             SyncRuntime.Configure(
                 BuildTransferClientOrNull(cfg, NodeStateStore.GetOrCreateToken().Token),
                 cfg?.Peer.PeerAddress,

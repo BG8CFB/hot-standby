@@ -74,7 +74,7 @@ public sealed partial class SqlServerSyncProvider
             if (decision == BackupLayout.LegacyOwnership.Ambiguous)
             {
                 EventSink.Warn($"任务 [{job.Name}] 的备份目录 {root} 根下有 {flat.Count} 个旧版日志/种子文件，"
-                    + $"但该目录被多个 SQL Server 任务共用且没有种子清单，无法判定归属，未自动归入任务目录 {taskDir}。"
+                    + $"但该目录被多个 SQL Server 任务共用，无法逐个文件判定归属，未自动归入任务目录 {taskDir}。"
                     + "这种部署在升级前各任务的日志链已互相混装：请对各任务执行「重新种子」后手工清理根目录");
             }
             return;
@@ -304,7 +304,15 @@ public sealed partial class SqlServerSyncProvider
                 continue;
             }
 
-            await PushFileThrottledAsync(rt, transfer, path, Path.Combine(taskDir, kv.Key), ct).ConfigureAwait(false);
+            try
+            {
+                await PushFileThrottledAsync(rt, transfer, path, Path.Combine(taskDir, kv.Key), ct).ConfigureAwait(false);
+            }
+            catch (FileNotFoundException)
+            {
+                // 源文件在本轮列队之后被清掉了（种子收尾整批清旧链）：不是推送故障，下一轮按生产记录重判
+                continue;
+            }
             lock (_gate) rt.LastPushedFile = kv.Key;
         }
         if (journalDirty) WriteJournalFile(rt, taskDir);
@@ -367,7 +375,7 @@ public sealed partial class SqlServerSyncProvider
     /// <summary>读对端应用游标标记文件（不存在/对端未就绪/通道异常一律返回空串）。</summary>
     private static async Task<string> ReadPeerAppliedMarkerAsync(ISyncTransfer transfer, string taskDir, CancellationToken ct)
     {
-        var v = await ReadPeerTextAsync(transfer, Path.Combine(taskDir, BackupLayout.AppliedMarkerFileName), ct).ConfigureAwait(false);
+        var v = FirstLine(await ReadPeerTextAsync(transfer, Path.Combine(taskDir, BackupLayout.AppliedMarkerFileName), ct).ConfigureAwait(false));
         return LogBackupFile.IsLogBackup(v) ? v : "";
     }
 
@@ -410,23 +418,50 @@ public sealed partial class SqlServerSyncProvider
 
     // ---------- 应用游标（备侧） ----------
 
+    /// <summary>
+    /// 应用游标标记的第二行来源标记：这个游标是本机自己声明的（降级时把游标推到本机旧链末尾——本机库本就包含这些内容），
+    /// 不是逐个应用日志备份得出的。只有这种游标允许超过主侧声明的推送水位。
+    /// </summary>
+    private const string AppliedMarkerLocalSource = "source=local";
+
+    /// <summary>标记文件的第一行（应用游标文件名）；第二行若有是来源标记。</summary>
+    private static string FirstLine(string text)
+    {
+        var i = text.IndexOf('\n');
+        return (i < 0 ? text : text[..i]).Trim();
+    }
+
     private static string ReadAppliedMarker(string dir)
     {
         try
         {
             var path = Path.Combine(dir, BackupLayout.AppliedMarkerFileName);
-            return File.Exists(path) ? File.ReadAllText(path).Trim() : "";
+            return File.Exists(path) ? FirstLine(File.ReadAllText(path)) : "";
         }
         catch (IOException) { return ""; }
         catch (UnauthorizedAccessException) { return ""; }
     }
 
-    private static void WriteAppliedMarker(string taskDir, string fileName)
+    /// <summary>落盘的应用游标是否为本机自己声明的旧链末尾（见 AppliedMarkerLocalSource）。</summary>
+    private static bool AppliedMarkerIsLocal(string dir)
+    {
+        try
+        {
+            var path = Path.Combine(dir, BackupLayout.AppliedMarkerFileName);
+            return File.Exists(path)
+                   && File.ReadAllLines(path).Skip(1).Any(line => line.Trim() == AppliedMarkerLocalSource);
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    private static void WriteAppliedMarker(string taskDir, string fileName, bool local = false)
     {
         try
         {
             Directory.CreateDirectory(taskDir);
-            AtomicWriteText(Path.Combine(taskDir, BackupLayout.AppliedMarkerFileName), fileName + "\n");
+            AtomicWriteText(Path.Combine(taskDir, BackupLayout.AppliedMarkerFileName),
+                fileName + "\n" + (local ? AppliedMarkerLocalSource + "\n" : ""));
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
@@ -471,7 +506,7 @@ public sealed partial class SqlServerSyncProvider
         NodeStateStore.SetInitialSyncDone(job.Id, false);
     }
 
-    /// <summary>游标标记被主侧清掉（或落后于内存游标）即视为旧链已清：内存游标回到空。</summary>
+    /// <summary>游标标记被主侧清掉（或落后于内存游标）即视为旧链已清：内存游标回到空，健康状况回到未知（新链还没有结论）。</summary>
     private void SyncCursorWithMarker(JobRuntime rt, string taskDir)
     {
         var marker = ReadAppliedMarker(taskDir);
@@ -483,6 +518,7 @@ public sealed partial class SqlServerSyncProvider
                 rt.LastAppliedFile = "";
                 rt.ChainBroken = false;
                 rt.ChainBrokenReason = "";
+                rt.LastHealth = PeerState.Health.Unknown;
                 reseeded = true;
             }
             else if (marker.Length > 0 && rt.LastAppliedFile.Length == 0)
@@ -602,6 +638,7 @@ public sealed partial class SqlServerSyncProvider
     /// <summary>
     /// 按保留期清理任务目录里的本模块文件。include(name) 为 false 的日志文件不动。
     /// 种子类文件（基准备份、分片、清单）没有种子在途时按修改时间回收——此前它们因字典序恒大于 log_… 永不入选。
+    /// 原子写的临时文件（*.tmp，进程崩溃留下的半成品）超保留期回收；其余文件（各种标记、隔离目录、本地尾日志）不动。
     /// </summary>
     private static void CleanupTaskDir(string taskDir, TimeSpan retention, Func<string, bool> include, bool seedInFlight)
     {
@@ -614,7 +651,17 @@ public sealed partial class SqlServerSyncProvider
                 var name = Path.GetFileName(path);
                 var isLog = LogBackupFile.IsLogBackup(name);
                 if (isLog && !include(name)) continue;
-                if (!isLog && (seedInFlight || !BackupLayout.IsSeedArtifact(name))) continue;
+                if (!isLog)
+                {
+                    if (BackupLayout.IsSeedArtifact(name))
+                    {
+                        if (seedInFlight) continue;
+                    }
+                    else if (!name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                }
                 if (File.GetLastWriteTimeUtc(path) >= cutoff) continue;
                 TryDeleteFile(path);
             }
@@ -723,9 +770,37 @@ public sealed partial class SqlServerSyncProvider
         var text = $"备份目录 {taskDir} 所在卷剩余 {freeGb:0.0} GB（{(available * 100.0 / total):0}%），未送达对端的日志 {backlogFiles} 个、{backlogBytes / 1024.0 / 1024 / 1024:0.0} GB。"
             + "空间耗尽后 BACKUP LOG 会失败，主库事务日志将无法截断、持续增长直至数据库拒绝写入。"
             + "处理办法：① 恢复对端或网络，积压会自动送达并按保留期清理；② 把 BackupDir 迁到更大的卷；"
-            + "③ 确认对端不再需要续链后，执行「重新种子」（会全量重推并清理积压）。"
+            + "③ 确认对端不再需要续链后，执行「重新种子」（会全量重推并清理积压）；"
+            + ManualCleanupHint(taskDir)
             + "未送达的日志不会被自动删除——删除会造成日志链断裂。";
         if (level == "critical") EventSink.Error($"任务 [{job.Name}] 备份盘空间严重不足：{text}");
         else EventSink.Warn($"任务 [{job.Name}] 备份盘空间偏低：{text}");
+    }
+
+    /// <summary>
+    /// 空间告警里对「不自动清理、需人工确认后删除」的目录点名：隔离目录（无法应用的备份文件）与本地尾日志目录
+    /// （本机进入备角色时封存的未同步写入，供人工抢救）。它们可能是 GB 级，不点名就没人知道空间被谁占了。
+    /// 没有占用的目录不提，返回空串。
+    /// </summary>
+    internal static string ManualCleanupHint(string taskDir)
+    {
+        var parts = new List<string>();
+        Add(BackupLayout.QuarantineDirName, "无法应用的备份文件");
+        Add(BackupLayout.LocalTailDirName, "本机未同步写入的封存，人工核对抢救后可删");
+        return parts.Count == 0 ? "" : "④ 人工核对后可删除：" + string.Join("；", parts) + "。";
+
+        void Add(string dirName, string what)
+        {
+            var dir = Path.Combine(taskDir, dirName);
+            try
+            {
+                if (!Directory.Exists(dir)) return;
+                var files = new DirectoryInfo(dir).EnumerateFiles("*", SearchOption.AllDirectories).ToList();
+                if (files.Count == 0) return;
+                parts.Add($"{dir}（{what}；{files.Count} 个文件、{files.Sum(f => f.Length) / 1024.0 / 1024 / 1024:0.0} GB）");
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 }

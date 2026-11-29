@@ -16,6 +16,8 @@ public sealed partial class SqlServerSyncProvider
 
     /// <summary>
     /// 备升主：在预算内应用完积压的 .trn，再 RESTORE WITH RECOVERY 使库可写。幂等：库已可写时直接成功。
+    /// 本节点一直是主角色时（引擎在冻结/排空后收回主角色：对端升主失败、隔离解除）只把库恢复可写——
+    /// 只读/还原态来自冻结与排空，不是「取不了尾日志的备库」，不置待重新种子、不发数据可能落后的告警。
     /// 升主后对新备尚未种子：置 InitialSyncDone=false，由引擎再次 InitialSync 推向新备。
     /// 失败（积压里有应用不了的文件、恢复本身出错）时库仍在还原态，返回错误；引擎随后以主角色启动循环，
     /// 循环每轮先确认本机库可写，不可写就重试接管，直到成功。
@@ -41,10 +43,54 @@ public sealed partial class SqlServerSyncProvider
         var cs = ConnectionStringOf(job, instance);
         var dbq = SqlText.QuoteIdentifier(db);
         var taskDir = EnsureTaskDir(job, rt);
+        // 接管会改变本机库的可写性：在途的种子先让路（它只属于「主角色且库可写」期间）
+        await WaitDbAbortingSeedAsync(rt, ct).ConfigureAwait(false);
+        try
+        {
+            return await PromoteUnderDbGateAsync(job, rt, budget, ct, db, target, cs, dbq, taskDir).ConfigureAwait(false);
+        }
+        finally
+        {
+            rt.DbGate.Release();
+        }
+    }
 
+    /// <summary>
+    /// 接管的主体（调用方已持有数据库操作互斥量）。三种情形：
+    ///  - 本节点一直是主角色（引擎在冻结后收回主角色：对端升主失败、隔离解除 RecoverAsync）：库的只读/还原态来自
+    ///    计划内切换的冻结与排空，日志链完好、对端副本健康——只把库恢复可写，不置待重新种子、不发「数据可能落后」的告警；
+    ///  - 备库已可写：幂等成功；
+    ///  - 备库：还原态先把积压日志尽量应用掉再恢复，只读态（取不了尾日志时被置只读）直接恢复可写并如实告警数据可能陈旧。
+    /// </summary>
+    private async Task<string?> PromoteUnderDbGateAsync(
+        SyncJobDefinition job, JobRuntime rt, TimeSpan? budget, CancellationToken ct,
+        string db, string target, string cs, string dbq, string taskDir)
+    {
         DbState? state;
         try { state = await QueryDbStateAsync(job, rt, force: true, ct).ConfigureAwait(false); }
         catch (OperationCanceledException) { throw; }
+        if (state == DbState.Missing)
+            return $"本机实例上没有数据库 {db}：没有可升主的数据副本（初始种子未完成或被删除）";
+        if (SnapshotRole(rt) == NodeRole.Primary)
+        {
+            // 与解除冻结同一套恢复：只读置回可写；还原态把本机尾日志应用回去再恢复（切换点的最后一笔写入不丢）
+            if (!await RecoverLocalDatabaseAsync(job, rt, target, cs, dbq, taskDir, ct).ConfigureAwait(false))
+            {
+                string? last;
+                lock (_gate) last = rt.Status.LastError;
+                return last ?? $"数据库 {db} 恢复可写失败";
+            }
+            lock (_gate)
+            {
+                rt.Status.State = "CaughtUp";
+                rt.Status.Lag = "本机库已恢复可写（主角色未变，无需重新种子）";
+                rt.Status.LastError = null;
+                rt.WritableConfirmed = true;
+                rt.Frozen = false;
+                rt.CachedDbState = DbState.Online;
+            }
+            return null;
+        }
         if (state == DbState.Online)
         {
             // 幂等：已恢复可写则直接成功（不改动种子标记——那是「对新备尚未种子」的语义，只在真正升主时置位）
@@ -73,11 +119,8 @@ public sealed partial class SqlServerSyncProvider
             MarkPromoted(job, rt);
             return null;
         }
-        if (state == DbState.Missing)
-            return $"本机实例上没有数据库 {db}：没有可升主的数据副本（初始种子未完成或被删除）";
 
         // 还原态（或其它状态）：先把积压的日志尽量应用掉
-        await rt.DbGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             var appliedAll = await ApplyPendingAsync(rt, budget, ct, ignoreWatermark: true).ConfigureAwait(false);
@@ -110,10 +153,6 @@ public sealed partial class SqlServerSyncProvider
             }
             EmitPromoteFailure(job, rt, message);
             return message;
-        }
-        finally
-        {
-            rt.DbGate.Release();
         }
         MarkPromoted(job, rt);
         return null;
@@ -162,7 +201,7 @@ public sealed partial class SqlServerSyncProvider
 
         string? tailErr = null;
         string? pushedTail = null;
-        await rt.DbGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        await WaitDbAbortingSeedAsync(rt, CancellationToken.None).ConfigureAwait(false);
         try
         {
             var state = await QueryDbStateAsync(job, rt, force: true, CancellationToken.None).ConfigureAwait(false);
@@ -233,7 +272,7 @@ public sealed partial class SqlServerSyncProvider
         if (tailErr is not null)
             EventSink.Error($"任务 [{job.Name}] 降级尾日志处理失败，切换点事务可能丢失（RPO 回退到上一次成功推送）：{tailErr}");
         if (newestLocal is not null)
-            WriteAppliedMarker(taskDir, newestLocal); // 游标落盘：降级后服务重启也不回放旧链
+            WriteAppliedMarker(taskDir, newestLocal, local: true); // 游标落盘并标记为本机声明：降级后服务重启也不回放旧链
         else
             TryDeleteFile(Path.Combine(taskDir, BackupLayout.AppliedMarkerFileName));
         WritePeerState(rt, taskDir, PeerState.Health.Broken, "已降级，等待新主重新种子");
@@ -269,7 +308,7 @@ public sealed partial class SqlServerSyncProvider
         var db = Cfg(job, SettingsKeys.Database);
         var instance = Cfg(job, SettingsKeys.Instance, ".");
         var target = TargetOf(instance);
-        await rt.DbGate.WaitAsync(ct).ConfigureAwait(false);
+        await WaitDbAbortingSeedAsync(rt, ct).ConfigureAwait(false);
         try
         {
             var state = await QueryDbStateAsync(job, rt, force: true, ct).ConfigureAwait(false);
@@ -329,7 +368,7 @@ public sealed partial class SqlServerSyncProvider
         var taskDir = EnsureTaskDir(job, rt);
 
         string drainedThrough;
-        await rt.DbGate.WaitAsync(ct).ConfigureAwait(false);
+        await WaitDbAbortingSeedAsync(rt, ct).ConfigureAwait(false);
         try
         {
             EnsureJournalLoaded(rt, taskDir);
@@ -421,6 +460,8 @@ public sealed partial class SqlServerSyncProvider
     /// <summary>
     /// 解除冻结（切换中止回滚、排空后被要求恢复）：还原态 → 应用本机尾日志后恢复可写（切换点前的最后一笔写入不丢）；
     /// 只读 → 置回可写。幂等：已可写直接成功。
+    /// 备角色下是空操作：引擎在成功降级之后也调用本钩子做收尾清理，此时库的只读/还原态正是备角色不变量要求的不可写态，
+    /// 恢复可写会让刚降级的备库重新接受写入（这些写入在重新种子时被静默覆盖）。只清冻结标志、不碰库。
     /// </summary>
     public async Task<string?> UnfreezeWritesAsync(SyncJobDefinition job, CancellationToken ct)
     {
@@ -429,7 +470,17 @@ public sealed partial class SqlServerSyncProvider
         var instance = Cfg(job, SettingsKeys.Instance, ".");
         var target = TargetOf(instance);
         var taskDir = EnsureTaskDir(job, rt);
-        await rt.DbGate.WaitAsync(ct).ConfigureAwait(false);
+        if (SnapshotRole(rt) == NodeRole.Standby)
+        {
+            lock (_gate)
+            {
+                rt.Frozen = false;
+                rt.WritableConfirmed = false;
+            }
+            EventSink.Warn($"任务 [{job.Name}] 本节点是备角色，忽略解除冻结：本机数据库 {db} 保持不可写，等待主节点重新种子");
+            return null;
+        }
+        await WaitDbAbortingSeedAsync(rt, ct).ConfigureAwait(false);
         try
         {
             var state = await QueryDbStateAsync(job, rt, force: true, ct).ConfigureAwait(false);
@@ -472,6 +523,8 @@ public sealed partial class SqlServerSyncProvider
     /// <summary>
     /// 主侧据实探测「对端是否有健康的副本」：读对端任务目录里备侧写的状态文件（见 PeerState）。
     ///  - 种子已还原 / 追赶中 / 已追平 → 健康；
+    ///  - 备侧被重新种子标志暂停（Reseeding）→ 本侧有种子在途即健康；没有则标志是陈旧的，替对端摘掉（副本无需重灌），
+    ///    摘不掉按下面的不健康路径处理；
     ///  - 库不在还原态、库不存在、日志链断裂 → 没有可用副本，返回 false 让引擎重新种子；
     ///  - 状态文件读不到（旧版本对端、通道故障）→ 退回看对端的应用游标标记；探测自身异常 → true（宁可不重种子）。
     /// 重新种子有最短间隔节流：刚种子完不久对端又报不可用（典型是本库同时存在其它日志备份）时，
@@ -501,6 +554,21 @@ public sealed partial class SqlServerSyncProvider
             return true; // 探测自身异常：宁可不重种子也不误触发全量推送
         }
         if (PeerState.IsHealthy(state.Health)) return true;
+        if (state.Health == PeerState.Health.Reseeding)
+        {
+            // 备侧被重新种子标志暂停：本侧确有种子在途时它就是应有状态；没有的话标志是上一轮种子没收干净留下的
+            // （对端还原阶段被服务停止取消等），替对端摘掉它，副本本身不需要重灌——摘不掉才交给下面的重种子路径
+            if (SnapshotSeedRunning(rt)) return true;
+            bool cleared;
+            try { cleared = await ClearReseedingFlagAsync(transfer, taskDir).ConfigureAwait(false); }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) when (ex is not OperationCanceledException) { cleared = false; }
+            if (cleared)
+            {
+                EventSink.Warn($"任务 [{job.Name}] 对端残留着上一轮种子的重新种子标志（本侧没有种子在途），已替它清除，备侧将恢复应用日志");
+                return true;
+            }
+        }
 
         var minInterval = TimeSpan.FromSeconds(CfgInt(job, SettingsKeys.MinReseedIntervalSec, (int)MinReseedInterval.TotalSeconds, 0, 24 * 3600));
         DateTime lastSeed;

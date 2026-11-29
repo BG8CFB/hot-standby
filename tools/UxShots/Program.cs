@@ -374,6 +374,22 @@ internal static partial class Program
         JobId = id, State = state, LagSeconds = lag, QueueDepth = q, LastError = err, InitialSyncDone = done, LastSyncUtc = DateTime.UtcNow.AddSeconds(-agoSec),
     };
 
+    /// <summary>一个任务还没做初始全量同步（链路带「待同步」中间态，R3G-03 的截图数据）。</summary>
+    static ClusterStatusSnapshot PendingJobs()
+    {
+        var snap = Protecting();
+        snap.Jobs[0] = J("files-biz", "Idle", null, 0, null, 4, done: false);
+        return snap;
+    }
+
+    /// <summary>一个任务正在同步（链路带「同步中」中间态，R3G-03 的截图数据）。</summary>
+    static ClusterStatusSnapshot SyncingJobs()
+    {
+        var snap = Protecting();
+        snap.Jobs[0] = J("files-biz", "Syncing", null, 12, null, 5);
+        return snap;
+    }
+
     static ClusterStatusSnapshot Protecting(bool primary = true, bool peerAlive = true)
     {
         var snap = new ClusterStatusSnapshot
@@ -767,7 +783,7 @@ internal static partial class Program
     }
 
     // =====================================================================
-    // 分段：既有对话框（全局样式改动的回归：逐个出图，确认没有打开即崩、没有控件被裁）
+    // 分段：对话框与设置页各分组（全局样式或对话框改动后的回归：逐个出图，确认没有打开即崩、没有控件被裁）
     // =====================================================================
 
     static void Dialogs()
@@ -779,7 +795,10 @@ internal static partial class Program
             ConfigStore.Save(cfg);
             var live = new FakeService { Status = PipeResult<ClusterStatusSnapshot>.Success(Protecting()) };
             var owner = new MainWindow(live) { SuppressAutoStart = true, PersistPlacement = false };
+            owner.Width = Displays[1].Width;
+            owner.Height = Displays[1].Height;
             Show(owner);   // 多数对话框设了属主才能居中
+            RunAsync(() => owner.RefreshNowAsync());   // 配置与状态各读一轮，设置页的表单才有内容
 
             void ShotDialog(Window dlg, string name, string desc, int pumpMs = 500)
             {
@@ -799,34 +818,85 @@ internal static partial class Program
             void Safe(string name, string desc, Func<Window> factory, int pumpMs = 500) =>
                 Try(name, () => ShotDialog(factory(), name, desc, pumpMs));
 
+            // 设置页各分组（规格 2/2 §5.2）：表单是设置页上的 UserControl，选中分组后截主窗口
+            var settings = (SettingsPage)typeof(MainWindow).GetField("_settings", NP)!.GetValue(owner)!;
+            owner.Navigate(PageKind.Settings);
+            foreach (var (id, title) in new[]
+                     {
+                         ("network", "心跳与网络"), ("witness", "仲裁见证"), ("vip", "虚拟 IP"), ("failback", "回切策略"),
+                         ("services", "受控服务"), ("schedule", "同步限速与调度"), ("alert", "告警通知"), ("console", "控制台"),
+                         ("backup", "备份与危险操作"),
+                     })
+            {
+                settings.SelectGroup(id);
+                Drain();
+                Pump(400);
+                Shot(owner, "dlg-settings-" + id, "设置页 / " + title);
+            }
+            owner.Navigate(PageKind.Overview);
+
+            // R3G-03：链路带中间态——待同步 / 同步中黄色，只有全部追平才绿
+            live.Status = PipeResult<ClusterStatusSnapshot>.Success(PendingJobs());
+            RunAsync(() => owner.RefreshNowAsync());
+            Shot(owner, "main-linkband-pending", "概览 / 链路带：任务待同步（黄色中间态，不再显示绿色「数据已同步」）");
+            live.Status = PipeResult<ClusterStatusSnapshot>.Success(SyncingJobs());
+            RunAsync(() => owner.RefreshNowAsync());
+            Shot(owner, "main-linkband-syncing", "概览 / 链路带：任务同步中（黄色中间态）");
+            live.Status = PipeResult<ClusterStatusSnapshot>.Success(Protecting());
+            RunAsync(() => owner.RefreshNowAsync());
+
             Safe("dlg-task-editor-create", "添加同步任务（默认：文件目录）", () => new TaskEditorDialog { Owner = owner });
             Safe("dlg-task-editor-mysql", "添加同步任务（MySQL）", () => new TaskEditorDialog(new SyncJobPrefill(SyncKind.MySql, "127.0.0.1", "3306")) { Owner = owner });
+            Safe("dlg-task-editor-edit", "编辑同步任务（MySQL，名称只读）", () =>
+            {
+                var edit = TaskEditorDialog.ForModify(cfg.SyncJobs[1], cfg.SyncJobs.Select(j => j.Name ?? "").ToList());
+                edit.Owner = owner;
+                return edit;
+            });
             Safe("dlg-task-editor-view", "查看同步任务", () =>
             {
                 var view = TaskEditorDialog.ForView(cfg.SyncJobs[1]);
                 view.Owner = owner;
                 return view;
             });
-            Safe("dlg-server-props", "服务器属性（网络页）", () =>
+            // R3G-09：1366×768@150% 的逻辑工作区（约 911×480）：最小高度压进工作区、内容区滚动、按钮可达
+            Safe("dlg-task-editor-lowwork", "添加同步任务（911×480 工作区：内容区滚动、按钮可达）", () =>
             {
-                var dlg = new ServerPropertiesDialog(Protecting()) { Owner = owner };
-                if (dlg.FindName("TabNetwork") is ToggleButton tab) tab.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                var dlg = new TaskEditorDialog { Owner = owner };
+                DialogSizing.Fit(dlg, 911, 520);
                 return dlg;
             });
-            Safe("dlg-connection", "连接设置（对端节点）", () => new ConnectionSettingsDialog { Owner = owner });
             Safe("dlg-maintenance", "进入维护模式（时长）", () => new MaintenanceDialog { Owner = owner });
-            Safe("dlg-options", "控制台设置", () => new OptionsDialog(2, 200) { Owner = owner });
             Safe("dlg-backup", "备份配置", () => new BackupConfigDialog { Owner = owner });
-            Safe("dlg-restore", "恢复配置", () => new RestoreConfigDialog { Owner = owner });
-            Safe("dlg-hblink", "附加心跳链路", () => new HbLinkDialog(new List<HeartbeatLink>(), null, 5390) { Owner = owner });
-            Safe("dlg-ntservice", "选择服务", () => new SelectNtServiceDialog { Owner = owner }, pumpMs: 2500);
-            Safe("dlg-elect-source", "以本机数据为准（旧对话框）", () => new ElectSourceDialog("HA-A", "HA-B") { Owner = owner });
+            Safe("dlg-restore", "恢复配置（未选文件）", () => new RestoreConfigDialog(owner) { Owner = owner });
+            // 选好一份有效备份后的摘要与警告条：备份文件就是不含集群密钥的配置文件
+            var backupPath = Path.Combine(CfgDir, "HotHA-backup-sample.json");
+            ConfigStore.Save(cfg, backupPath);
+            Safe("dlg-restore-file", "恢复配置（已选有效备份）", () =>
+            {
+                var restore = new RestoreConfigDialog(owner) { Owner = owner };
+                if (restore.FindName("TbPath") is TextBox path) path.Text = backupPath;   // 路径变化后停顿片刻才读文件
+                return restore;
+            }, pumpMs: 2000);
+            Safe("dlg-select-service", "选择服务", () => new SelectServiceDialog(cfg.GuardedServices) { Owner = owner }, pumpMs: 2500);
+            // 以本机数据为准：前置条件自动检查要取一次状态，给「备节点、对端失联、未被隔离」的快照
+            var standbyPeerDead = PipeResult<ClusterStatusSnapshot>.Success(NotTakenOver());
+            Safe("dlg-elect-source", "以本机数据为准（备节点、对端失联）", () =>
+                new ElectSourceDialog(() => Task.FromResult(standbyPeerDead), cfg) { Owner = owner });
             Safe("dlg-pair-code", "出示配对码窗口", () => new PairCodeDialog(live) { Owner = owner, LocalIp = SelfIp }, pumpMs: 2500);
             Safe("dlg-help", "帮助", () => new HelpWindow { Owner = owner });
-            Safe("dlg-log-viewer", "日志查看器（服务未运行的真实路径）", () => new LogViewerWindow { Owner = owner }, pumpMs: 2500);
-            Safe("dlg-resource-monitor", "资源监控（服务未运行的真实路径）", () => new ResourceMonitorWindow { Owner = owner }, pumpMs: 2500);
+            Safe("dlg-log-viewer", "日志查看器（服务在线）", () => new LogViewerWindow(live, 2) { Owner = owner }, pumpMs: 2500);
+            Safe("dlg-resource-monitor", "资源监控（服务在线）", () => new ResourceMonitorWindow(live) { Owner = owner }, pumpMs: 2500);
+            // 服务未运行的真实路径：空状态说明
+            var down = new FakeService
+            {
+                Status = PipeResult<ClusterStatusSnapshot>.Fail(
+                    new PipeFailure(PipeFailureKind.Unreachable, "无法连接本机 HotHA 服务", null, ServiceFailure.NotInstalled())),
+            };
+            Safe("dlg-log-viewer-down", "日志查看器（服务未运行）", () => new LogViewerWindow(down, 2) { Owner = owner }, pumpMs: 2500);
+            Safe("dlg-resource-monitor-down", "资源监控（服务未运行）", () => new ResourceMonitorWindow(down) { Owner = owner }, pumpMs: 2500);
 
-            // 配置向导各步的图在 wizard 分段出（WizardShots.cs）：这里不再出旧向导的图
+            // 配置向导各步的图在 wizard 分段出（WizardShots.cs）
             owner.Close();
             Drain();
         });

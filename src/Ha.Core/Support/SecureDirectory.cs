@@ -270,9 +270,14 @@ public static class SecureDirectory
     /// 处置加固前所有者不受信的凭据类文件（须在读取它们之前调用）。
     /// 背景：ProgramData 默认允许普通用户创建子目录，低权账户可以在安装或首次启动之前预先放好这些文件；
     /// 只收紧权限而不看内容，等于把攻击者准备好的凭据照单采纳。
-    ///   token.txt —— 作废（连同写入中断的临时文件）：持有该 Token 的人可以对本机下发配置与切换指令。下次解析时自动生成新的；
-    ///   cluster.json —— 剥掉能以 SYSTEM 身份执行命令的事件钩子与文件里残留的配对 Token，其余配置保留
+    ///   token.txt（主文件形态）—— 作废（连同写入中断的临时文件）：持有该 Token 的人可以对本机下发配置与切换指令。下次解析时自动生成新的；
+    ///   cluster.json（主文件形态）—— 剥掉能以 SYSTEM 身份执行命令的事件钩子与文件里残留的配对 Token，其余配置保留
     ///                 （不整份隔离：管理员从备份恢复的配置所有者可能不是受信主体，整份隔离会让节点无故变成未配置）。
+    ///   两个主文件的「写入中断临时文件」形态（&lt;主文件&gt;.&lt;pid&gt;.&lt;随机&gt;.tmp 与早期 &lt;主文件&gt;.tmp）—— 一律删除：
+    ///   主文件缺失时它们会被回退读取当成「最后一次保存」复活（NodeStateStore.ResolveToken / ConfigStore.ReadUnderLock），
+    ///   只认主文件名的处置拦不住预置的临时文件。自家 Save 的 tmp-then-move 不受影响：加固后目录仅受信主体可写，
+    ///   新建的临时文件所有者必在受信范围（不进 untrustedFiles 清单）；且 Save 的临时文件生命周期在跨进程写锁窗口内，
+    ///   写入方要么完成替换要么异常自清，不会以「所有者不受信的遗留临时文件」形态出现在下一次启动里。
     /// 其它文件不动。返回给人看的处置说明（空=没有需要处置的文件）；处置失败时经 error 回调上报，不抛。
     /// </summary>
     public static IReadOnlyList<string> NeutralizeUntrustedContent(string directory, IReadOnlyCollection<string> untrustedFiles, Action<string>? error)
@@ -294,6 +299,22 @@ public static class SecureDirectory
                     done.Add("token.txt 由不受信的账户创建，已作废并重新生成集群通信 Token"
                         + "（若两台服务器此前已用该 Token 配对，需重新配对）");
                 }
+                else if (IsTempFormOf(name, "token.txt"))
+                {
+                    // 只删临时形态，不动主文件：主文件可能是受信所有者的有效 Token（只有临时文件被预置时，
+                    // 作废主文件会让已配对的双机无谓失联）
+                    foreach (var leftover in Directory.GetFiles(directory, "token.txt*"))
+                        if (Path.GetFileName(leftover).EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                            File.Delete(leftover);
+                    done.Add($"{name} 是所有者不受信的临时形态凭据文件，已删除（不作为 Token 的回退来源）");
+                }
+                else if (IsTempFormOf(name, "cluster.json"))
+                {
+                    // 临时文件只可能是写入中断的遗留：删除的代价至多是「重做一次保存 / 换一次 Token」，
+                    // 远小于把所有者不受信的内容当最后一次保存复活
+                    File.Delete(path);
+                    done.Add($"{name} 是所有者不受信的临时形态配置文件，已删除（不作为配置回退来源）");
+                }
                 else if (string.Equals(name, "cluster.json", StringComparison.OrdinalIgnoreCase) && File.Exists(path))
                 {
                     var text = File.ReadAllText(path);
@@ -311,6 +332,15 @@ public static class SecureDirectory
             }
         }
         return done;
+    }
+
+    /// <summary>是否为某主文件的「写入中断临时文件」形态：&lt;主文件&gt;.&lt;pid&gt;.&lt;随机&gt;.tmp（AtomicFile.NewTempPath）
+    /// 或早期的 &lt;主文件&gt;.tmp。精确等于主文件名不算（那是主文件形态，处置方式不同）。</summary>
+    private static bool IsTempFormOf(string fileName, string stem)
+    {
+        if (!fileName.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) return false;
+        if (fileName.Equals(stem + ".tmp", StringComparison.OrdinalIgnoreCase)) return true;
+        return fileName.StartsWith(stem + ".", StringComparison.OrdinalIgnoreCase);
     }
 
     private static void Write(string path, bool isDirectory, FileSystemSecurity security)

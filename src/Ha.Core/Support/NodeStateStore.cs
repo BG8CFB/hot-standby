@@ -96,9 +96,12 @@ public static class NodeStateStore
                 // 长度门槛过滤半截/损坏文件（原子写保证正常文件要么完整要么不存在，此为双保险）
                 if (existing.Length >= 32) return (existing, false, true);
             }
-            else if (AtomicFile.TryRecoverText(TokenPath, t => t.Trim().Length >= 32, out var recovered, out var source))
+            else if (AtomicFile.TryRecoverText(TokenPath, IsPlausibleToken, out var recovered, out var source))
             {
-                // 上次生成在「替换正式文件」前被中断：沿用已生成的 Token 并补齐正式文件，不无谓换 Token
+                // 上次生成在「替换正式文件」前被中断：沿用已生成的 Token 并补齐正式文件，不无谓换 Token。
+                // 临时文件的内容来源无法凭所有者判定（R3C-01）：格式门槛（长度 + 十六进制字符集）把非本产品
+                // 生成形态的内容挡在采纳之外——自家的 Token 恒为 32 字节随机数的 hex，合法 HOTHA_TOKEN 环境变量
+                // 不落盘、不经此路径
                 using (AtomicFile.AcquireWriteLock())
                 {
                     if (!File.Exists(TokenPath)) File.Move(source, TokenPath);
@@ -124,6 +127,19 @@ public static class NodeStateStore
         }
     }
 
+    /// <summary>回退读取（临时文件）可采纳的 Token 形态：32~256 个十六进制字符。
+    /// 自家生成的 Token 是 32 字节随机数的 hex（64 字符）；配对采纳落盘的值同样源自对端的该形态。
+    /// 主文件不走此判据——运行中的双机可能经 HOTHA_TOKEN/人工同步使用任意口令，主文件内容以长度门槛为准。</summary>
+    internal static bool IsPlausibleToken(string text)
+    {
+        var t = text.Trim();
+        if (t.Length is < 32 or > 256) return false;
+        foreach (var c in t)
+            if (!Uri.IsHexDigit(c))
+                return false;
+        return true;
+    }
+
     /// <summary>向导配对（审计缺陷 C3）：对端导入的 cluster.json 携带 PairingToken 时采纳为本机 Token。
     /// 规则：HOTHA_TOKEN 环境变量已显式设置时不覆盖（运维显式意图优先，仅在不一致时告警提示）；
     /// 本机 token.txt 已同值则无操作；否则原子覆写。双向导入收敛：后导入文件携带的值与先落地值
@@ -131,6 +147,10 @@ public static class NodeStateStore
     public static (bool Adopted, string? Reason) AdoptPairingToken(string? pairingToken)
     {
         if (string.IsNullOrWhiteSpace(pairingToken)) return (false, null);
+        // 短串不是任何合法来源的形态（自家生成恒为 64 个 hex 字符）：落盘后下次解析会按损坏静默换新，
+        // 与对端失配而 CLI 已宣称「凭据一致」——在采纳入口就拒绝，让导入方看到真实原因（R3C-11）
+        if (pairingToken.Trim().Length < 32)
+            return (false, $"配对 Token 格式无效（长度 {pairingToken.Trim().Length}，应不少于 32 字符）——未落盘，本机 Token 未改变");
         var env = Environment.GetEnvironmentVariable("HOTHA_TOKEN");
         if (!string.IsNullOrWhiteSpace(env))
             return string.Equals(env, pairingToken, StringComparison.Ordinal)

@@ -5,7 +5,7 @@ namespace Ha.Cli;
 
 /// <summary>
 /// TLS 1.2 开关的查看 / 开启 / 撤销（老系统轨专用；Win8 / Server 2012 起 SChannel 默认启用 TLS 1.2，无需本命令）。
-/// 为什么需要：Server 2008 SP2 / 2008 R2 / Win7 的 SChannel 装了 TLS 1.2 但默认不启用。本产品（目标 .NET
+/// 为什么需要：Server 2008 R2 SP1 / Win7（产品支持地板）的 SChannel 装了 TLS 1.2 但默认不启用。本产品（目标 .NET
 /// Framework 4.8）把协议选择交给系统，系统不开 TLS 1.2，数据库驱动、对端 HTTPS、SMTP 的握手就停在
 /// TLS 1.0，连现代端点直接失败。
 /// 改动范围是全机注册表，不限于 HotHA：SChannel 协议键影响本机所有程序；.NET 强加密键影响本机所有
@@ -64,7 +64,7 @@ internal static class Tls12Commands
         var store = deps.Tls;
         string Show(int index) => store.Get(Plan[index].Setting) ?? "未配置";
 
-        con.WriteLine("TLS 1.2 现状（SChannel，未配置 = 按 OS 默认：2008/2008 R2/Win7 默认关闭，Win8/Server 2012 起默认开启）：");
+        con.WriteLine("TLS 1.2 现状（SChannel，未配置 = 按 OS 默认：Win7/Server 2008 R2 及更早默认关闭，Win8/Server 2012 起默认开启）：");
         con.WriteLine($"  Client Enabled={Show(0)}  DisabledByDefault={Show(1)}");
         con.WriteLine($"  Server Enabled={Show(2)}  DisabledByDefault={Show(3)}");
         con.WriteLine($"  .NET4x(64位) SchUseStrongCrypto={Show(4)}  SystemDefaultTlsVersions={Show(5)}");

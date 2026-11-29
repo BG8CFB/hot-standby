@@ -95,6 +95,12 @@ public sealed class ConfigSyncService : IDisposable
                 // 同号并发编辑本机是败方：胜方的配置会推过来，本机未同步出去的编辑将被覆盖
                 _log.Warn($"配置同步：并发编辑按节点名决胜，对端为胜方（revision {payload.Revision}）——本机未同步出去的编辑将被覆盖，等待对端推送");
             }
+            else if (IsAppliedLater(result.Reason))
+            {
+                // 对端已落盘、只是此刻没能应用（执行器忙 / 被安全动作打断）：不推进已确认修订号，30s 后重推，
+                // 对端收到同号同内容的推送会重新应用
+                _log.Warn($"配置同步：对端已保存 revision {payload.Revision} 但尚未生效（{result.Reason}），稍后重推以使其生效");
+            }
             else
             {
                 _lastAckedRevision = payload.Revision; // 停止重推同一个被拒的修订；本机再次保存后修订号前进，自然重推
@@ -114,6 +120,10 @@ public sealed class ConfigSyncService : IDisposable
 
     private static bool IsTieBreakLoss(string? reason) =>
         reason is not null && reason.Contains("决胜", StringComparison.Ordinal);
+
+    /// <summary>接收方的拒收原因是否属于「已落盘、待生效」（见 HandleIncomingAsync 的应用失败分支）：推送方要继续重推。</summary>
+    internal static bool IsAppliedLater(string? reason) =>
+        reason is not null && reason.Contains("未能应用", StringComparison.Ordinal);
 
     /// <summary>对端拒收不是收敛：原因必须让运维看到，但同一原因 5 分钟内不重复刷屏。</summary>
     private void LogRejected(string? reason, long revision)
@@ -150,17 +160,6 @@ public sealed class ConfigSyncService : IDisposable
 
         if (p.Revision < localRev)
             return new ConfigSyncResult { Accepted = false, Reason = $"过期修订（本机 {localRev} > 对端 {p.Revision}）", LocalRevision = localRev };
-        if (p.Revision == localRev)
-        {
-            // 双节点并发编辑撞号：节点名字典序决胜——双方按同一规则收敛到同一胜者。比较区分大小写：
-            // 只差大小写的两个节点名各自得到相反的结论，不会双方都把自己判成败方而互相拒收
-            var order = string.Compare(p.Sender, selfName, StringComparison.Ordinal);
-            if (order == 0)
-                return new ConfigSyncResult { Accepted = false, Reason = "对端节点名与本机相同（仅大小写不同），无法决胜", LocalRevision = localRev };
-            if (order > 0)
-                return new ConfigSyncResult { Accepted = false, Reason = "并发冲突按节点名决胜：对端为败方", LocalRevision = localRev };
-            _log.Warn($"双节点并发编辑冲突（revision 同为 {p.Revision}）：按节点名决胜采纳 {p.Sender} 的配置，本节点未同步出去的编辑被丢弃");
-        }
 
         var incomingView = PeerConfigExporter.BuildPeer(p.Config); // 视角互换（与向导导出同一变换）
         incomingView.ConfigRevision = p.Revision;                   // 采纳不递增（无回声）
@@ -189,22 +188,55 @@ public sealed class ConfigSyncService : IDisposable
             }
         }
 
-        ConfigStore.Save(normalized);
-        await ApplyAsync(normalized).ConfigureAwait(false);
+        // 同号且内容相同不是撞号，是推送方在重推上一次「已落盘但没能应用」的修订——不必再落盘，但要重新应用
+        var sameContent = p.Revision == localRev && SameClusterConfig(local, normalized);
+        if (p.Revision == localRev && !sameContent)
+        {
+            // 双节点并发编辑撞号：节点名字典序决胜——双方按同一规则收敛到同一胜者。比较区分大小写：
+            // 只差大小写的两个节点名各自得到相反的结论，不会双方都把自己判成败方而互相拒收
+            var order = string.Compare(p.Sender, selfName, StringComparison.Ordinal);
+            if (order == 0)
+                return new ConfigSyncResult { Accepted = false, Reason = "对端节点名与本机相同（仅大小写不同），无法决胜", LocalRevision = localRev };
+            if (order > 0)
+                return new ConfigSyncResult { Accepted = false, Reason = "并发冲突按节点名决胜：对端为败方", LocalRevision = localRev };
+            _log.Warn($"双节点并发编辑冲突（revision 同为 {p.Revision}）：按节点名决胜采纳 {p.Sender} 的配置，本节点未同步出去的编辑被丢弃");
+        }
+
+        if (!sameContent) ConfigStore.Save(normalized);
+        var applied = await ApplyAsync(normalized).ConfigureAwait(false);
+        if (applied is not null && applied.Errors.Count > 0)
+        {
+            // 磁盘上已是新配置，运行中的引擎与任务运行时还是旧的：不能应答「已生效」，也不推进已确认修订号——
+            // 推送方据此重推，本机收到同号同内容的推送时重新应用（上面 SameClusterConfig 分支）
+            var reason = "对端配置已落盘但未能应用（引擎稍后重试或由推送方重推）：" + string.Join("；", applied.Errors.Select(e => e.Message));
+            _log.Error($"已采纳对端 {p.Sender} 同步的配置（revision {p.Revision}）但未生效：{reason}");
+            return new ConfigSyncResult { Accepted = false, Reason = reason, LocalRevision = p.Revision };
+        }
         _lastAckedRevision = p.Revision;
         _log.Info($"已采纳对端 {p.Sender} 同步的配置（revision {p.Revision}，来源 {sourceIp ?? "?"}）并生效；任务清单已与对端一致");
         return new ConfigSyncResult { Accepted = true, LocalRevision = p.Revision, Reloaded = true };
     }
 
-    private async Task ApplyAsync(ClusterConfig cfg)
+    /// <summary>两份配置的集群级内容是否相同（归一后逐字段比较；修订号与配对 Token 不算）。同号同内容的推送是重推，不是并发撞号。</summary>
+    internal static bool SameClusterConfig(ClusterConfig? a, ClusterConfig? b)
     {
-        if (_applyConfig is not null)
-        {
-            await _applyConfig(cfg).ConfigureAwait(false);
-            return;
-        }
-        await _reloadEngine().ConfigureAwait(false);
+        if (a is null || b is null) return false;
+        var plan = ClusterEngine.PlanConfigReload(a, b);
+        return plan.Tier == ConfigReloadTier.None;
     }
+
+    /// <summary>应用采纳的配置。返回 null=已按整份重载生效；否则为分级应用的真实结果（Errors 非空表示未生效）。</summary>
+    private async Task<ConfigSaveResultDto?> ApplyAsync(ClusterConfig cfg)
+    {
+        if (_applyConfig is not null) return await _applyConfig(cfg).ConfigureAwait(false);
+        await _reloadEngine().ConfigureAwait(false);
+        return null;
+    }
+
+    /// <summary>Provider 级的跨任务联合校验（文件任务目标目录重叠等），供 config.save 管道复用同一份注入
+    /// （ISyncProviderHostEx.ValidateJobSet）；宿主未注入时返回空——单任务级校验已由 ConfigValidator 覆盖。</summary>
+    public IReadOnlyList<string> ValidateJobSet(ClusterConfig cfg) =>
+        _validateJobSet?.Invoke(cfg) ?? Array.Empty<string>();
 
     /// <summary>
     /// 统一校验入口之外的采纳规则（该入口不在本模块可改范围，这里叠加）：
@@ -232,11 +264,13 @@ public sealed class ConfigSyncService : IDisposable
     /// <summary>本机是否已声明「清除配置、退出集群」。清除配置后不再被对端的同步自动拉回集群。</summary>
     public static bool IsClearedLocally() => File.Exists(ClearedMarkerPath);
 
-    /// <summary>写下「已清除配置」标记（config.clear 调用）。此后拒收对端推送，直到 <see cref="ClearClearedMark"/>。</summary>
-    public static void MarkCleared()
+    /// <summary>写下「已清除配置」标记（config.clear 调用）。此后拒收对端推送，直到 <see cref="ClearClearedMark"/>。
+    /// 返回是否写成功：磁盘满 / 目录只读时标记缺失，对端的周期推送会把节点拉回刚退出的集群
+    ///（R3C-17）——调用方必须把失败如实带给操作者，不能只报「已清除」。</summary>
+    public static bool MarkCleared()
     {
-        try { File.WriteAllText(ClearedMarkerPath, DateTime.UtcNow.ToString("o")); }
-        catch { /* 标记写不进去时只失去「拒收」保护，不影响其它功能 */ }
+        try { File.WriteAllText(ClearedMarkerPath, DateTime.UtcNow.ToString("o")); return true; }
+        catch { return false; }
     }
 
     /// <summary>撤下「已清除配置」标记（向导完成 / 本机重新保存配置时调用）。</summary>

@@ -17,12 +17,17 @@ public class RolePlannerTests
         public long Epoch = 5;
         public bool PeerAlive = true;
         public NodeRole PeerRole = NodeRole.Primary;
+        /// <summary>对端样本的采集时刻：缺省与 Now 同刻（在线对端的样本是新鲜的）；要演练「在线但样本过旧」时改它。</summary>
+        public DateTime PeerLastSeenUtc = new(2026, 11, 26, 12, 0, 0, DateTimeKind.Utc);
         public long PeerEpoch = 5;
         public string PeerNameInHeartbeat = "PEER";
+        public string? PeerTransition;
+        public TimeSpan CatchUpBudget = TimeSpan.FromSeconds(30);
         public bool PeerStateSeen = true;
         public bool WitnessConfigured = true;
         public bool? WitnessReachable = true;
         public int WitnessOkCount = 3;
+        public int WitnessFailStreak;
         public int WitnessConfirmCount = 3;
         public bool? PeerHostReachable = false;
         public bool? PeerAgentAlive = false;
@@ -62,14 +67,17 @@ public class RolePlannerTests
             Epoch = Epoch,
             PeerAlive = PeerAlive,
             PeerRole = PeerRole,
+            PeerLastSeenUtc = PeerLastSeenUtc,
             PeerEpoch = PeerEpoch,
             PeerNameInHeartbeat = PeerNameInHeartbeat,
+            PeerTransition = PeerTransition,
             PeerStateSeen = PeerStateSeen,
             PeerDead = !PeerAlive,
             WitnessConfigured = WitnessConfigured,
             WitnessAddress = "10.0.0.254",
             WitnessReachable = WitnessReachable,
             WitnessOkCount = WitnessOkCount,
+            WitnessFailStreak = WitnessFailStreak,
             WitnessConfirmCount = WitnessConfirmCount,
             PeerHostReachable = PeerHostReachable,
             PeerAgentAlive = PeerAgentAlive,
@@ -103,6 +111,7 @@ public class RolePlannerTests
             ResyncGateSec = ResyncGateSec,
             NicErrorDelayMs = NicErrorDelayMs,
             HeartbeatIntervalMs = 1000,
+            CatchUpBudget = CatchUpBudget,
             SelfName = SelfName,
             PeerName = PeerName,
             Jobs = Jobs,
@@ -113,20 +122,26 @@ public class RolePlannerTests
 
     // ---------------- R3 隔离自停 ----------------
 
-    [Fact]
-    public void R3_主机_对端判死_见证不可达且计数归零_开启开关_隔离自停()
+    /// <summary>隔离的全部前提：主机、对端判死、配了见证、见证不可达且连续满确认数的探测窗不可达。</summary>
+    private static B IsolationReady() => new()
     {
-        var d = Plan(new B { Role = NodeRole.Primary, PeerAlive = false, WitnessReachable = false, WitnessOkCount = 0 });
+        Role = NodeRole.Primary, PeerAlive = false, WitnessReachable = false, WitnessOkCount = 0, WitnessFailStreak = 3,
+    };
+
+    [Fact]
+    public void R3_主机_对端判死_见证连续不可达满确认数_开启开关_隔离自停()
+    {
+        var d = Plan(IsolationReady());
         Assert.NotNull(d);
         Assert.Equal(TransitionKind.Isolate, d!.Kind);
     }
 
     [Theory]
     [InlineData("开关关闭")] [InlineData("见证仍可达")] [InlineData("确认计数未归零")] [InlineData("未配见证")]
-    [InlineData("对端未判死")]
+    [InlineData("对端未判死")] [InlineData("见证不可达未满确认窗")]
     public void R3_任一条件不满足_不隔离(string why)
     {
-        var b = new B { Role = NodeRole.Primary, PeerAlive = false, WitnessReachable = false, WitnessOkCount = 0 };
+        var b = IsolationReady();
         switch (why)
         {
             case "开关关闭": b.StopAppsWhenIsolated = false; break;
@@ -134,24 +149,36 @@ public class RolePlannerTests
             case "确认计数未归零": b.WitnessOkCount = 1; break;
             case "未配见证": b.WitnessConfigured = false; b.WitnessReachable = null; break;
             case "对端未判死": b.PeerAlive = true; break;
+            case "见证不可达未满确认窗": b.WitnessFailStreak = 2; break; // ENG2-06：判死那一刻一次 ping 丢包不隔离
         }
         var d = Plan(b);
         Assert.True(d is null || d.Kind != TransitionKind.Isolate, $"{why} 时不得隔离：{d?.Kind}");
     }
 
     [Fact]
+    public void R3_见证确认次数配置为0_按缺省3窗兜底_不因非法配置提前隔离()
+    {
+        // ENG2-12 的隔离侧：确认次数 ≤0 时若直接比较，「连续不可达 0 窗」恒真——判死后第一拍就隔离
+        var b = IsolationReady();
+        b.WitnessConfirmCount = 0;
+        b.WitnessFailStreak = 0;
+        Assert.True(Plan(b) is null || Plan(b)!.Kind != TransitionKind.Isolate);
+        b.WitnessFailStreak = RolePlanner.DefaultWitnessConfirmCount;
+        Assert.Equal(TransitionKind.Isolate, Plan(b)?.Kind);
+    }
+
+    [Fact]
     public void R3_人工强制接管后对端心跳再现前_不自动隔离自停()
     {
         // 人工强制接管后置 ManualOverride：操作者的明确决定优先于自动隔离
-        var view = new B { Role = NodeRole.Primary, PeerAlive = false, WitnessReachable = false, WitnessOkCount = 0 }.Build()
-            with { ManualOverrideActive = true };
+        var view = IsolationReady().Build() with { ManualOverrideActive = true };
         Assert.Null(RolePlanner.Plan(view));
     }
 
     [Fact]
     public void R3_维护模式内_隔离自停不被暂停_是安全动作()
     {
-        var d = Plan(new B { Role = NodeRole.Primary, PeerAlive = false, WitnessReachable = false, WitnessOkCount = 0, InMaintenance = true });
+        var d = Plan(new B { Role = NodeRole.Primary, PeerAlive = false, WitnessReachable = false, WitnessOkCount = 0, WitnessFailStreak = 3, InMaintenance = true });
         Assert.Equal(TransitionKind.Isolate, d?.Kind);
     }
 
@@ -172,12 +199,52 @@ public class RolePlannerTests
     }
 
     [Fact]
+    public void R4_隔离中_对端在线但样本过旧_等下一包心跳再动()
+    {
+        // R3E-15：对端刚翻转角色而下一包主心跳未达时，最后一包样本还带着升主前的身份——凭陈旧样本
+        // 恢复（PromoteAll + 绑 VIP）会造成秒级双可写。样本窗口（3s）内的才是新鲜样本
+        var b = new B { Role = NodeRole.Primary, PeerAlive = true, PeerRole = NodeRole.Standby, Isolated = true, IsolationRecoveryOkCount = 3 };
+        b.PeerLastSeenUtc = b.Now.AddSeconds(-10);
+        Assert.Null(Plan(b));
+        var d = new B { Role = NodeRole.Primary, PeerAlive = true, PeerRole = NodeRole.Standby, Isolated = true, IsolationRecoveryOkCount = 3 };
+        Assert.Equal(TransitionKind.Recover, Plan(d)?.Kind);
+    }
+
+    [Fact]
+    public void R4_备机带着隔离残留_不在备机上恢复()
+    {
+        // R3E-04②：隔离只发生在主机上；备机带 Isolated 是残留（如隔离态让出后未清）——
+        // 在备机上 Recover 会「持 VIP 可写却自称备机」，R5 对它失明。R2 普通接管（判死 + 仲裁成立）
+        // 与残留无关、照常可用：那条路径的 Promote 会正常翻转角色
+        var d = Plan(new B { Role = NodeRole.Standby, PeerAlive = true, PeerRole = NodeRole.Standby, Isolated = true, IsolationRecoveryOkCount = 3 });
+        Assert.Null(d);
+        var d2 = Plan(new B { Role = NodeRole.Standby, PeerAlive = false, Isolated = true, IsolationRecoveryOkCount = 3 });
+        Assert.NotEqual(TransitionKind.Recover, d2?.Kind);
+    }
+
+    [Fact]
     public void R4_隔离中_对端不是主_恢复本机服务()
     {
         var d = Plan(new B { Role = NodeRole.Primary, PeerAlive = true, PeerRole = NodeRole.Standby, Isolated = true, IsolationRecoveryOkCount = 3 });
         Assert.Equal(TransitionKind.Recover, d?.Kind);
         var d2 = Plan(new B { Role = NodeRole.Primary, PeerAlive = false, Isolated = true, IsolationRecoveryOkCount = 3 });
         Assert.Equal(TransitionKind.Recover, d2?.Kind);
+    }
+
+    [Fact]
+    public void R4_隔离中_对端仍判死_须接管仲裁成立才恢复_见证可达但对端主机可达时不回绑()
+    {
+        // ENG2-27：见证丢包与心跳链路故障同时发生又先恢复、而对端其实已凭同一见证接管——
+        // 只凭「见证可达」就恢复服务回绑 VIP，心跳链路恢复前就是两台同时对外服务
+        var peerHostUp = new B { Role = NodeRole.Primary, PeerAlive = false, Isolated = true, IsolationRecoveryOkCount = 3, PeerHostReachable = true, PeerDownStreak = 0 };
+        Assert.Null(Plan(peerHostUp));
+        var noWitnessConfirm = new B { Role = NodeRole.Primary, PeerAlive = false, Isolated = true, IsolationRecoveryOkCount = 3, WitnessOkCount = 1 };
+        Assert.Null(Plan(noWitnessConfirm));
+        var noProbeYet = new B { Role = NodeRole.Primary, PeerAlive = false, Isolated = true, IsolationRecoveryOkCount = 3, PeerProbeDone = false };
+        Assert.Null(Plan(noProbeYet));
+        // 与接管相同的仲裁成立：见证确认满 + 对端主机连续不可达 → 恢复
+        var granted = new B { Role = NodeRole.Primary, PeerAlive = false, Isolated = true, IsolationRecoveryOkCount = 3, WitnessOkCount = 3, PeerHostReachable = false, PeerDownStreak = 3 };
+        Assert.Equal(TransitionKind.Recover, Plan(granted)?.Kind);
     }
 
     // ---------------- R5 双主收敛 ----------------
@@ -216,6 +283,17 @@ public class RolePlannerTests
     }
 
     [Fact]
+    public void R5_对端正在让出的会话内_不按代次裁决()
+    {
+        // 对端心跳携带 SwitchoverOut：它正在让出（角色翻转前仍报主），此刻按代次裁决可能把两边都打成备机
+        Assert.Null(Plan(new B { Role = NodeRole.Primary, Epoch = 5, PeerEpoch = 6, PeerTransition = "SwitchoverOut:s1" }));
+        // 会话标识不是让出种类（比如对端也在升主）则不豁免
+        Assert.Equal(TransitionKind.Demote, Plan(new B { Role = NodeRole.Primary, Epoch = 5, PeerEpoch = 6, PeerTransition = "SwitchoverIn:s1" })?.Kind);
+        // 过时的会话标识（对端已不在会话里，字段为空）不豁免
+        Assert.Equal(TransitionKind.Demote, Plan(new B { Role = NodeRole.Primary, Epoch = 5, PeerEpoch = 6, PeerTransition = null })?.Kind);
+    }
+
+    [Fact]
     public void R5_刚升主的豁免期内不把过时主心跳当成冲突()
     {
         var b = new B { Role = NodeRole.Primary, Epoch = 5, PeerEpoch = 6, PromoteExemptUntilUtc = new DateTime(2026, 11, 26, 12, 0, 2, DateTimeKind.Utc) };
@@ -233,14 +311,75 @@ public class RolePlannerTests
 
     // ---------------- 交接逾期收回 ----------------
 
+    private static readonly DateTime T0 = new(2026, 11, 26, 12, 0, 0, DateTimeKind.Utc);
+    private static readonly SwitchoverHandoff HandoffAtT0 = new() { SessionId = "s", StartedUtc = T0, PeerName = "PEER" };
+
     [Fact]
     public void 交接后对端逾期未升主_收回主角色_未逾期不收()
     {
-        var handoff = new SwitchoverHandoff { SessionId = "s", DeadlineUtc = new DateTime(2026, 11, 26, 12, 0, 0, DateTimeKind.Utc), PeerName = "PEER" };
-        var overdue = Plan(new B { Handoff = handoff, PeerRole = NodeRole.Standby, PeerAlive = false });
+        var wait = RolePlanner.HandoffWait(TimeSpan.FromSeconds(30), 1000);
+        var overdue = Plan(new B { Handoff = HandoffAtT0, PeerRole = NodeRole.Standby, PeerAlive = false, Now = T0 + wait });
         Assert.Equal(TransitionKind.Reclaim, overdue?.Kind);
-        var pending = Plan(new B { Handoff = handoff with { DeadlineUtc = handoff.DeadlineUtc.AddSeconds(10) }, PeerRole = NodeRole.Standby });
+        var pending = Plan(new B { Handoff = HandoffAtT0, PeerRole = NodeRole.Standby, Now = T0 + wait - TimeSpan.FromSeconds(1) });
         Assert.Null(pending);
+        // 对端在线却不在会话里（放弃 / 被守卫阻断）：自让出完成起算满 T2 同样收回
+        var idlePeer = Plan(new B { Handoff = HandoffAtT0, PeerRole = NodeRole.Standby, Now = T0 + wait });
+        Assert.Equal(TransitionKind.Reclaim, idlePeer?.Kind);
+    }
+
+    [Fact]
+    public void 交接后对端在升主会话内_豁免至绝对上限_超限视同逾期回收()
+    {
+        // ENG2-02：对端追平用满预算、守卫探测无超时、升主之后才发主心跳——T2 短于这段合法耗时时本机若收回就是双主。
+        // 对端心跳带着本会话的 SwitchoverIn 标识 → 不回收，哪怕已超过 T2——但豁免有绝对上限（R3E-03）：
+        // 对端挂死在会话里、会话心跳一直刷新时集群也不能永远无主，超上限即视同逾期（回收仍受执行侧互锁与仲裁复核）
+        var wait = RolePlanner.HandoffWait(TimeSpan.FromSeconds(30), 1000);
+        var cap = RolePlanner.HandoffSessionExemptCap(TimeSpan.FromSeconds(30), 1000);
+        var within = new B
+        {
+            Handoff = HandoffAtT0 with { SessionSeenUtc = T0 + TimeSpan.FromSeconds(60) },
+            PeerRole = NodeRole.Standby, PeerTransition = "SwitchoverIn:s",
+            Now = T0 + TimeSpan.FromSeconds(70),
+        };
+        Assert.Null(Plan(within)); // 已超过 T2 但未到豁免上限：仍在等它完成升主
+        var beyond = new B
+        {
+            Handoff = HandoffAtT0 with { SessionSeenUtc = T0 + cap }, // 会话心跳刷新到上限时刻也无效：上限自让出时刻起算
+            PeerRole = NodeRole.Standby, PeerTransition = "SwitchoverIn:s",
+            Now = T0 + cap + TimeSpan.FromSeconds(1),
+        };
+        Assert.Equal(TransitionKind.Reclaim, Plan(beyond)?.Kind);
+        // 会话 id 对不上（别的会话）→ 不算在会话内
+        var otherSession = new B { Handoff = HandoffAtT0, PeerRole = NodeRole.Standby, PeerTransition = "SwitchoverIn:other", Now = T0 + wait };
+        Assert.Equal(TransitionKind.Reclaim, Plan(otherSession)?.Kind);
+        // 对端掉线后：自最后一包会话内心跳起算满 T2 才收回（给它的升主流程留出收尾时间）
+        var goneAfterSession = new B { Handoff = HandoffAtT0 with { SessionSeenUtc = T0 + TimeSpan.FromSeconds(20) }, PeerRole = NodeRole.Standby, PeerAlive = false, Now = T0 + TimeSpan.FromSeconds(20) + wait };
+        Assert.Equal(TransitionKind.Reclaim, Plan(goneAfterSession)?.Kind);
+        // 不到 T2 不走「收回」这条路径（对端确已主机死亡的普通接管仲裁是另一条规则，不在此断言）
+        var goneTooSoon = new B { Handoff = HandoffAtT0 with { SessionSeenUtc = T0 + TimeSpan.FromSeconds(20) }, PeerRole = NodeRole.Standby, PeerAlive = false, Now = T0 + TimeSpan.FromSeconds(20) + wait - TimeSpan.FromSeconds(1) };
+        Assert.True(Plan(goneTooSoon) is null || Plan(goneTooSoon)!.Kind != TransitionKind.Reclaim);
+    }
+
+    [Fact]
+    public void 交接时限_随追平预算与心跳间隔伸缩_不低于15秒()
+    {
+        var t2 = RolePlanner.HandoffWait(TimeSpan.FromSeconds(30), 1000);
+        Assert.Equal(TimeSpan.FromSeconds(38), t2);
+        Assert.Equal(TimeSpan.FromSeconds(15), RolePlanner.HandoffWait(TimeSpan.Zero, 300)); // 下限
+        Assert.True(RolePlanner.HandoffWait(TimeSpan.FromSeconds(30), 10_000) > t2);           // 心跳间隔拉长 → 时限拉长
+        Assert.Equal(TimeSpan.FromSeconds(215), RolePlanner.HandoffWait(TimeSpan.FromSeconds(30), 60_000)); // 翻转后首包主心跳可能晚 60s
+    }
+
+    [Fact]
+    public void 会话标识判定_按种类与会话id()
+    {
+        Assert.True(RolePlanner.PeerInSession("SwitchoverIn:abc", TransitionKind.SwitchoverIn));
+        Assert.True(RolePlanner.PeerInSession("SwitchoverIn:abc", TransitionKind.SwitchoverIn, "abc"));
+        Assert.False(RolePlanner.PeerInSession("SwitchoverIn:abc", TransitionKind.SwitchoverIn, "abd"));
+        Assert.False(RolePlanner.PeerInSession("SwitchoverIn:abc", TransitionKind.SwitchoverOut));
+        Assert.False(RolePlanner.PeerInSession("SwitchoverInXabc", TransitionKind.SwitchoverIn));
+        Assert.False(RolePlanner.PeerInSession(null, TransitionKind.SwitchoverIn));
+        Assert.False(RolePlanner.PeerInSession("", TransitionKind.SwitchoverOut));
     }
 
     // ---------------- R1 维护模式 ----------------
@@ -331,6 +470,24 @@ public class RolePlannerTests
     }
 
     [Fact]
+    public void R2_见证确认次数为0_见证不可达也不接管_理由如实()
+    {
+        // ENG2-12：ConfirmCount≤0 时「可达确认计数 < 确认次数」恒假，此前会落到「对端 IP 不通 → 授予」，
+        // 见证不可达也被无视，授予理由还写着「见证可达已确认」
+        var b = new B { PeerAlive = false, WitnessConfirmCount = 0, WitnessOkCount = 0, WitnessReachable = false };
+        Assert.Null(Plan(b));
+        var verdict = RolePlanner.EvaluateTakeoverArbitration(b.Build());
+        Assert.False(verdict.Granted);
+        Assert.Contains("见证不可达", verdict.BlockedReason);
+        // 见证可达时按缺省 3 窗确认：只确认了 1 窗不授予
+        var partial = new B { PeerAlive = false, WitnessConfirmCount = 0, WitnessOkCount = 1, WitnessReachable = true };
+        Assert.Null(Plan(partial));
+        // 确认满缺省窗数、对端主机不可达才授予
+        var full = new B { PeerAlive = false, WitnessConfirmCount = 0, WitnessOkCount = 3, WitnessReachable = true };
+        Assert.Equal(TransitionKind.Promote, Plan(full)?.Kind);
+    }
+
+    [Fact]
     public void R2_配了见证_对端IP仍ping通_不接管()
     {
         Assert.Null(Plan(new B { PeerAlive = false, WitnessOkCount = 3, WitnessReachable = true, PeerHostReachable = true, PeerDownStreak = 0 }));
@@ -400,6 +557,16 @@ public class RolePlannerTests
     public void R6_让位抑制期内不参与双备收敛()
     {
         Assert.Null(Plan(new B { PeerRole = NodeRole.Standby, BothStandbySinceUtc = new DateTime(2026, 11, 26, 11, 58, 0, DateTimeKind.Utc), RelinquishUntilUtc = new DateTime(2026, 11, 26, 12, 0, 30, DateTimeKind.Utc) }));
+    }
+
+    [Fact]
+    public void R6_交接等待期与切换会话内不参与双备收敛()
+    {
+        // 交接逾期的收回（Reclaim）是指定的恢复路径：双备收敛抢先升主会与对端的升主流程撞车
+        var both = new DateTime(2026, 11, 26, 11, 59, 30, DateTimeKind.Utc);
+        Assert.Null(Plan(new B { PeerRole = NodeRole.Standby, BothStandbySinceUtc = both, Handoff = HandoffAtT0 }));
+        Assert.Null(Plan(new B { PeerRole = NodeRole.Standby, BothStandbySinceUtc = both, InSession = true }));
+        Assert.Null(Plan(new B { PeerRole = NodeRole.Standby, BothStandbySinceUtc = both, PeerTransition = "SwitchoverIn:s" }));
     }
 
     [Fact]

@@ -121,7 +121,7 @@ public class MainWindowBehaviorTests
         var shown = answered.Shown.Single();
         Assert.Equal("切换", shown.Title);
         Assert.Equal("确定要切换到另一台服务器吗？", shown.Instruction);
-        Assert.Contains("业务会中断 3 到 10 秒", shown.Supplement);
+        Assert.Contains("等待数据同步追平", shown.Supplement);   // 计划内切换先排空数据，耗时随数据滞后变化，不再写固定的「3 到 10 秒」
         Assert.Equal(0, scenario.Service.CountOf(Ops.Failover));   // 用户点了取消
     }
 
@@ -479,10 +479,14 @@ public class MainWindowBehaviorTests
         using var scenario = new Scenario();
         PrepareSave(scenario);
         scenario.Service.OnSave = (cfg, b) => PipeResult<ConfigSaveResultDto?>.Success(new ConfigSaveResultDto { ProvidersReloadedOnly = true });
-        StaContext.InvokeAsync(() =>
+        StaContext.InvokeAsync(async () =>
         {
             scenario.Window.Commands.ToggleJobEnabled!.Execute("files-biz");
-            return scenario.Window.RefreshNowAsync();
+            // 命令链的收尾刷新含一次真正的异步跳转（配置读取在线程池上，R3G-10）：泵到它落地，
+            // 再做一次显式刷新让事件页并入操作记录（期间 _polling 守卫会让紧跟着的刷新空跑）
+            var deadline = DateTime.Now + TimeSpan.FromSeconds(5);
+            while (Field<bool>(scenario.Window, "_polling") && DateTime.Now < deadline) StaContext.Pump();
+            await scenario.Window.RefreshNowAsync();
         });
         var (record, trace) = StaContext.Invoke(() =>
         {
@@ -569,8 +573,10 @@ public class MainWindowBehaviorTests
                 .Select(i => (ListBoxItem)list.ItemContainerGenerator.ContainerFromIndex(i)).ToList();
             Assert.False(containers[0].IsEnabled);   // 心跳与网络
             Assert.StartsWith("还没有配置集群", containers[0].ToolTip as string);
-            Assert.True(containers[8].IsEnabled);    // 控制台
-            Assert.True(containers[9].IsEnabled);    // 备份与危险操作
+            Assert.Equal("控制台", ((SettingsGroup)list.Items[7]).Name);
+            Assert.Equal("备份与危险操作", ((SettingsGroup)list.Items[8]).Name);
+            Assert.True(containers[7].IsEnabled);    // 控制台
+            Assert.True(containers[8].IsEnabled);    // 备份与危险操作
             Assert.Contains(Tree.Texts(window), t => t == "控制台");   // 自动退到第一个可用分组
         });
     }

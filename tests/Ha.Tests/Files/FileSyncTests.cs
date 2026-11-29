@@ -315,10 +315,19 @@ public sealed class FileSyncTests
             Assert.DoesNotContain(peer.PeerPaths, k => k.EndsWith("a.txt", StringComparison.OrdinalIgnoreCase));
             Assert.Contains(peer.PeerPaths, k => k.EndsWith("orphan.txt", StringComparison.OrdinalIgnoreCase));
 
-            // 用户明确发起的完全镜像才清除外来文件
+            // 用户明确发起的完全镜像才清除外来文件：不是直接删——先搬进对端的冲突隔离目录再清除
+            //（R3F-03：来历不明文件可能是原主故障前没来得及推出去的新文件），结果文案里列出
             Assert.Null(await provider.FullMirrorAsync(job, CancellationToken.None));
             Assert.Contains(peer.Log, l => l == $"delete:{Path.Combine(peerRoot, "orphan.txt")}");
-            Assert.DoesNotContain(peer.PeerPaths, k => k.EndsWith("orphan.txt", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(peer.PeerPaths, k => k.Equals(Path.Combine(peerRoot, "orphan.txt"), StringComparison.OrdinalIgnoreCase));
+            var quarantined = peer.PeerPaths.Single(k => k.EndsWith("orphan.txt", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(FileSyncSettings.ConflictDirName, quarantined);
+            using (var qs = await peer.OpenReadFromPeerAsync(quarantined, CancellationToken.None))
+            using (var ms = new System.IO.MemoryStream())
+            {
+                await qs.CopyToAsync(ms);
+                Assert.Equal("多余", System.Text.Encoding.UTF8.GetString(ms.ToArray())); // 清除前的那一版留在冲突目录里
+            }
             var st2 = provider.GetStatus(job.Id);
             Assert.Equal("CaughtUp", st2.State);
             Assert.DoesNotContain("来历不明", st2.Lag);

@@ -108,9 +108,13 @@ public sealed partial class FileSyncProvider
         }
     }
 
-    /// <summary>距上一次「与主端一致」对账的秒数；从未一致过为 null。</summary>
+    /// <summary>
+    /// 距上一次「与主端一致」对账的秒数；从未一致过则从运行时启动时刻起算。不返回 null：
+    /// 置 null 会让快照按「无待处理变更」算出 0——从未一致过的备机恰恰是一直落后/一直中断，
+    /// 延迟显示 0 会让回切门控与延迟告警双双失真。
+    /// </summary>
     private static int? SinceLastGood(JobRuntime rt) =>
-        rt.LastGoodReconcileUtc == DateTime.MinValue ? null : (int)(DateTime.UtcNow - rt.LastGoodReconcileUtc).TotalSeconds;
+        (int)(DateTime.UtcNow - (rt.LastGoodReconcileUtc == DateTime.MinValue ? rt.StartedUtc : rt.LastGoodReconcileUtc)).TotalSeconds;
 
     /// <summary>
     /// 轻量对账：只比对两侧清单的元数据，不拉取不删除（拉取由 CatchUp 负责、删除由主端负责）。
@@ -137,8 +141,14 @@ public sealed partial class FileSyncProvider
                 StandbyBroken(rt, DescribePeerFailure(rt, probe));
                 return;
             }
-            rt.Status.SetState(StateSyncing, "对账中…");
-            var scan = await MirrorScanner.ScanPeerDetailedAsync(t, rt.RemoteRoot, rt.Cfg.Exclusions, token, rt.Cfg.Includes, rt.Cfg.Recursive);
+            // 已追平的任务做周期对账时不再把状态翻成「对账中…」：大树对账要数十秒，每 300 秒来一段 Syncing，
+            // 引擎「全部追平」的门控若恰好抽样到这一段就会误判未追平。落后 / 中断时状态在对账结果出来后照常改写
+            if (rt.Status.Snapshot().State != StateCaughtUp)
+                rt.Status.SetState(StateSyncing, "对账中…");
+            // 主端源目录里的目录联接不展开（清单条目带 IsReparsePoint）：否则对它的列举被对端的重解析点防线拒绝，
+            // 对账恒「不完整」，备侧文件任务永久 Error
+            var scan = await MirrorScanner.ScanPeerDetailedAsync(t, rt.RemoteRoot, rt.Cfg.Exclusions, token, rt.Cfg.Includes, rt.Cfg.Recursive,
+                onWarning: w => FileEventSink.WarnThrottled("peer-reparse:" + rt.Job.Id, $"任务 [{rt.Job.Name}] {w}", AlertInterval));
             if (scan.RootError is not null)
             {
                 StandbyBroken(rt, $"同步中断：主端源目录 {rt.RemoteRoot} 无法列举（{scan.RootError.Message}）");
@@ -174,7 +184,6 @@ public sealed partial class FileSyncProvider
                 rt.Fingerprints.MarkSynced(rel, entry.Size, entry.LastWriteTimeUtc, now, r.Size, r.LastWriteTimeUtc);
             }
             var extra = local.Count(l => !l.IsDirectory && !remoteRels.Contains(l.RelativePath));
-            rt.LastGoodReconcileUtc = now;
             ClearTransportFailure(rt);
             FileEventSink.Reset("err:" + rt.Job.Id);
             var receiveNote = rt.LastReceiveUtc == DateTime.MinValue
@@ -184,10 +193,13 @@ public sealed partial class FileSyncProvider
             {
                 rt.Status.Set(StateSyncing, $"落后 {behind} 项（主端已有、本机尚未收到；{receiveNote}）", null,
                     initialDone: false, lastSyncUtc: now, depth: behind);
-                rt.Status.SetLagSecondsOverride(null);
+                // 落后时的延迟=距上一次「与主端一致」对账的秒数（与类注释口径一致）。覆盖值置 null 会让快照按
+                // 「无待处理变更」算出 0——落后着的任务显示延迟 0，回切门控据此误放行
+                rt.Status.SetLagSecondsOverride(SinceLastGood(rt));
             }
             else
             {
+                rt.LastGoodReconcileUtc = now; // 只有「与主端一致」的对账才是 last good：落后着的对账不能把延迟归零
                 var extraNote = extra > 0 ? $"；本地另有 {extra} 个文件不在主端（非本任务接收，已保留）" : "";
                 rt.Status.Set(StateCaughtUp, $"与主端一致（{receiveNote}{extraNote}）", null, initialDone: true, lastSyncUtc: now, depth: 0);
                 rt.Status.SetLagSecondsOverride(0);

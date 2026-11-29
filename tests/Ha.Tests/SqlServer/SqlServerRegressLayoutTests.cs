@@ -95,7 +95,7 @@ public sealed class SqlServerRegressLayoutTests : SqlServerEnvBase
         SqlServerSyncProvider.SiblingTasksOverride = (_, _) => new List<SyncJobDefinition> { a.Job("other", j => j.Id = "other-job") };
 
         await Provider.StartAsync(a.Job(), NodeRole.Standby, CancellationToken.None);
-        Assert.True(await UntilAsync(() => Warns().Any(m => m.Contains("无法判定归属"))));
+        Assert.True(await UntilAsync(() => Warns().Any(m => m.Contains("无法逐个文件判定归属"))));
         await Provider.StopAsync(a.Job());
 
         Assert.True(File.Exists(Path.Combine(a.BackupDir, old))); // 判不出归属：不动
@@ -107,7 +107,9 @@ public sealed class SqlServerRegressLayoutTests : SqlServerEnvBase
     {
         Assert.Equal("订单库-6ad336719b06", BackupLayout.Slug("订单库", "6ad336719b06"));
         Assert.Equal(40, BackupLayout.Slug("app", new string('z', 80)).Split('-')[1].Length); // 任务 Id 截到 40 字符
-        Assert.Equal(BackupLayout.LegacyOwnership.Claim, BackupLayout.DecideLegacyOwnership("v1\ndb=AppDB\n", "appdb", 3));
+        // 有清单且是本任务的库：目录没有别的任务共用才认领；共用时清单只证明了分片是谁的，证明不了同处的 .trn 与旧版游标
+        Assert.Equal(BackupLayout.LegacyOwnership.Claim, BackupLayout.DecideLegacyOwnership("v1\ndb=AppDB\n", "appdb", 0));
+        Assert.Equal(BackupLayout.LegacyOwnership.Ambiguous, BackupLayout.DecideLegacyOwnership("v1\ndb=AppDB\n", "appdb", 3));
         Assert.Equal(BackupLayout.LegacyOwnership.NotOurs, BackupLayout.DecideLegacyOwnership("v1\ndb=other\n", "appdb", 0));
         Assert.Equal(BackupLayout.LegacyOwnership.Claim, BackupLayout.DecideLegacyOwnership(null, "appdb", 0));
         Assert.Equal(BackupLayout.LegacyOwnership.Ambiguous, BackupLayout.DecideLegacyOwnership(null, "appdb", 2));

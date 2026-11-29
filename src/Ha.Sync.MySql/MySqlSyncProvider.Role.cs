@@ -18,6 +18,10 @@ public sealed partial class MySqlSyncProvider
     private const string HoldKindAwaitCheck = "await-check";
     private const string HoldKindDiverged = "diverged";
 
+    /// <summary>分叉裁决的入口语境（文案用）：活体降级 vs 崩溃/重启后归队。两者走同一道裁决。</summary>
+    private const string DemoteContext = "降级";
+    private const string RejoinContext = "归队";
+
     /// <summary>备升主：停复制 → 清复制元数据 → 记录 GTID 基线 → 开写。幂等（未配置复制时停/复位步骤跳过）。</summary>
     public async Task<string?> PromoteAsync(SyncJobDefinition job)
     {
@@ -39,7 +43,6 @@ public sealed partial class MySqlSyncProvider
                 st.HoldReason = null;
                 st.HoldAwaitCheck = false;
                 st.HoldNewPrimaryAddress = null;
-                st.HoldEnteredUtc = DateTime.MinValue;
                 st.AwaitingReseedReason = null;
                 st.SwitchoverFrozen = false; // 升主后实例可写：计划内切换的冻结到此为止
                 st.SeedNote = null;
@@ -97,16 +100,17 @@ public sealed partial class MySqlSyncProvider
             await StopAndResetReplicaAsync(admin, ct);
             ClearAwaitingReseed(st);
 
-            return await ResolveDemotionAsync(job.Id, s, st, admin, newPrimaryAddress.Trim(), firstAttempt: true, ct);
+            return await ResolveDemotionAsync(job.Id, s, st, admin, newPrimaryAddress.Trim(), DemoteContext, firstAttempt: true, ct);
         }
         catch (MySqlException ex) { return Fail(st, $"降级失败: {DescribeMySqlError(ex)}"); }
         catch (Exception ex) { return Fail(st, $"降级失败: {ex.Message}"); }
     }
 
-    /// <summary>降级的数据面裁决（降级当时与之后的重试共用）。前提：本机已只读且复制配置已清除。
-    /// 返回 null=已安全重挂（或已进入无需人工的等待重种子）；非 null=给人看的原因（待比对 / 分叉待裁决）。</summary>
+    /// <summary>本机以备机身份面对新主的数据面裁决——活体降级、崩溃/重启后归队的直连、待裁决的重试共用这一道。
+    /// 前提：本机已只读且复制配置已清除。返回 null=已安全重挂（或已进入无需人工的等待重种子）；
+    /// 非 null=给人看的原因（待比对 / 分叉待裁决）。context 是入口语境（「降级」/「归队」），只影响文案。</summary>
     private async Task<string?> ResolveDemotionAsync(
-        string jobId, MySqlJobSettings s, JobState st, MySqlAdminClient admin, string newPrimary, bool firstAttempt, CancellationToken ct)
+        string jobId, MySqlJobSettings s, JobState st, MySqlAdminClient admin, string newPrimary, string context, bool firstAttempt, CancellationToken ct)
     {
         bool gtid;
         string newPrimarySet;
@@ -129,7 +133,7 @@ public sealed partial class MySqlSyncProvider
             if (firstAttempt)
             {
                 SetStatus(st, "Idle", lag: reason);
-                EventSink.Warn($"任务 {jobId} 降级待完成: {reason}");
+                EventSink.Warn($"任务 {jobId} {context}待完成: {reason}");
             }
             return reason;
         }
@@ -143,7 +147,7 @@ public sealed partial class MySqlSyncProvider
             EnterAwaitingReseed(st, jobId, reason);
             lock (_lock) st.Role = NodeRole.Standby;
             SetStatus(st, "Idle", lag: reason);
-            EventSink.Warn($"任务 {jobId} 降级进入全量重种子: {reason}");
+            EventSink.Warn($"任务 {jobId} {context}进入全量重种子: {reason}");
             return null;
         }
 
@@ -161,8 +165,11 @@ public sealed partial class MySqlSyncProvider
         var localOnly = LocalOnlySinceBaseline(localSet, newPrimarySet, baseline);
         if (localOnly.Count > 0)
         {
-            var reason = "降级检测到数据分叉：本机存在新主没有的事务（GTID " + SqlText.DescribeGtidDifference(localOnly) + "），"
-                + "多为「对端升主之后、本机降级之前」写入本机，或强制接管后两边各自写过。GTID 自动定位不会清除它们，"
+            var cause = context == RejoinContext
+                ? "多为「本机宕机前已提交、尚未送达对端」或「对端接管后仍有写入落到本机」，也可能是强制接管后两边各自写过"
+                : "多为「对端升主之后、本机降级之前」写入本机，或强制接管后两边各自写过";
+            var reason = $"{context}检测到数据分叉：本机存在新主没有的事务（GTID " + SqlText.DescribeGtidDifference(localOnly) + "），"
+                + cause + "。GTID 自动定位不会清除它们，"
                 + "直接挂载会让这些写入滞留本机、下次回切重新浮现。本机已保持只读且未挂载复制，等待人工裁决："
                 + "① 保留本机数据——停掉对端后在本机执行「选择数据源」（对端数据将被本机覆盖）；"
                 + "② 放弃本机这部分写入——在新主对该任务执行「完全镜像」（本机数据将被新主全量覆盖）。裁决前新主不会自动重种子。";
@@ -181,6 +188,9 @@ public sealed partial class MySqlSyncProvider
             st.ReplicaAttachedUtc = err is null ? DateTime.UtcNow : null; // 就绪=IO 与 SQL 都在跑且无错误（上方等待窗确认）
         }
         if (err is not null) return Fail(st, err);
+        // 健康副本 = 本机持有完整副本：回置已完成标记（待裁决路径进来的节点标记已清；不回置会被当成
+        // 「从未种子过」，下次遇到无复制配置时不再走这道裁决，校验也会误要求 mysql.exe）
+        MarkInitialSyncDone(st, jobId);
         SetStatus(st, "Syncing", lag: $"已指向新主 {newPrimary}，追赶中");
         return null;
     }
@@ -208,7 +218,6 @@ public sealed partial class MySqlSyncProvider
             st.HoldAwaitCheck = kind == HoldKindAwaitCheck;
             st.HoldNewPrimaryAddress = newPrimaryAddress;
             st.HoldLastAttemptUtc = DateTime.UtcNow;
-            st.HoldEnteredUtc = DateTime.UtcNow;
             st.ReplicaAttachedUtc = null;
             st.AwaitingReseedReason = null;
         }
@@ -230,7 +239,7 @@ public sealed partial class MySqlSyncProvider
 
     /// <summary>服务重启后的待裁决恢复：内存里没有待裁决、磁盘上有标记文件，说明上个进程周期停在待裁决
     ///（主侧据这个标记不自动重种子）。不恢复的话界面会把它显示成「全新备机等待初始数据」，await-check
-    /// 的自动重试也不会再发生。进入时刻取标记文件的最后写入时间。返回 true=发生了恢复。</summary>
+    /// 的自动重试也不会再发生。返回 true=发生了恢复。</summary>
     private bool RestoreHoldFromMarker(JobState st, string jobId)
     {
         lock (_lock)
@@ -248,7 +257,6 @@ public sealed partial class MySqlSyncProvider
             st.HoldAwaitCheck = kind == HoldKindAwaitCheck;
             st.HoldNewPrimaryAddress = address;
             st.HoldLastAttemptUtc = DateTime.MinValue;
-            try { st.HoldEnteredUtc = File.GetLastWriteTimeUtc(HoldMarkerPath(jobId)); } catch (IOException) { st.HoldEnteredUtc = DateTime.UtcNow; }
             st.ReplicaAttachedUtc = null;
             st.AwaitingReseedReason = null;
         }
@@ -294,7 +302,7 @@ public sealed partial class MySqlSyncProvider
         }
         if (string.IsNullOrWhiteSpace(target)) return;
 
-        var err = await ResolveDemotionAsync(jobId, s, st, admin, target!, firstAttempt: false, ct);
+        var err = await ResolveDemotionAsync(jobId, s, st, admin, target!, DemoteContext, firstAttempt: false, ct);
         if (err is null)
         {
             bool reattached;

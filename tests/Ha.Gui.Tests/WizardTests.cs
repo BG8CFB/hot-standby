@@ -133,6 +133,24 @@ public class WizardTests
         Assert.Equal(WizardPagePhase.Done, confirm.Phase);
         });
 
+    [Fact]
+    public Task 服务端拒绝且没有字段清单时_结果区透出服务端的原因() => OnUi(async () =>
+    {
+        using var sc = WizardScenario.Create(PairedConfig(peer: false, jobs: false)).Show();
+        await sc.WalkToConfirmAsync();
+        sc.ServiceRunning();
+        // 拒绝应答只有一句话原因、没有 FieldErrorDto 清单（ControlServer.ValidateConfig 的拒绝形态）
+        sc.Service.OnSave = (_, _) => PipeResult<ConfigSaveResultDto?>.Fail(
+            new PipeFailure(PipeFailureKind.Rejected, "心跳端口须在 1024~65535", null));
+        var confirm = sc.Window.Page<ConfirmStep>();
+        Assert.False(await sc.Window.PrimaryAsync());
+        Assert.Equal(WizardPagePhase.Failed, confirm.Phase);   // 被拒绝：退出执行态，可改字段后重试
+        // 服务端的原因进结果区的「详细信息」，不能只剩一句「配置没有保存」（R3G-02）
+        Assert.Contains("心跳端口须在 1024~65535", WizardTree.Get<System.Windows.Controls.TextBlock>(confirm, "DetailText").Text);
+        // 没有字段级提示时，补救说明不再指向「输入框下方的提示」
+        Assert.DoesNotContain("输入框下方", WizardTree.Get<ResultBanner>(confirm, "Banner").Detail);
+        });
+
     // ============ 保存走服务端、带修订号（GUI-04）；编辑模式不清空配置（GUI-03） ============
 
     [Fact]
@@ -785,9 +803,9 @@ public class WizardTests
         Assert.Equal(Visibility.Collapsed, WizardTree.Get<PairCodePanel>(confirm, "PairPanel").Visibility);
         Assert.Equal(0, sc.Service.CountOf(Ops.EngineStart));
         Assert.Null(WizardTree.Get<PairCodePanel>(confirm, "PairPanel").CurrentCode);
-        // 统一保存流程的既有语义：明示只存到本机、尚未生效
-        var notice = Assert.Single(sc.Boxes);
-        Assert.Equal("已保存到本机，还没有生效。", notice.Instruction);
+        // 保存流程对向导是静默的：结论只在向导的结果区呈现一次，不再另弹消息框
+        Assert.Empty(sc.Boxes);
+        Assert.Contains(WizardTree.Texts(confirm), t => t.Contains("HotHA 服务没有运行"));
         Assert.DoesNotContain(WizardTree.Texts(confirm), t => t.Contains("集群已启动"));
         Assert.NotNull(ConfigStore.TryLoad()); // 本机文件确实写进去了
         });

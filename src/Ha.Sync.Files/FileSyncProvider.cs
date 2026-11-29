@@ -86,6 +86,8 @@ public sealed partial class FileSyncProvider : ISyncProvider, ISwitchDivergenceP
     /// </summary>
     public string? ValidateSettings(SyncJobDefinition job, bool onPrimary)
     {
+        var idProblem = JobIdProblem(job.Id);
+        if (idProblem is not null) return idProblem;
         var s = job.Settings;
         var structural = FileSyncSettings.Validate(s);
         if (structural is not null) return structural;
@@ -119,10 +121,35 @@ public sealed partial class FileSyncProvider : ISyncProvider, ISwitchDivergenceP
     /// 推送的文件。ValidateSettings 只看得到单个任务，配置保存/引擎应对本 Provider 的全部任务调用本方法。
     /// 返回每条冲突的中文说明（空=无冲突）。
     /// </summary>
-    public static IReadOnlyList<string> ValidateJobSet(IEnumerable<SyncJobDefinition> jobs) =>
-        PathSafety.CrossJobDestOverlap(jobs.Where(j => j.Kind == SyncKind.Files))
-            .Select(c => c.Reason)
-            .ToList();
+    public static IReadOnlyList<string> ValidateJobSet(IEnumerable<SyncJobDefinition> jobs)
+    {
+        var problems = new List<string>();
+        foreach (var job in jobs.Where(j => j.Kind == SyncKind.Files))
+        {
+            if (JobIdProblem(job.Id) is { } idProblem) problems.Add(idProblem);
+        }
+        problems.AddRange(PathSafety.CrossJobDestOverlap(jobs.Where(j => j.Kind == SyncKind.Files)).Select(c => c.Reason));
+        return problems;
+    }
+
+    /// <summary>
+    /// 任务 Id 的合法性：它被拼进台账与校验日志的文件名（filesync\{id}.fp.json、logs\verify-{id}.log）——
+    /// 含路径分隔符、`..` 或冒号（NTFS 备用数据流）的 Id 会让台账越出 filesync 目录、写到别处或恒写失败且静默。
+    /// 默认生成的 Id 是 12 位十六进制；手改配置里的其它写法在这里被明确拒绝，而不是悄悄写到意想不到的地方。
+    /// 返回 null=合法。
+    /// </summary>
+    internal static string? JobIdProblem(string? jobId)
+    {
+        var id = (jobId ?? "").Trim();
+        if (id.Length == 0 || id.Length > 64 || id is "." or "..") return $"任务 Id「{jobId}」不合法：长度须为 1~64，且不能是「.」或「..」";
+        foreach (var c in id)
+        {
+            var ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+            if (!ok)
+                return $"任务 Id「{jobId}」不合法：只能由字母、数字、下划线、连字符、点组成（它被用作台账与校验日志文件名的一部分）";
+        }
+        return null;
+    }
 
     private static bool IsBoolish(string v) =>
         bool.TryParse(v, out _) || v.Trim() is "1" or "0";
@@ -305,6 +332,15 @@ public sealed partial class FileSyncProvider : ISyncProvider, ISwitchDivergenceP
         return rt is null
             ? (0, 0, 0, 0)
             : (rt.RetryBackoffSec, rt.ItemBackoff.Count, rt.DeferredCount, rt.Accumulator.PendingCount);
+    }
+
+    /// <summary>测试注入一条增量变更（不经 Watcher）：增量路径里有些分支只在「变更事件恰好长成某个形状」时
+    /// 可达（如仅大小写改名且丢失了删除事件），真实 Watcher 无法确定性地构造——直接往累积器里记。</summary>
+    internal void RecordChangeForTests(string jobId, string relativePath, ChangeKind kind)
+    {
+        JobRuntime? rt;
+        lock (_lock) _jobs.TryGetValue(jobId, out rt);
+        rt?.Accumulator.Record(relativePath, kind);
     }
 
     /// <summary>泵线程的结束任务（停机韧性用例据此确认线程自行退出）。泵未启动过时返回已完成的任务。</summary>
@@ -591,6 +627,26 @@ public sealed partial class FileSyncProvider : ISyncProvider, ISwitchDivergenceP
         var lastFullUtc = rt.LastCompareUtc; // 初始全量刚做完：不必紧接着再来一轮全盘扫描
         var lastRescanUtc = DateTime.MinValue;
         var waitingShownUtc = DateTime.MinValue;
+        // 一拍里的增量处理：防抖出队 → 风暴上卷 → 退避到期的变更回队 → 逐条处理。等低峰窗口期间同样要走（只是不做全量）
+        async Task<List<PendingChange>> ProcessIncrementsAsync(DateTime nowUtc)
+        {
+            var batch = rt.Accumulator.FlushIfQuiet();
+            if (rt.Accumulator.PendingCount >= PendingStormThreshold)
+            {
+                // 事件风暴上卷：放弃逐条传播，丢弃积压并请求全量比对（对账幂等收敛）。
+                // 删除事件直接随本批处理而不是丢给比对：MirrorDeletes 关闭时全量比对不做删除，丢了就是对端文件复活
+                foreach (var ch in rt.Accumulator.ForceFlush())
+                {
+                    if (ch.Kind == ChangeKind.Delete || ch.PriorDelete) batch.Add(ch);
+                }
+                rt.RescanRequested = true;
+                rt.Status.SetState(StateSyncing,
+                    $"变更积压达 {PendingStormThreshold}，转为全量比对对账（逐条传播在高事件量下低效且可能撑爆 Watcher 缓冲）");
+            }
+            AddDueDeferred(rt, batch, nowUtc);
+            if (batch.Count > 0) await ProcessBatchAsync(rt, batch, ct);
+            return batch;
+        }
         while (!ct.IsCancellationRequested)
         {
             try
@@ -615,7 +671,12 @@ public sealed partial class FileSyncProvider : ISyncProvider, ISwitchDivergenceP
                 {
                     if (!rt.Cfg.IsInInitialSyncWindow(DateTime.Now))
                     {
-                        if (now - waitingShownUtc > TimeSpan.FromSeconds(10))
+                        // 窗口外只推迟初始全量与周期比对：运行中的增量变更照常同步（备机早一分钟拿到新文件没有坏处——
+                        // 接管门控看的是 InitialSyncDone 标记，不因增量而放行）。此前这里直接跳过整拍，
+                        // 等待期的十几个小时里一个文件都不推，状态却写着「期间只同步运行中的增量变更」
+                        var waiting = await ProcessIncrementsAsync(now);
+                        // 增量推完仍显示「等待窗口」：状态不能停在「已追平」——初始全量还没做，InitialSyncDone 为假
+                        if (waiting.Count > 0 || now - waitingShownUtc > TimeSpan.FromSeconds(10))
                         {
                             ShowWaitingForWindow(rt);
                             waitingShownUtc = now;
@@ -637,38 +698,28 @@ public sealed partial class FileSyncProvider : ISyncProvider, ISwitchDivergenceP
                     continue;
                 }
 
-                var batch = rt.Accumulator.FlushIfQuiet();
-                if (rt.Accumulator.PendingCount >= PendingStormThreshold)
+                var batch = await ProcessIncrementsAsync(now);
+                if (batch.Count > 0 && rt.RescanWhenRecovered && rt.RetryBackoffSec == 0)
                 {
-                    // 事件风暴上卷：放弃逐条传播，丢弃积压并请求全量比对（对账幂等收敛）。
-                    // 删除事件直接随本批处理而不是丢给比对：MirrorDeletes 关闭时全量比对不做删除，丢了就是对端文件复活
-                    foreach (var ch in rt.Accumulator.ForceFlush())
+                    // 传输恢复后补一次快速全量比对，收敛失败期间的缺口（受最小间隔约束）
+                    if (now - lastRescanUtc >= RescanMinInterval)
                     {
-                        if (ch.Kind == ChangeKind.Delete || ch.PriorDelete) batch.Add(ch);
-                    }
-                    rt.RescanRequested = true;
-                    rt.Status.SetState(StateSyncing,
-                        $"变更积压达 {PendingStormThreshold}，转为全量比对对账（逐条传播在高事件量下低效且可能撑爆 Watcher 缓冲）");
-                }
-                AddDueDeferred(rt, batch, now);
-                if (batch.Count > 0)
-                {
-                    await ProcessBatchAsync(rt, batch, ct);
-                    if (rt.RescanWhenRecovered && rt.RetryBackoffSec == 0)
-                    {
-                        // 传输恢复后补一次快速全量比对，收敛失败期间的缺口（受最小间隔约束）
-                        if (now - lastRescanUtc >= RescanMinInterval)
-                        {
-                            rt.RescanWhenRecovered = false;
-                            rt.RescanRequested = true;
-                        }
+                        rt.RescanWhenRecovered = false;
+                        rt.RescanRequested = true;
                     }
                 }
 
+                if (rt.LastCompareUtc > lastFullUtc) lastFullUtc = rt.LastCompareUtc; // 初始全量可能刚在等闸门期间结束
                 if (lastFullUtc == DateTime.MinValue || now - lastFullUtc >= TimeSpan.FromSeconds(rt.Cfg.ScanIntervalSec))
                 {
-                    await RunCompareAsync(rt, new CompareOptions(CompareReason.Periodic), ct);
-                    lastFullUtc = rt.LastCompareUtc;
+                    // 闸门空闲（CurrentCount>0；==0 是「正被持有」）且没有已投递的比对（初始全量/排空/完全镜像经
+                    // RunOnPumpAsync 投递，入队即计数——只看闸门挡不住「已入队还没轮到」的那次：监控先行发起会在它
+                    // 结束后原样再扫一遍整棵目录）才发起周期比对；否则跳过本拍，下一拍按它记下的比对时间重新决定
+                    if (rt.Gate.CurrentCount > 0 && Volatile.Read(ref rt.PumpWorkPending) == 0)
+                    {
+                        await RunCompareAsync(rt, new CompareOptions(CompareReason.Periodic), ct);
+                        lastFullUtc = rt.LastCompareUtc;
+                    }
                 }
                 AlertIfLagging(rt, now);
             }
@@ -836,12 +887,22 @@ public sealed partial class FileSyncProvider : ISyncProvider, ISwitchDivergenceP
         catch (SemaphoreFullException) { /* 防御：不重复释放 */ }
     }
 
-    /// <summary>把工作投递到低优先级泵执行并等待结果；泵未运行（已停/从未启动）时就地执行。</summary>
+    /// <summary>把工作投递到低优先级泵执行并等待结果；泵未运行（已停/从未启动）时就地执行。
+    /// 入队前先登记在途（PumpWorkPending）：监控循环据此避免与「已投递但尚未轮到执行」的比对撞车——
+    /// 闸门只能挡住已在执行的比对，挡不住还在队列里的（初始全量/排空/完全镜像都是经本方法投递的比对）。</summary>
     private static async Task<T> RunOnPumpAsync<T>(JobRuntime rt, Func<CancellationToken, Task<T>> work, CancellationToken ct)
     {
-        var pump = rt.Pump;
-        if (pump is null || pump.IsCompleted) return await work(ct);
-        return await pump.RunAsync(() => work(ct));
+        Interlocked.Increment(ref rt.PumpWorkPending);
+        try
+        {
+            var pump = rt.Pump;
+            if (pump is null || pump.IsCompleted) return await work(ct);
+            return await pump.RunAsync(() => work(ct));
+        }
+        finally
+        {
+            Interlocked.Decrement(ref rt.PumpWorkPending);
+        }
     }
 
     private static Task RunOnPumpAsync(JobRuntime rt, Func<CancellationToken, Task> work, CancellationToken ct) =>
@@ -915,6 +976,9 @@ public sealed partial class FileSyncProvider : ISyncProvider, ISwitchDivergenceP
         public int InitialSyncRunning;
         /// <summary>最近一次比对结束的时刻：监控循环据此避免初始全量刚结束就再来一轮全盘扫描。</summary>
         public DateTime LastCompareUtc = DateTime.MinValue;
+        /// <summary>经 RunOnPumpAsync 投递（含排队中与执行中）的工作数：监控循环据此跳过周期比对，
+        /// 防止与「初始全量/排空/完全镜像」的比对重复扫整棵目录。</summary>
+        public int PumpWorkPending;
         /// <summary>单文件退避表（FIL-05）：推不动的文件各自重试，不拖累整任务。</summary>
         public readonly PerItemBackoff ItemBackoff = new();
         /// <summary>被单文件退避扣住的变更（相对路径 → 变更与失败时的文件版本）。</summary>
@@ -934,6 +998,8 @@ public sealed partial class FileSyncProvider : ISyncProvider, ISwitchDivergenceP
         public DateTime LastReceiveUtc = DateTime.MinValue;
         /// <summary>最近一次「与主端一致」对账的时刻；从未一致过为 MinValue。</summary>
         public DateTime LastGoodReconcileUtc = DateTime.MinValue;
+        /// <summary>备侧运行时启动时刻：从未「与主端一致」过时，延迟从它起算（此刻起就处于落后/中断）。</summary>
+        public readonly DateTime StartedUtc = DateTime.UtcNow;
         /// <summary>收到变更后请求做一次对账（停歇 ReceiveQuietDelay 后执行）。</summary>
         public volatile bool ReconcileRequested;
 

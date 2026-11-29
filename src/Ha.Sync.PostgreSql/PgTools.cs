@@ -6,15 +6,15 @@ namespace Ha.Sync.PostgreSql;
 
 /// <summary>
 /// pg 工具定位与进程调用。
-/// 定位顺序：BinDir 显式指定 → PATH → C:\Program Files\PostgreSQL\&lt;大版本&gt;\bin 与 Program Files (x86)。
-/// 自动探测时只认与实例大版本同名的那一个版本目录（majorVersion 传 null 才退回「最高版本」）——同机并存多个
-/// 大版本时取最高版本会让 PG10 的数据目录被 v17 的 pg_ctl/pg_rewind 操作，故障发生在切换当时而不是建任务时；
-/// pg_basebackup 对旧服务端能跑，不会替你拦住。
+/// 定位顺序（探测到实例大版本时）：BinDir 显式指定 → C:\Program Files\PostgreSQL\&lt;大版本&gt;\bin 与 Program Files (x86)
+/// → PATH。版本目录排在 PATH 之前：PATH 里的 bin 目录常常是「最后安装的那个版本」（安装器把它加进系统 PATH），
+/// 实例是 16、PATH 是 17 时按 PATH 取会让 PG16 的数据目录被 v17 的 pg_ctl/pg_rewind 操作，校验通过、故障发生在切换当时。
+/// PATH 里不是安装器布局（便携版把自己加进 PATH）时版本目录找不到，自然落到 PATH。未探测到版本时才退回「最高版本目录」。
 /// 进程调用密码一律经 PGPASSWORD 环境变量，绝不进命令行参数/日志/stderr 回显。
 /// </summary>
 public static class PgTools
 {
-    /// <summary>测试注入点：非 null 时 RunAsync 交给它（离线测试不真的起进程）。</summary>
+    /// <summary>测试注入点：非 null 时 RunAsync 交给它（离线测试不真的起进程）。输出（stdout）按空串处理。</summary>
     internal static Func<string, IReadOnlyList<string>, string, CancellationToken, Task<(int ExitCode, string Error)>>? RunOverride;
 
     /// <summary>测试注入点：自动探测工具时搜索的「Program Files」根目录（生产恒为 null=系统真实目录）。</summary>
@@ -38,10 +38,7 @@ public static class PgTools
             if (File.Exists(p)) return Path.GetFullPath(p);
         }
 
-        // 2) PATH
-        if (!SkipPathLookup && TryFindOnPath(name, out var onPath)) return onPath;
-
-        // 3) EDB 安装器默认目录：按实例大版本精确匹配；未探测到版本时取最高版本
+        // 2) EDB 安装器默认目录：按实例大版本精确匹配；未探测到版本时取最高版本
         foreach (var pf in ProgramFilesRootsOverride?.Invoke()
                  ?? new[]
                  {
@@ -52,9 +49,9 @@ public static class PgTools
             if (string.IsNullOrEmpty(pf)) continue;
             var root = Path.Combine(pf, "PostgreSQL");
             if (!Directory.Exists(root)) continue;
-            if (majorVersion is { } major)
+            if (majorVersion is not null)
             {
-                var bin = Path.Combine(root, major.ToString(), "bin", name);
+                var bin = Path.Combine(root, majorVersion.Value.ToString(), "bin", name);
                 if (File.Exists(bin)) return Path.GetFullPath(bin);
                 continue;
             }
@@ -65,6 +62,9 @@ public static class PgTools
                 if (File.Exists(bin)) return Path.GetFullPath(bin);
             }
         }
+
+        // 3) PATH（便携版等非安装器布局）
+        if (!SkipPathLookup && TryFindOnPath(name, out var onPath)) return onPath;
         return null;
     }
 
@@ -92,18 +92,32 @@ public static class PgTools
     }
 
     /// <summary>
-    /// 运行 pg 工具（pg_basebackup / pg_rewind / pg_ctl）。
-    /// 密码经 PGPASSWORD 环境变量传入（不出现在命令行与日志）。
-    /// 返回 (exitCode, stderr 摘要)。超时或取消时杀进程树并返回错误；默认 10min（pg_basebackup 的超时由调用方传入）。
+    /// 运行 pg 工具（pg_basebackup / pg_rewind / pg_ctl）。返回 (exitCode, stderr 摘要)；需要 stdout（pg_rewind 的进度
+    /// 输出）用 RunAsyncCapture。密码经 PGPASSWORD 环境变量传入（不出现在命令行与日志）——仅限带管道的模式：
+    /// detach 模式（pg_ctl start）孵化出的 postgres 会继承整个环境，口令不能留给数据库服务进程。
+    /// 超时或取消时杀进程树并返回错误；默认 10min（pg_basebackup 的超时由调用方传入）。
     /// detachOutput：用于会孵化常驻子进程的命令（pg_ctl start 拉起 postgres）。重定向时 postgres
     /// 继承管道写端且不关闭，ReadToEndAsync 等 EOF 永不返回，只能靠超时兜底（实测死等 10min）；
-    /// detach 模式不建管道、pg_ctl 自身退出即返回，错误看 -l 指定的 server.log。
+    /// detach 模式不建管道、pg_ctl 自身退出即返回，错误看 -l 指定的 server.log。pg_ctl start/stop 本身不连库，不需要口令。
     /// </summary>
     public static async Task<(int ExitCode, string Error)> RunAsync(
         string exePath, IReadOnlyList<string> args, string password,
         CancellationToken ct, int timeoutSeconds = 600, bool detachOutput = false)
     {
-        if (RunOverride is not null) return await RunOverride(exePath, args, password, ct);
+        var (code, error, _) = await RunAsyncCapture(exePath, args, password, ct, timeoutSeconds, detachOutput);
+        return (code, error);
+    }
+
+    /// <summary>同 RunAsync，另带回 stdout（截断）。stdout 与 stderr 都必须有人读：pg_rewind 12+ 的进度信息走 stdout。</summary>
+    public static async Task<(int ExitCode, string Error, string Output)> RunAsyncCapture(
+        string exePath, IReadOnlyList<string> args, string password,
+        CancellationToken ct, int timeoutSeconds = 600, bool detachOutput = false)
+    {
+        if (RunOverride is not null)
+        {
+            var (hookCode, hookError) = await RunOverride(exePath, args, password, ct);
+            return (hookCode, hookError, "");
+        }
         var psi = new ProcessStartInfo
         {
             FileName = exePath,
@@ -118,10 +132,10 @@ public static class PgTools
             psi.StandardErrorEncoding = Encoding.UTF8;
         }
         ProcessCompat.SetArguments(psi, args);
-        psi.Environment["PGPASSWORD"] = password ?? ""; // 不落在命令行/日志
+        if (!detachOutput) psi.Environment["PGPASSWORD"] = password ?? ""; // 不落在命令行/日志；detach 模式下会留给 postgres 进程
 
         using var proc = new Process { StartInfo = psi };
-        if (!proc.Start()) return (-1, "进程启动失败");
+        if (!proc.Start()) return (-1, "进程启动失败", "");
         if (OsCompat.IsWindows())
         {
             try { proc.PriorityClass = ProcessPriorityClass.BelowNormal; }
@@ -139,7 +153,7 @@ public static class PgTools
         catch (OperationCanceledException)
         {
             TryKill(proc);
-            return (-1, ct.IsCancellationRequested ? "操作已取消" : $"执行超时（>{timeoutSeconds}s）");
+            return (-1, ct.IsCancellationRequested ? "操作已取消" : $"执行超时（>{timeoutSeconds}s）", "");
         }
         finally
         {
@@ -147,8 +161,8 @@ public static class PgTools
         }
 
         var stderr = errTask is not null ? await SafeAwait(errTask) : "";
-        if (outTask is not null) await SafeAwait(outTask);
-        return (proc.ExitCode, Truncate(stderr.Trim(), 2000));
+        var stdout = outTask is not null ? await SafeAwait(outTask) : "";
+        return (proc.ExitCode, Truncate(stderr.Trim(), 2000), Truncate(stdout.Trim(), 2000));
     }
 
     /// <summary>pg_basebackup 参数（密码走 PGPASSWORD）。-Fp 平面格式（备侧直接当 data 目录用）、-Xs 流式 WAL、

@@ -2,6 +2,8 @@
 bin/
 obj/
 dist/
+# .NET 4.8 离线安装器（build/get-redist.ps1 下载，体积大不入库；安装器编译期可选内嵌）
+build/redist/
 *.user
 # 误落到仓库根的构建产物（输出目录配错时会出现，2026-10 实测）
 /*.exe

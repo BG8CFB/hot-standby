@@ -165,11 +165,11 @@ public class PgSeedFlowTests : PgFlowBase
     public async Task Primary_RespectsAdminConfiguredLimit_AndUpdatesItsOwn()
     {
         var t = NewTopo("16");
-        await AsA(t, async () => await Start(t.ProvA, t.JobA, NodeRole.Primary));
-        // 运维在 postgresql.conf 里配了 5GB：不动
+        // 运维在 postgresql.conf 里配了 5GB（HotHA 启动前就在）：不动。必须在启动前配好——监视循环首拍就整理复制槽，
+        // 启动之后再改是在和首拍赛跑（线程池调度不保证先后）
         t.A.Db.Settings["max_slot_wal_keep_size"] = "5120";
         t.A.Db.GucMeta["max_slot_wal_keep_size"] = ("MB", "file");
-        await Task.Delay(600);
+        await AsA(t, async () => await Start(t.ProvA, t.JobA, NodeRole.Primary));
         await Until(() => t.A.Db.HasSql("FROM pg_replication_slots"), TimeSpan.FromSeconds(5), "做过一轮复制槽检查");
         Assert.False(t.A.Db.HasSql("ALTER SYSTEM SET max_slot_wal_keep_size"));
 

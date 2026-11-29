@@ -18,6 +18,8 @@ public static class PeerState
         Unknown,
         /// <summary>种子已还原，等待首个日志。</summary>
         Seeded,
+        /// <summary>备侧因重新种子标志暂停应用（主侧的种子正在清旧链/还原）。主侧自己没有种子在途时，这个标志就是陈旧的。</summary>
+        Reseeding,
         /// <summary>有已送达未应用的日志，正在追。</summary>
         CatchingUp,
         /// <summary>已送达的全部应用完。</summary>
@@ -76,6 +78,7 @@ public static class PeerState
     private static string KeywordOf(Health health) => health switch
     {
         Health.Seeded => "seeded",
+        Health.Reseeding => "reseeding",
         Health.CatchingUp => "catching_up",
         Health.CaughtUp => "caught_up",
         Health.Broken => "broken",
@@ -89,6 +92,7 @@ public static class PeerState
         switch (keyword)
         {
             case "seeded": health = Health.Seeded; return true;
+            case "reseeding": health = Health.Reseeding; return true;
             case "catching_up": health = Health.CatchingUp; return true;
             case "caught_up": health = Health.CaughtUp; return true;
             case "broken": health = Health.Broken; return true;

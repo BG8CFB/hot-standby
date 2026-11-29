@@ -166,7 +166,8 @@ public class ClusterEngineIntegrationTests : IAsyncLifetime
             => Task.FromResult(new JobVerifyResult { Error = "假 Host 不实现校验" });
     }
 
-    /// <summary>P0 断链①回归测试：引擎成为主/备后必须触发 RebuildAsync（修复前该调用全仓为零）。</summary>
+    /// <summary>P0 断链①回归测试：引擎成为主/备后必须触发 RebuildAsync（修复前该调用全仓为零）。
+    /// 协商成备的一侧同样要构建（ENG2-03）：备机零运行时就不接收复制，接管守卫也会因「从未构建」永久阻断。</summary>
     [Fact]
     public async Task Engine_BecomeRole_TriggersProviderRebuild()
     {
@@ -185,6 +186,25 @@ public class ClusterEngineIntegrationTests : IAsyncLifetime
         {
             await engine.DisposeAsync();
             Assert.Contains("StopAll", host.Calls); // P1：停止必须停 Provider
+        }
+
+        // 备机侧：PreferPrimary=false、无对端 → 协商落定为备，同样触发构建
+        var hostB = new RecordingProviderHost();
+        var engineB = new ClusterEngine(MakeConfig(false, PortB, PortA), new RingEventLog(), hostB);
+        await engineB.StartAsync(CancellationToken.None);
+        try
+        {
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(15);
+            while (DateTime.UtcNow < deadline && hostB.Calls.IsEmpty)
+                await Task.Delay(300);
+            Assert.Equal(NodeRole.Standby, engineB.Snapshot().MyRole);
+            Assert.Contains("Rebuild:Standby", hostB.Calls);
+            Assert.True(hostB.Built, "备机的任务运行时应构建完成（否则接管守卫永久阻断、副本永不同步）");
+        }
+        finally
+        {
+            await engineB.DisposeAsync();
+            Assert.Contains("StopAll", hostB.Calls);
         }
     }
 
@@ -271,9 +291,9 @@ public class ClusterEngineIntegrationTests : IAsyncLifetime
 
     /// <summary>
     /// 自动回切断链回归（blocker 缺陷修复）：原实现门控满足后调 ManualFailoverAsync——该方法要求
-    /// 调用方是 Primary，备机调用必被拒、门控空转死循环。修复后语义：备侧发起协调倒换
-    /// （本机升主 + 命令对端降级）。测试用直连回调模拟生产环境的 TransferClient.PeerDemoteAsync
-    /// （两者最终都进 AcceptPeerDirectedDemoteAsync，链路等价）。
+    /// 调用方是 Primary，备机调用必被拒、门控空转死循环。修复后语义：备侧发起协调倒换——
+    /// 请求现任主机让出（/peer/switchover，直连回调等价于 TransferClient.PeerSwitchoverAsync），
+    /// 现任主机解绑 VIP 并降备之后本机才升主（ENG2-01：此前备机在现任主仍是主时就升主绑 VIP）。
     /// 行为变化说明：断言依据新语义编写——修复前本场景永远停在「A'=Standby / B=Primary」。
     /// </summary>
     [Fact]
@@ -285,8 +305,12 @@ public class ClusterEngineIntegrationTests : IAsyncLifetime
         cfgB.Heartbeat.FailOnHeartbeatOnly = true;
         var logA = new RingEventLog();
         var logB = new RingEventLog();
+        var timeline = new EngineDoubles.Timeline();
+        var vipB = new EngineDoubles.FakeVip(timeline, "B");
+        var hostB = new EngineDoubles.HookHost(timeline, "B", "db");
         var engineA = new ClusterEngine(cfgA, logA, new NullProviderHost());
-        var engineB = new ClusterEngine(cfgB, logB, new NullProviderHost());
+        var engineB = new ClusterEngine(cfgB, logB, hostB);
+        engineB.VipController = vipB;
         await engineA.StartAsync(CancellationToken.None);
         await engineB.StartAsync(CancellationToken.None);
 
@@ -303,12 +327,15 @@ public class ClusterEngineIntegrationTests : IAsyncLifetime
         while (DateTime.UtcNow < deadline && engineB.Snapshot().MyRole != NodeRole.Primary)
             await Task.Delay(300);
         Assert.Equal(NodeRole.Primary, engineB.Snapshot().MyRole);
+        Assert.True(vipB.Held, "前置：B 接管后持有 VIP");
 
-        // 阶段二：原主复活（Auto 回切、门控时长压到 1s）→ 期望 A' 协调倒换回主、B 降级
+        // 阶段二：原主复活（Auto 回切、门控时长压到 1s）→ 期望 A' 请求 B 让出、B 先解绑 VIP 降备、A' 再升主
         var cfgA2 = MakeConfig(true, PortA, PortB);
         cfgA2.Failback = new FailbackConfig { Policy = "Auto", PeerStableSec = 1, ResyncGateSec = 1 };
-        var engineA2 = new ClusterEngine(cfgA2, new RingEventLog(), new NullProviderHost(),
-            peerDemote: (peer, timeoutMs) => engineB.AcceptPeerDirectedDemoteAsync());
+        var vipA2 = new EngineDoubles.FakeVip(timeline, "A2");
+        var hostA2 = new EngineDoubles.HookHost(timeline, "A2", "db");
+        var engineA2 = new ClusterEngine(cfgA2, new RingEventLog(), hostA2, peerSwitchover: (_, sid, _, _) => engineB.AcceptPeerSwitchoverAsync(sid));
+        engineA2.VipController = vipA2;
         await engineA2.StartAsync(CancellationToken.None);
         try
         {
@@ -319,10 +346,16 @@ public class ClusterEngineIntegrationTests : IAsyncLifetime
             Assert.Equal(NodeRole.Primary, engineA2.Snapshot().MyRole);
             Assert.Equal(NodeRole.Standby, engineB.Snapshot().MyRole);
             // 归因断言：A' 经协调倒换回主 = AutoFailback（发起方，确定性）；
-            // B 的降级归因存在两条真实路径——对端指令（PeerDirected）或双主 Epoch 仲裁先行让位
-            //（DualPrimaryResolution，指令送达前心跳已看到更高 epoch）——终态一致，两者皆真
+            // B 是被 A' 请求让出的 = PeerDirected——不再是「对端指令或双主仲裁让位皆可」：
+            // 双主仲裁让位意味着 A' 升主时 B 还是主（双主窗口），ENG2-01 之后不允许出现
             Assert.Equal("AutoFailback", engineA2.Snapshot().LastFailoverReason);
-            Assert.Contains(engineB.Snapshot().LastFailoverReason, new[] { "PeerDirected", "DualPrimaryResolution" });
+            Assert.Equal("PeerDirected", engineB.Snapshot().LastFailoverReason);
+            Assert.DoesNotContain(logB.Snapshot(), e => e.Message.Contains("双主冲突"));
+            // 先让出、后升主：B 解绑 VIP 在 A' 数据升主与绑定之前；全程不存在两台都持 VIP
+            Assert.True(timeline.IndexOf("B.Vip.Unbind(held=True)") < timeline.IndexOf("A2.Host.PromoteAll"), timeline.ToString());
+            Assert.True(timeline.IndexOf("B.Vip.Unbind(held=True)") < timeline.IndexOf("A2.Vip.Bind(force=False)"), timeline.ToString());
+            Assert.False(vipB.Held);
+            Assert.True(vipA2.Held);
         }
         finally
         {

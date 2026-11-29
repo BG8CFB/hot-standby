@@ -1,70 +1,185 @@
-using System.IO;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Controls.Primitives;
+using System.IO;
+using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Ha.Core.Models;
+using Ha.Core.Support;
+using Ha.Gui.Controls;
 using Ha.Gui.Services;
 using Microsoft.Win32;
 
 namespace Ha.Gui.Dialogs;
 
-/// <summary>扫描结果 → 编辑器的预填参数（向导「按所选实例添加任务」用，读 DbProbe 返回结构）。</summary>
+/// <summary>扫描结果 → 编辑器的预填参数（「按所选实例添加任务」用）。</summary>
 public sealed record SyncJobPrefill(SyncKind Kind, string Host = "", string Port = "", string InstanceName = "");
 
 /// <summary>
-/// 应用服务编辑器三态（创建/修改/查看）：
-/// 创建=全字段可编辑；修改=名称/类型锁定（集群内身份标识）；查看=只读、确定钮=关闭。
-/// 三页签：常规（名称+类型+启用）/ 数据（四类型连接表单）/ 策略（切换追平+低峰窗口+校验和）。
-/// 确定返回构造好的 SyncJobDefinition（DialogResult=true），取消返回 null。
-/// 名称规则：≤31 字符、不含空格、不得与既有任务重名。
+/// 添加 / 编辑 / 查看同步任务（规格 2/2 §5.1）。两种用法：
+/// · 只收集定义：构造时给预填参数与现有任务名，点「保存」把任务定义放进 Result 交给调用方（配置向导在自己的列表里汇总后再保存）；
+/// · 直接保存：ForAdd / ForEdit 传入主窗口（IShell），点「保存」后经保存通道写入配置——带修订号，服务端拒绝时把每条原因显示到字段下面。
+/// 校验分三层：输入停顿与失焦时做格式检查（不碰磁盘），点保存时做全量检查并在后台确认目录存在（GUI-23），
+/// 服务端返回的字段级错误按任务在配置里的位置对应回表单。打开时不带任何报错（UX-28）。
 /// </summary>
 public partial class TaskEditorDialog : Window
 {
     private enum EditorMode { Create, Modify, View }
 
+    private static readonly TimeSpan NameDebounce = TimeSpan.FromMilliseconds(400);
+
     private EditorMode _mode = EditorMode.Create;
     private SyncKind _kind = SyncKind.Files;
-    private bool _formValid;
-    private string? _editingId;      // 修改/查看：保留原任务 Id（调用方按 Id 原位替换）
-    private string _originalName = ""; // 重名校验排除自身原名
-    private IReadOnlyCollection<string> _existingNames = Array.Empty<string>();
-    private Dictionary<string, string>? _origSettings; // 修改态原 Settings：确定时在其上合并，保留对话框未暴露的调优键
+    private string? _editingId;
+    private string _originalName = "";
+    private SyncJobDefinition? _original;
+    private IReadOnlyCollection<string> _existing = Array.Empty<string>();
+    /// <summary>修改态没改过的目录字段：不要求在本机存在（备节点上主节点的源目录、自动查找的客户端目录本就可以不在本机）。</summary>
+    private readonly HashSet<string> _unchangedDirectoryKeys = new(StringComparer.Ordinal);
 
-    // 引擎侧 Settings 键契约（GUI 不引用 Ha.Sync.* 模块，按键名硬编码；权威定义在
-    // MySqlSettingKeys / SqlServer SettingsKeys）。2026-10-24 修复：1.3.20 及更早 GUI 写
-    // host/port/... 小写键，MySQL/SQL 引擎大小写敏感读取导致 DB 任务丢密码/binDir 全部失效——
-    // 本对话框改写引擎规范键，引擎侧另加了大小写不敏感兼容读取救活存量配置。
-    private const string KHost = "Host", KPort = "Port", KUser = "User", KPassword = "Password",
-        KRootPassword = "RootPassword", KBinDir = "BinDir",
-        KInstance = "Instance", KDatabase = "Database", KSaPassword = "SaPassword",
-        KIntegratedSecurity = "IntegratedSecurity";
+    private IControlService? _service;
+    private IShell? _shell;
+    /// <summary>HotHA 服务是否在线：null = 还不知道（向导打开的编辑器），测过一次之后按结果判断。</summary>
+    private bool? _serviceOnline;
+    private CancellationToken _lifetime = CancellationToken.None;
+    private CancellationTokenSource? _ownLifetime;
 
-    /// <summary>确定/关闭后的产物；取消为 null。</summary>
+    private bool _busy;
+    private bool _testing;
+    private bool _closed;
+    private bool _loading;
+    private bool _nameIsDefault = true;
+    private string _lastDefaultName = "";
+    private string? _testedFingerprint;
+    private DispatcherTimer? _nameTimer;
+    private readonly Dictionary<string, int> _dirChecks = new(StringComparer.Ordinal);
+
+    private readonly Dictionary<string, (Control Box, ValidationHint Hint)> _fields = new(StringComparer.Ordinal);
+    private readonly Dictionary<DependencyObject, string> _keyOf = new();
+
+    /// <summary>只收集定义时：点「保存」后的产物；取消为 null。直接保存时不使用。</summary>
     public SyncJobDefinition? Result { get; private set; }
 
-    /// <summary>创建态（可带向导扫描预填）。existingNames 用于重名校验。</summary>
+    /// <summary>只收集定义（配置向导用）。existingNames 用于名称查重与默认名自动编号。</summary>
     public TaskEditorDialog(SyncJobPrefill? prefill = null, IReadOnlyCollection<string>? existingNames = null)
     {
         InitializeComponent();
-        if (existingNames is not null) _existingNames = existingNames;
+        _existing = existingNames ?? Array.Empty<string>();
+        DialogSizing.FitToWorkArea(this);
+        MapFields();
+        _nameTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = NameDebounce };
+        _nameTimer.Tick += (_, _) => { _nameTimer.Stop(); ValidateName(); };
+        Closed += (_, _) => { _closed = true; _nameTimer.Stop(); _ownLifetime?.Cancel(); };
+        PreviewKeyDown += Window_PreviewKeyDown;
+        // 新建时的默认值（规格 2/2 §5.1 的字段默认值；默认值必须自己就能通过校验）
+        var defaults = new TaskFormInput();
+        FileRate.Text = defaults.FileRate;
+        FileScanInterval.Text = defaults.FileScanInterval;
+        ChkEnabled.IsChecked = defaults.Enabled;
+        ChkWaitCatchUp.IsChecked = defaults.WaitForCatchUp;   // 裁决 2.3：新任务默认勾选
+        MyHost.Text = defaults.MySqlHost; MyPort.Text = defaults.MySqlPort; MyUser.Text = defaults.MySqlUser;
+        PgHost.Text = defaults.PgHost; PgPort.Text = defaults.PgPort; PgUser.Text = defaults.PgUser; PgSlot.Text = defaults.PgSlot;
+        // 备份目录的默认值只在它真的存在时才带出（默认值必须自己就能过校验）
+        SqlBackupDir.Text = TaskEditorRules.DefaultSqlBackupDir();
+        SelectKind(prefill?.Kind ?? SyncKind.Files);
+        if (prefill is not null) ApplyPrefill(prefill);
+    }
 
-        var kindBtn = prefill?.Kind switch
+    /// <summary>修改态：回填全部字段、保留任务 Id，名称与类型锁定。</summary>
+    public static TaskEditorDialog ForModify(SyncJobDefinition job, IReadOnlyCollection<string> existingNames)
+    {
+        var dlg = new TaskEditorDialog(null, existingNames);
+        dlg.LoadExisting(job, EditorMode.Modify);
+        return dlg;
+    }
+
+    /// <summary>查看态：全部只读，按钮只有「关闭」。</summary>
+    public static TaskEditorDialog ForView(SyncJobDefinition job)
+    {
+        var dlg = new TaskEditorDialog(null, null);
+        dlg.LoadExisting(job, EditorMode.View);
+        return dlg;
+    }
+
+    /// <summary>从同步任务页新建：保存经保存通道，服务端拒绝时原因就地显示。</summary>
+    public static TaskEditorDialog ForAdd(IShell shell, SyncJobPrefill? prefill, IReadOnlyCollection<string> existingNames)
+    {
+        var dlg = new TaskEditorDialog(prefill, existingNames);
+        dlg.Attach(shell);
+        return dlg;
+    }
+
+    /// <summary>从同步任务页编辑：保存经保存通道。</summary>
+    public static TaskEditorDialog ForEdit(IShell shell, SyncJobDefinition job, IReadOnlyCollection<string> existingNames)
+    {
+        var dlg = new TaskEditorDialog(null, existingNames);
+        dlg.LoadExisting(job, EditorMode.Modify);
+        dlg.Attach(shell);
+        return dlg;
+    }
+
+    /// <summary>
+    /// 只收集定义的用法下接入后台服务，「测试连接」可用（配置向导里打开的编辑器）。
+    /// serviceOnline 为 null = 还不知道服务是否在线：按钮先可用，测过一次之后按结果决定是否置灰并写明原因。
+    /// 不接入时按钮显示但不可点，并写明原因。
+    /// </summary>
+    public void EnableConnectionTest(IControlService service, bool? serviceOnline = null)
+    {
+        _service = service;
+        _serviceOnline = serviceOnline;
+        UpdateTestButton();
+    }
+
+    private void Attach(IShell shell)
+    {
+        _shell = shell;
+        _service = shell.Service;
+        _serviceOnline = shell.View?.ServiceUp;
+        if (shell.OwnerWindow is ILifetimeSource source)
         {
-            SyncKind.MySql => KindMySql,
-            SyncKind.SqlServer => KindSqlServer,
-            SyncKind.PostgreSql => KindPostgreSql,
-            SyncKind.Files => KindFiles,
-            _ => null
-        };
-        Title = "创建应用服务";
-        if (prefill is null || kindBtn is null)
-        {
-            SelectKind(SyncKind.Files, KindFiles, overwriteDefaultName: true);
-            return;
+            _lifetime = source.Lifetime;
         }
+        else
+        {
+            _ownLifetime = new CancellationTokenSource();
+            _lifetime = _ownLifetime.Token;
+        }
+        UpdateTestButton();
+    }
 
-        SelectKind(prefill.Kind, kindBtn, overwriteDefaultName: true);
+    // ============ 测试与截图工具用的观察点 ============
+
+    internal bool Saving => _busy;
+    internal bool Testing => _testing;
+    internal SyncKind CurrentKind => _kind;
+    internal string? TestResultText => TestResult.Visibility == Visibility.Visible ? TestText.Text : null;
+    internal bool TestButtonEnabled => BtnTest.IsEnabled;
+    internal string TopErrorValue => TopError.Visibility == Visibility.Visible ? TopErrorText.Text : "";
+    internal string NameValue => TbName.Text;
+    internal bool NameReadOnly => TbName.IsReadOnly;
+
+    /// <summary>当前显示在字段下面的错误。</summary>
+    internal IReadOnlyList<FieldError> VisibleErrors =>
+        _fields.Where(kv => kv.Value.Hint.Error.Length > 0).Select(kv => new FieldError(kv.Key, kv.Value.Hint.Error)).ToList();
+
+    /// <summary>键盘焦点落在哪个字段上（数字输入框的焦点在它内部的输入框上，向上找到对应的字段）。</summary>
+    internal string? FocusedFieldKey
+    {
+        get
+        {
+            for (var focused = Keyboard.FocusedElement as DependencyObject; focused is not null;
+                 focused = focused is System.Windows.Media.Visual ? VisualTreeHelper.GetParent(focused) : LogicalTreeHelper.GetParent(focused))
+            {
+                if (_keyOf.TryGetValue(focused, out var key)) return key;
+            }
+            return null;
+        }
+    }
+
+    // ============ 载入 ============
+
+    private void ApplyPrefill(SyncJobPrefill prefill)
+    {
         switch (prefill.Kind)
         {
             case SyncKind.MySql:
@@ -81,429 +196,692 @@ public partial class TaskEditorDialog : Window
         }
     }
 
-    /// <summary>修改态：回填全部字段、保留 Id/启用位/切换策略，名称与类型锁定。</summary>
-    public static TaskEditorDialog ForModify(SyncJobDefinition job, IReadOnlyCollection<string> existingNames)
+    private void LoadExisting(SyncJobDefinition job, EditorMode mode)
     {
-        var dlg = new TaskEditorDialog(null, existingNames);
-        dlg.LoadExisting(job, EditorMode.Modify);
-        return dlg;
-    }
-
-    /// <summary>查看态：全部只读，确定按钮变「关闭」。</summary>
-    public static TaskEditorDialog ForView(SyncJobDefinition job)
-    {
-        var dlg = new TaskEditorDialog(null);
-        dlg.LoadExisting(job, EditorMode.View);
-        return dlg;
-    }
-
-    private void LoadExisting(SyncJobDefinition edit, EditorMode mode)
-    {
+        _loading = true;
         _mode = mode;
-        _editingId = edit.Id;
-        _originalName = edit.Name ?? "";
+        _original = job;
+        _editingId = job.Id;
+        _originalName = job.Name ?? "";
+        var input = TaskEditorRules.FromJob(job);
 
-        var kindBtn = edit.Kind switch
-        {
-            SyncKind.MySql => KindMySql,
-            SyncKind.SqlServer => KindSqlServer,
-            SyncKind.PostgreSql => KindPostgreSql,
-            _ => KindFiles
-        };
-        SelectKind(edit.Kind, kindBtn, overwriteDefaultName: false);
+        SelectKind(job.Kind);
         TbName.Text = _originalName;
-        ChkEnabled.IsChecked = edit.Enabled;
-        ChkWaitCatchUp.IsChecked = edit.WaitForCatchUpOnFailover;
+        ChkEnabled.IsChecked = input.Enabled;
+        ChkWaitCatchUp.IsChecked = input.WaitForCatchUp;
+        ChkUseSyncWindow.IsChecked = input.SyncWindow.Length > 0;
+        TbSyncWindow.Text = input.SyncWindow;
+        FileSource.Text = input.FileSource;
+        FileTarget.Text = input.FileTarget;
+        ChkSameTarget.IsChecked = input.SameTarget;
+        FileExclude.Text = input.FileExclude;
+        FileRate.Text = input.FileRate;
+        FileScanInterval.Text = input.FileScanInterval;
+        ChkVerifyChecksum.IsChecked = input.VerifyChecksum;
+        MyHost.Text = input.MySqlHost; MyPort.Text = input.MySqlPort; MyUser.Text = input.MySqlUser;
+        MyPassword.Password = input.MySqlPassword; MyRootPassword.Password = input.MySqlRootPassword; MyBinDir.Text = input.MySqlBinDir;
+        PgHost.Text = input.PgHost; PgPort.Text = input.PgPort; PgUser.Text = input.PgUser;
+        PgPassword.Password = input.PgPassword; PgSlot.Text = input.PgSlot; PgBinDir.Text = input.PgBinDir;
+        SqlInstance.Text = input.SqlInstance; SqlDatabase.Text = input.SqlDatabase;
+        SqlAuth.SelectedIndex = input.SqlIntegrated ? 0 : 1;
+        SqlPassword.Password = input.SqlPassword;
+        SqlBackupDir.Text = input.SqlBackupDir;
+        if (input.SameTarget) FileTarget.Text = input.FileSource;
+        _loading = false;
 
-        var s = edit.Settings;
-        _origSettings = edit.Settings; // 确定时原样合并（见 BtnOk_Click）
-        // 大小写不敏感读：规范键（PascalCase/camelCase）与 1.3.20 前小写旧键都能回填
-        string Get(string key) =>
-            s.TryGetValue(key, out var v) ? v
-            : s.FirstOrDefault(kv => string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase)).Value ?? "";
-        switch (edit.Kind)
+        Title = mode == EditorMode.Modify ? "编辑同步任务" : "查看同步任务";
+        // 名称与类型是任务在集群内的身份标识：创建后不能修改。类型卡片保留选中高亮，只是不能再点
+        NameLock.Visibility = Visibility.Visible;
+        TbName.IsReadOnly = true;
+        foreach (var card in Cards())
         {
-            case SyncKind.MySql:
-                MyHost.Text = Get(KHost); MyPort.Text = Get(KPort);
-                MyUser.Text = Get(KUser); MyPassword.Password = Get(KPassword);
-                MyRootPassword.Password = Get(KRootPassword); MyBinDir.Text = Get(KBinDir);
-                break;
-            case SyncKind.SqlServer:
-                SqlInstance.Text = Get(KInstance); SqlDatabase.Text = Get(KDatabase);
-                SqlBackupDir.Text = Get("BackupDir");
-                // 认证：规范键 IntegratedSecurity；旧 GUI 的 authMode 键兜底；缺省=SQL 认证（XAML 默认）
-                SqlAuth.SelectedIndex = Get(KIntegratedSecurity).Equals("true", StringComparison.OrdinalIgnoreCase)
-                    || Get("authMode") == "Windows" ? 0 : 1;
-                SqlPassword.Password = Get(KSaPassword) is { Length: > 0 } pw ? pw : Get("password");
-                break;
-            case SyncKind.Files:
-                FileSource.Text = Get("sourceDir"); FileTarget.Text = Get("targetDir");
-                FileExclude.Text = Get("exclude"); FileRate.Text = Get("rateLimitMbps");
-                FileScanInterval.Text = Get("ScanIntervalSec");
-                ChkVerifyChecksum.IsChecked = Get("verifyChecksum").Equals("true", StringComparison.OrdinalIgnoreCase);
-                break;
-            case SyncKind.PostgreSql:
-                PgHost.Text = Get("host"); PgPort.Text = Get("port");
-                PgUser.Text = Get("user"); PgPassword.Password = Get("password");
-                PgSlot.Text = Get("slotName"); PgBinDir.Text = Get("binDir");
-                break;
+            card.IsEnabled = false;
+            card.ToolTip = "类型创建后不能修改";
         }
-        // 低峰窗口（SqlServer/Files 有此设置；MySQL/PG 无）
-        TbSyncWindow.Text = Get("InitialSyncWindow");
+        if (input.FileSource.Length > 0) _unchangedDirectoryKeys.Add(TaskField.FileSource);
+        if (input.MySqlBinDir.Length > 0) _unchangedDirectoryKeys.Add(TaskField.MySqlBinDir);
+        if (input.PgBinDir.Length > 0) _unchangedDirectoryKeys.Add(TaskField.PgBinDir);
+        if (input.SqlBackupDir.Length > 0) _unchangedDirectoryKeys.Add(TaskField.SqlBackupDir);
 
-        // 状态化外观
-        Title = mode == EditorMode.Modify ? $"修改应用服务 - {edit.Name}" : $"查看应用服务 - {edit.Name}";
-        if (mode == EditorMode.View)
-        {
-            GeneralPanel.IsEnabled = false;
-            DataPanel.IsEnabled = false;
-            PolicyPanel.IsEnabled = false;
-            BtnOk.Content = "关闭(C)";
-            BtnCancel.Visibility = Visibility.Collapsed;
-            BtnOk.IsEnabled = true; // 查看态无输入可校验，按钮常开
-        }
-        else
-        {
-            // 修改态：名称/类型是集群内身份标识，锁定
-            TbName.IsReadOnly = true;
-            KindMySql.IsEnabled = false;
-            KindSqlServer.IsEnabled = false;
-            KindPostgreSql.IsEnabled = false;
-            KindFiles.IsEnabled = false;
-        }
-        Validate();
+        if (mode == EditorMode.View) EnterViewMode();
+        UpdateSyncWindowState();
+        ApplySameTargetState();
+        ClearErrors();
     }
 
-    // ============ 页签 ============
-
-    private void Tab_Click(object sender, RoutedEventArgs e)
+    private void EnterViewMode()
     {
-        if (sender is not ToggleButton tb || tb.Tag is not string tag || !int.TryParse(tag, out var idx)) return;
-        SwitchTab(idx);
-    }
-
-    private void SwitchTab(int idx)
-    {
-        PageGeneral.Visibility = idx == 0 ? Visibility.Visible : Visibility.Collapsed;
-        PageData.Visibility = idx == 1 ? Visibility.Visible : Visibility.Collapsed;
-        PagePolicy.Visibility = idx == 2 ? Visibility.Visible : Visibility.Collapsed;
-        TabGeneral.IsChecked = idx == 0;
-        TabData.IsChecked = idx == 1;
-        TabPolicy.IsChecked = idx == 2;
-    }
-
-    // ============ 类型选择 ============
-
-    private void Kind_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is not Button btn) return;
-        var kind = (btn.Tag as string) switch
+        foreach (var element in LogicalDescendants(DataPanel))
         {
-            "MySql" => SyncKind.MySql,
-            "SqlServer" => SyncKind.SqlServer,
-            "PostgreSql" => SyncKind.PostgreSql,
-            _ => SyncKind.Files
-        };
-        SelectKind(kind, btn, overwriteDefaultName: _mode == EditorMode.Create);
-    }
-
-    /// <summary>切换类型：卡片高亮 + 表单显示 + 策略页联动 + 校验。
-    /// overwriteDefaultName=仅创建态切类型时把名称替换为默认文案（修改/查看态名称已定，不得覆盖）。</summary>
-    private void SelectKind(SyncKind kind, Button btn, bool overwriteDefaultName)
-    {
-        _kind = kind;
-
-        foreach (var (b, k) in new[] { (KindMySql, SyncKind.MySql), (KindSqlServer, SyncKind.SqlServer),
-                                       (KindPostgreSql, SyncKind.PostgreSql), (KindFiles, SyncKind.Files) })
-        {
-            bool sel = k == kind;
-            if (b.Template.FindName("bd", b) is Border bd)
+            switch (element)
             {
-                bd.BorderBrush = sel ? StaticBrushes.Primary : StaticBrushes.GrayBadgeBg;
-                bd.Background = sel ? StaticBrushes.PrimaryLight : Brushes.White; // 选中=蓝描边+浅蓝底，双通道强调
+                case TextBox box:
+                    box.IsReadOnly = true;
+                    break;
+                case NumberBox number:
+                    number.IsReadOnly = true;
+                    break;
+                case CheckBox or PasswordBox or ComboBox or Button:
+                    ((Control)element).IsEnabled = false;
+                    break;
             }
         }
+        BtnOk.Content = "关闭";
+        BtnCancel.Visibility = Visibility.Collapsed;
+        UpdateTestButton();
+    }
+
+    private static IEnumerable<DependencyObject> LogicalDescendants(DependencyObject root)
+    {
+        foreach (var child in LogicalTreeHelper.GetChildren(root))
+        {
+            if (child is not DependencyObject dependency) continue;
+            yield return dependency;
+            foreach (var nested in LogicalDescendants(dependency)) yield return nested;
+        }
+    }
+
+    // ============ 类型 / 名称 ============
+
+    private IEnumerable<RadioButton> Cards() => new[] { KindFiles, KindMySql, KindPostgreSql, KindSqlServer };
+
+    private void Kind_Checked(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _loading) return;
+        var kind = ReferenceEquals(sender, KindMySql) ? SyncKind.MySql
+            : ReferenceEquals(sender, KindPostgreSql) ? SyncKind.PostgreSql
+            : ReferenceEquals(sender, KindSqlServer) ? SyncKind.SqlServer : SyncKind.Files;
+        if (kind == _kind) return;
+        SelectKind(kind);
+    }
+
+    private void SelectKind(SyncKind kind)
+    {
+        var previous = _kind;
+        _kind = kind;
+        (kind switch
+        {
+            SyncKind.MySql => KindMySql,
+            SyncKind.PostgreSql => KindPostgreSql,
+            SyncKind.SqlServer => KindSqlServer,
+            _ => KindFiles,
+        }).IsChecked = true;
 
         FormMySql.Visibility = kind == SyncKind.MySql ? Visibility.Visible : Visibility.Collapsed;
-        FormSqlServer.Visibility = kind == SyncKind.SqlServer ? Visibility.Visible : Visibility.Collapsed;
         FormPostgreSql.Visibility = kind == SyncKind.PostgreSql ? Visibility.Visible : Visibility.Collapsed;
+        FormSqlServer.Visibility = kind == SyncKind.SqlServer ? Visibility.Visible : Visibility.Collapsed;
         FormFiles.Visibility = kind == SyncKind.Files ? Visibility.Visible : Visibility.Collapsed;
 
-        // 策略页联动：低峰窗口仅 SqlServer/Files；校验和仅 Files
-        SyncWindowPanel.Visibility = kind is SyncKind.SqlServer or SyncKind.Files ? Visibility.Visible : Visibility.Collapsed;
-        SyncWindowLabel.Text = kind == SyncKind.SqlServer
-            ? "初始全量备份低峰窗口（如 22:00-06:00，跨零点；留空 = 立即执行）"
-            : "初始全量拷贝低峰窗口（如 22:00-06:00，跨零点；留空 = 立即执行）";
-        ChksumPanel.Visibility = kind == SyncKind.Files ? Visibility.Visible : Visibility.Collapsed;
+        var hasWindow = kind is SyncKind.Files or SyncKind.SqlServer;
+        SyncWindowPanel.Visibility = hasWindow ? Visibility.Visible : Visibility.Collapsed;
+        ChkVerifyChecksum.Visibility = kind == SyncKind.Files ? Visibility.Visible : Visibility.Collapsed;
+        TestRow.Visibility = kind == SyncKind.Files ? Visibility.Collapsed : Visibility.Visible;
+        if (!hasWindow && previous is SyncKind.Files or SyncKind.SqlServer)
+        {
+            // 别的类型没有「首次全量同步时段」：隐藏起来的旧值不能跟着写进去（GUI-36）
+            ChkUseSyncWindow.IsChecked = false;
+            TbSyncWindow.Text = "";
+        }
 
-        if (overwriteDefaultName)
-            TbName.Text = kind switch
-            {
-                // 默认名必须通过名称校验（不含空格）——曾用「MySQL 数据同步」等含空格文案，
-                // 切完类型即被自家「名称不能包含空格」拦死，用户不改名的下一步永远点不动
-                SyncKind.MySql => "MySQL数据同步",
-                SyncKind.SqlServer => "SQLServer数据同步",
-                SyncKind.PostgreSql => "PostgreSQL数据同步",
-                _ => "文件目录同步"
-            };
-        Validate();
+        if (_mode == EditorMode.Create && (_nameIsDefault || TbName.Text.Trim().Length == 0))
+        {
+            // 名称还停在默认名上：换成这个类型的默认名（与现有任务重名时自动编号）；用户改过名字就不动它
+            var name = TaskEditorRules.SuggestName(kind, _existing);
+            _lastDefaultName = name;
+            _nameIsDefault = true;
+            if (TbName.Text != name) TbName.Text = name;
+        }
+        ClearTestResult();
+        ClearErrors();
+        UpdateSyncWindowState();
+        UpdateTestButton();
     }
+
+    private void TbName_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!IsInitialized) return;
+        _nameIsDefault = string.Equals(TbName.Text, _lastDefaultName, StringComparison.Ordinal);
+        // 输入停顿 400 毫秒再校验，不在每个字符上打断输入
+        _nameTimer?.Stop();
+        _nameTimer?.Start();
+    }
+
+    private void Name_LostFocus(object sender, RoutedEventArgs e)
+    {
+        _nameTimer?.Stop();
+        ValidateName();
+    }
+
+    private void ValidateName()
+    {
+        if (_mode == EditorMode.View) return;
+        NameHint.Error = TaskEditorRules.NameError(TbName.Text, _existing, _originalName) ?? "";
+    }
+
+    // ============ 字段与错误的对应 ============
+
+    private void Map(string key, Control box, ValidationHint hint)
+    {
+        _fields[key] = (box, hint);
+        _keyOf[box] = key;
+    }
+
+    private void MapFields()
+    {
+        Map(TaskField.Name, TbName, NameHint);
+        Map(TaskField.FileSource, FileSource, FileSourceHint);
+        Map(TaskField.FileTarget, FileTarget, FileTargetHint);
+        Map(TaskField.FileExclude, FileExclude, FileExcludeHint);
+        Map(TaskField.FileRate, FileRate, FileRateHint);
+        Map(TaskField.FileScan, FileScanInterval, FileScanHint);
+        Map(TaskField.MySqlHost, MyHost, MyHostHint);
+        Map(TaskField.MySqlPort, MyPort, MyPortHint);
+        Map(TaskField.MySqlUser, MyUser, MyUserHint);
+        Map(TaskField.MySqlPassword, MyPassword, MyPasswordHint);
+        Map(TaskField.MySqlBinDir, MyBinDir, MyBinDirHint);
+        Map(TaskField.PgHost, PgHost, PgHostHint);
+        Map(TaskField.PgPort, PgPort, PgPortHint);
+        Map(TaskField.PgUser, PgUser, PgUserHint);
+        Map(TaskField.PgPassword, PgPassword, PgPasswordHint);
+        Map(TaskField.PgSlot, PgSlot, PgSlotHint);
+        Map(TaskField.PgBinDir, PgBinDir, PgBinDirHint);
+        Map(TaskField.SqlInstance, SqlInstance, SqlInstanceHint);
+        Map(TaskField.SqlDatabase, SqlDatabase, SqlDatabaseHint);
+        Map(TaskField.SqlPassword, SqlPassword, SqlPasswordHint);
+        Map(TaskField.SqlBackupDir, SqlBackupDir, SqlBackupDirHint);
+        Map(TaskField.SyncWindow, TbSyncWindow, SyncWindowHint);
+    }
+
+    private string ErrorOf(string key) => _fields.TryGetValue(key, out var field) ? field.Hint.Error : "";
+
+    private void ShowFieldError(string key, string? message)
+    {
+        if (_fields.TryGetValue(key, out var field)) field.Hint.Error = message ?? "";
+    }
+
+    /// <summary>把一组错误显示到字段下面：有错的字段显示，其余字段清掉（修正后立即消失）。</summary>
+    private void ShowErrors(IEnumerable<FieldError> errors)
+    {
+        var byKey = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var error in errors) byKey[error.Key] = error.Message;
+        foreach (var pair in _fields) pair.Value.Hint.Error = byKey.TryGetValue(pair.Key, out var message) ? message : "";
+    }
+
+    private void ClearErrors() => ShowErrors(Array.Empty<FieldError>());
+
+    private void ShowTopError(string? text)
+    {
+        TopErrorText.Text = text ?? "";
+        TopError.Visibility = string.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private string? FormatErrorFor(string key, TaskFormInput input) =>
+        TaskEditorRules.ValidateFormat(input, _existing, _originalName).FirstOrDefault(e => e.Key == key)?.Message;
+
+    private void FocusFirst(IEnumerable<FieldError> errors)
+    {
+        var first = errors.Select(e => e.Key).FirstOrDefault(_fields.ContainsKey);
+        if (first is null || !_fields.TryGetValue(first, out var field)) return;
+        field.Box.BringIntoView();
+        if (field.Box is NumberBox number) number.FocusEdit();
+        else field.Box.Focus();
+    }
+
+    // ============ 输入过程中的校验 ============
+
+    private void Field_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!IsInitialized || _loading) return;
+        OnFieldEdited(sender);
+    }
+
+    private void Password_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _loading) return;
+        OnFieldEdited(sender);
+    }
+
+    private void OnFieldEdited(object sender)
+    {
+        ClearTestResultIfChanged();
+        // 输入时只做格式检查：这个字段之前报了错、现在没问题就立即消掉
+        if (sender is DependencyObject dependency && _keyOf.TryGetValue(dependency, out var key) && ErrorOf(key).Length > 0)
+            ShowFieldError(key, FormatErrorFor(key, ReadInput()));
+    }
+
+    private void FileSource_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!IsInitialized) return;
+        Field_TextChanged(sender, e);
+        // 目标目录默认与源目录联动（GUI-22）：改了源目录，目标跟着变
+        if (!_loading && ChkSameTarget.IsChecked == true) FileTarget.Text = FileSource.Text;
+    }
+
+    private void SameTarget_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _loading) return;
+        if (ChkSameTarget.IsChecked == true) FileTarget.Text = FileSource.Text;
+        else if (FileTarget.Text.Trim().Length == 0) FileTarget.Text = FileSource.Text;
+        ApplySameTargetState();
+        FileTargetHint.Error = "";
+    }
+
+    private void ApplySameTargetState()
+    {
+        var same = ChkSameTarget.IsChecked == true;
+        FileTarget.IsReadOnly = same || _mode == EditorMode.View;
+        if (BtnBrowseTarget.IsEnabled != (_mode != EditorMode.View && !same))
+            BtnBrowseTarget.IsEnabled = _mode != EditorMode.View && !same;
+    }
+
+    private void SyncWindow_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized) return;
+        if (ChkUseSyncWindow.IsChecked != true)
+        {
+            TbSyncWindow.Text = "";
+            SyncWindowHint.Error = "";
+        }
+        UpdateSyncWindowState();
+    }
+
+    private void UpdateSyncWindowState() => TbSyncWindow.IsEnabled = ChkUseSyncWindow.IsChecked == true && _mode != EditorMode.View;
 
     private void SqlAuth_Changed(object sender, SelectionChangedEventArgs e)
     {
-        // SelectedIndex: 0=Windows 集成（隐藏账号），1=SQL 账号（显示）
-        if (SqlAccountPanel is null) return;
-        SqlAccountPanel.Visibility = SqlAuth.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
-        Validate();
-    }
-
-    // ============ 校验 ============
-
-    private void Field_Changed(object sender, TextChangedEventArgs e) => Validate();
-
-    private void Validate()
-    {
-        // XAML 带初始值的 Text 在 InitializeComponent 解析期即触发 TextChanged 进入本方法，
-        // 此时 XAML 末尾的 HintText/BtnOk 尚未接线，访问会 NullReferenceException；初始化完成前跳过
         if (!IsInitialized) return;
-
-        string err = "";
-        var name = TbName?.Text?.Trim() ?? "";
-        if (_mode != EditorMode.View)
-        {
-            if (name.Length == 0) err = "请填写应用服务名称";
-            else if (name.Length > 31) err = "应用服务名称不能超过 31 个字符";
-            else if (name.Any(char.IsWhiteSpace)) err = "应用服务名称中间不能包含空格";
-            else if (_existingNames.Where(n => n != _originalName).Contains(name)) err = "该应用服务名已经存在。";
-        }
-
-        if (err.Length == 0 && _mode != EditorMode.View)
-        {
-            switch (_kind)
-            {
-                case SyncKind.MySql:
-                    if (!NetProbe.IsIPv4(MyHost.Text) && !Uri.CheckHostName(MyHost.Text).Equals(UriHostNameType.Dns))
-                        err = "MySQL 主机格式不正确";
-                    else if (!int.TryParse(MyPort.Text, out var p) || p is < 1 or > 65535) err = "端口必须是 1~65535";
-                    else if (string.IsNullOrWhiteSpace(MyUser.Text)) err = "请填写 MySQL 用户名";
-                    else if (MyBinDir.Text.Trim().Length > 0 && !Directory.Exists(MyBinDir.Text.Trim()))
-                        err = "MySQL bin 目录不存在，请核对安装路径（留空表示按 PATH 自动探测）";
-                    break;
-                case SyncKind.SqlServer:
-                    if (string.IsNullOrWhiteSpace(SqlInstance.Text)) err = "请填写实例名";
-                    else if (string.IsNullOrWhiteSpace(SqlDatabase.Text)) err = "请填写数据库名";
-                    else if (!IsValidSyncWindow(TbSyncWindow.Text.Trim())) err = SyncWindowFormatHint;
-                    break;
-                case SyncKind.Files:
-                    if (string.IsNullOrWhiteSpace(FileSource.Text) || FileSource.Text.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
-                        err = "源目录不合法";
-                    else if (string.IsNullOrWhiteSpace(FileTarget.Text) || FileTarget.Text.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
-                        err = "目标目录不合法";
-                    // 源目录在主节点上必须已存在（引擎从该目录读取镜像；目录不存在=配置笔误）
-                    else if (!Directory.Exists(FileSource.Text.Trim()))
-                        err = "源目录不存在（主节点数据目录必须已创建）";
-                    else if (!int.TryParse(FileRate.Text.Trim(), out var rl) || rl is < 0 or > 100000)
-                        err = "限速必须是 0~100000 的整数 Mbps（0=不限）";
-                    else if (!int.TryParse(FileScanInterval.Text.Trim(), out var si) || si is < 1 or > 86400)
-                        err = "兜底扫描间隔必须是 1~86400 的整数秒";
-                    else if (!IsValidSyncWindow(TbSyncWindow.Text.Trim())) err = SyncWindowFormatHint;
-                    break;
-                case SyncKind.PostgreSql:
-                    if (!NetProbe.IsIPv4(PgHost.Text) && !Uri.CheckHostName(PgHost.Text).Equals(UriHostNameType.Dns))
-                        err = "PostgreSQL 主机格式不正确";
-                    else if (!int.TryParse(PgPort.Text, out var pgp) || pgp is < 1 or > 65535) err = "端口必须是 1~65535";
-                    else if (string.IsNullOrWhiteSpace(PgUser.Text)) err = "请填写 PostgreSQL 用户名";
-                    else if (string.IsNullOrWhiteSpace(PgSlot.Text) || !System.Text.RegularExpressions.Regex.IsMatch(PgSlot.Text, @"^[a-z0-9_]+$", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
-                        err = "复制槽名称只允许字母数字下划线";
-                    else if (PgBinDir.Text.Trim().Length > 0 && !Directory.Exists(PgBinDir.Text.Trim()))
-                        err = "PostgreSQL bin 目录不存在，请核对安装路径";
-                    break;
-            }
-        }
-        _formValid = err.Length == 0;
-        HintText.Text = err;
-        BtnOk.IsEnabled = _mode == EditorMode.View || _formValid;
+        var sqlAccount = SqlAuth.SelectedIndex == 1;
+        SqlPassword.Visibility = sqlAccount ? Visibility.Visible : Visibility.Collapsed;
+        SqlWindowsHint.Visibility = sqlAccount ? Visibility.Collapsed : Visibility.Visible;
+        if (!sqlAccount) SqlPasswordHint.Error = "";
     }
 
-    /// <summary>低峰窗口格式提示（SqlServer/Files 共用）。</summary>
-    private const string SyncWindowFormatHint =
-        "低峰窗口格式应为 HH:mm-HH:mm（如 22:00-06:00，支持跨零点），留空表示立即执行";
-
-    /// <summary>低峰窗口输入校验（与引擎侧契约一致：Ha.Sync.Files 的 InitialSyncWindow 与
-    /// Ha.Sync.SqlServer 的 SettingsKeys.InitialSyncWindow 同名同格式——"HH:mm[:ss]-HH:mm[:ss]"，
-    /// 起止时刻不得相同；留空合法=不限制）。GUI 不引用同步模块，轻量本地校验防笔误。</summary>
-    private static bool IsValidSyncWindow(string s)
+    private void Field_ValueChanged(object? sender, EventArgs e)
     {
-        if (s.Length == 0) return true;
-        var parts = s.Split(new[] { '-' }, 2);
-        if (parts.Length != 2) return false;
-        // TimeSpan 解析（TimeOnly 为 net6+ 类型）：hh 上限 23，天然拒绝 25:00/负值，与引擎侧 TryParseWindow 同格式数组
-        var formats = new[] { @"hh\:mm", @"hh\:mm\:ss" };
-        return TimeSpan.TryParseExact(parts[0].Trim(), formats, null, System.Globalization.TimeSpanStyles.None, out var start)
-            && TimeSpan.TryParseExact(parts[1].Trim(), formats, null, System.Globalization.TimeSpanStyles.None, out var end)
-            && start != end;
+        if (!IsInitialized || _loading) return;
+        ClearTestResultIfChanged();
+        if (sender is DependencyObject dependency && _keyOf.TryGetValue(dependency, out var key) && ErrorOf(key).Length > 0)
+            ShowFieldError(key, FormatErrorFor(key, ReadInput()));
     }
 
-    // ============ 目录类字段浏览（Files 源/目标 + 各引擎 bin/备份目录共用） ============
+    /// <summary>失焦：这个字段做一遍格式检查。碰磁盘的目录存在性也在后台顺带查一次。</summary>
+    private async void RefreshField(object sender, bool checkDirectory)
+    {
+        if (!IsInitialized || _loading || _mode == EditorMode.View) return;
+        if (sender is not DependencyObject dependency || !_keyOf.TryGetValue(dependency, out var key)) return;
+        if (key == TaskField.Name)
+        {
+            ValidateName();
+            return;
+        }
+        var input = ReadInput();
+        var format = FormatErrorFor(key, input);
+        ShowFieldError(key, format);
+        if (!checkDirectory || format is not null) return;
+        foreach (var check in TaskEditorRules.DirectoriesToCheck(input, TouchDir(key)))
+        {
+            if (check.Key != key) continue;
+            var version = _dirChecks.TryGetValue(key, out var current) ? current + 1 : 1;
+            _dirChecks[key] = version;
+            var path = check.Path;
+            var exists = await PathChecks.DirectoryExistsAsync(path);
+            // 等待期间用户又动了这个字段，或者又查了一次：这一回的结果作废
+            if (_closed || _dirChecks.TryGetValue(key, out var latest) && latest != version) return;
+            if (!string.Equals(ValueOf(ReadInput(), key), path.Trim(), StringComparison.OrdinalIgnoreCase)) return;
+            if (!exists) ShowFieldError(key, check.Message);
+        }
+    }
 
-    /// <summary>选 MySQL bin 目录（mysqldump/mysql 客户端工具所在；留空=按 PATH 自动探测）。</summary>
-    private void BtnBrowseMyBin_Click(object sender, RoutedEventArgs e) =>
-        BrowseFolder("选择 MySQL bin 目录（含 mysqldump/mysql 客户端工具）", MyBinDir);
+    /// <summary>用户动过某个目录字段之后，它就不再是「没改过的值」。</summary>
+    private ISet<string> TouchDir(string touchedKey)
+    {
+        _unchangedDirectoryKeys.Remove(touchedKey);
+        return _unchangedDirectoryKeys;
+    }
 
-    /// <summary>选 SQL Server 备份目录（备份/还原工作目录，两节点同路径约定）。</summary>
-    private void BtnBrowseSqlBackup_Click(object sender, RoutedEventArgs e) =>
-        BrowseFolder("选择备份目录（须允许 SQL Server 服务账户写入）", SqlBackupDir);
+    private void Field_LostFocus(object sender, RoutedEventArgs e) => RefreshField(sender, false);
+    private void Dir_LostFocus(object sender, RoutedEventArgs e) => RefreshField(sender, true);
+    private void Password_LostFocus(object sender, RoutedEventArgs e) => RefreshField(sender, false);
 
-    /// <summary>选 PostgreSQL bin 目录（pg_basebackup/pg_ctl 所在；留空=自动探测）。</summary>
-    private void BtnBrowsePgBin_Click(object sender, RoutedEventArgs e) =>
-        BrowseFolder("选择 PostgreSQL bin 目录（含 pg_basebackup/pg_ctl）", PgBinDir);
+    // ============ 表单内容 ============
 
-    /// <summary>选源目录（.NET 8+ WPF 原生 OpenFolderDialog；带当前填写值作初始目录）。</summary>
-    private void BtnBrowseSource_Click(object sender, RoutedEventArgs e) =>
-        BrowseFolder("选择源目录（主节点数据目录）", FileSource);
+    private TaskFormInput ReadInput() => new()
+    {
+        Kind = _kind,
+        Name = TbName.Text ?? "",
+        Enabled = ChkEnabled.IsChecked == true,
+        WaitForCatchUp = ChkWaitCatchUp.IsChecked == true,
+        SyncWindow = ChkUseSyncWindow.IsChecked == true ? TbSyncWindow.Text ?? "" : "",
+        FileSource = FileSource.Text ?? "",
+        SameTarget = ChkSameTarget.IsChecked == true,
+        FileTarget = FileTarget.Text ?? "",
+        FileExclude = FileExclude.Text ?? "",
+        FileRate = FileRate.Text ?? "0",
+        FileScanInterval = FileScanInterval.Text ?? "300",
+        VerifyChecksum = ChkVerifyChecksum.IsChecked == true,
+        MySqlHost = MyHost.Text ?? "",
+        MySqlPort = MyPort.Text ?? "",
+        MySqlUser = MyUser.Text ?? "",
+        MySqlPassword = MyPassword.Password,
+        MySqlRootPassword = MyRootPassword.Password,
+        MySqlBinDir = MyBinDir.Text ?? "",
+        PgHost = PgHost.Text ?? "",
+        PgPort = PgPort.Text ?? "",
+        PgUser = PgUser.Text ?? "",
+        PgPassword = PgPassword.Password,
+        PgSlot = PgSlot.Text ?? "",
+        PgBinDir = PgBinDir.Text ?? "",
+        SqlInstance = SqlInstance.Text ?? "",
+        SqlDatabase = SqlDatabase.Text ?? "",
+        SqlIntegrated = SqlAuth.SelectedIndex != 1,
+        SqlPassword = SqlPassword.Password,
+        SqlBackupDir = SqlBackupDir.Text ?? "",
+    };
 
-    /// <summary>选目标目录。目标目录常在备节点，本机可能不存在——浏览仅辅助定位，不强制存在。</summary>
-    private void BtnBrowseTarget_Click(object sender, RoutedEventArgs e) =>
-        BrowseFolder("选择目标目录（备节点接收目录）", FileTarget);
+    private static string ValueOf(TaskFormInput input, string key) => key switch
+    {
+        TaskField.FileSource => input.FileSource.Trim(),
+        TaskField.MySqlBinDir => input.MySqlBinDir.Trim(),
+        TaskField.PgBinDir => input.PgBinDir.Trim(),
+        TaskField.SqlBackupDir => input.SqlBackupDir.Trim(),
+        _ => "",
+    };
+
+    private SyncJobDefinition BuildResult() => TaskEditorRules.Build(ReadInput(), _original);
+
+    /// <summary>全量检查：格式 + 后台确认目录存在。有错时全部显示出来、焦点落在第一个出错的字段。</summary>
+    internal async Task<bool> ValidateAllAsync()
+    {
+        _nameTimer?.Stop();
+        var input = ReadInput();
+        var errors = TaskEditorRules.ValidateFormat(input, _existing, _originalName);
+        var checks = TaskEditorRules.DirectoriesToCheck(input, _unchangedDirectoryKeys);
+        if (errors.Count == 0 && checks.Count > 0)
+        {
+            var results = await Task.WhenAll(checks.Select(async check => (check, await PathChecks.DirectoryExistsAsync(check.Path))));
+            errors.AddRange(results.Where(r => !r.Item2).Select(r => new FieldError(r.check.Key, r.check.Message)));
+        }
+        ShowErrors(errors);
+        if (errors.Count > 0) FocusFirst(errors);
+        return errors.Count == 0;
+    }
+
+    // ============ 测试连接 ============
+
+    private void ClearTestResult()
+    {
+        _testedFingerprint = null;
+        TestResult.Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>表单有改动后，上一次的测试结果清空。</summary>
+    private void ClearTestResultIfChanged()
+    {
+        if (_testedFingerprint is null) return;
+        if (ReadInput().ConnectionFingerprint() != _testedFingerprint) ClearTestResult();
+    }
+
+    private async void BtnTest_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await TestConnectionAsync();
+        }
+        catch (Exception ex)
+        {
+            // 测试连接是只读探测：失败只影响结果文字，不让异常冒到全局错误框
+            GuiLocalLog.Error("测试连接时出现内部错误：" + ex);
+            if (!_closed) SetTesting(false);
+        }
+    }
+
+    /// <summary>「测试连接」：用当前填写的连接信息实际连一次，结果写在按钮右侧。表单格式不对时先显示字段的错。</summary>
+    internal async Task TestConnectionAsync()
+    {
+        if (_service is null || _testing || _busy || _mode == EditorMode.View) return;
+        var input = ReadInput();
+        // 格式没填对就不发请求：先把字段的错显示出来（名称、时段、备份目录与连接无关，不在此时校验）
+        var errors = TaskEditorRules.ValidateFormat(input, _existing, _originalName)
+            .Where(x => x.Key != TaskField.Name && x.Key != TaskField.SyncWindow && x.Key != TaskField.SqlBackupDir).ToList();
+        if (errors.Count > 0)
+        {
+            ShowErrors(errors);
+            FocusFirst(errors);
+            return;
+        }
+
+        SetTesting(true);
+        var fingerprint = input.ConnectionFingerprint();
+        PipeResult<DbTestResult> result;
+        try
+        {
+            result = await _service.TestDbConnectionAsync(input.Kind, TaskEditorRules.Build(input, _original).Settings, _lifetime);
+        }
+        finally
+        {
+            if (!_closed) SetTesting(false);
+        }
+        if (_closed) return;
+        // 测试期间表单被改过：结果不再对应当前填写的内容，不显示
+        if (ReadInput().ConnectionFingerprint() != fingerprint) return;
+        _testedFingerprint = fingerprint;
+
+        if (!result.Ok)
+        {
+            ShowTest(StatusTone.Danger, PipeMessage.Describe(result.Failure!, "连接测试没有完成"), PipeMessage.Detail(result.Failure!));
+            if (result.Failure!.Kind is PipeFailureKind.Unreachable or PipeFailureKind.AccessDenied)
+            {
+                _serviceOnline = false;
+                UpdateTestButton();
+            }
+            return;
+        }
+        var test = result.Value!;
+        if (!test.Supported)
+        {
+            // 当前版本的服务不提供连接测试：如实说明并把按钮置灰，不做假成功
+            DbTestCapability.Note(false);
+            ShowTest(StatusTone.Muted, test.Message, null);
+            UpdateTestButton();
+            return;
+        }
+        DbTestCapability.Note(true);
+        ShowTest(test.Ok ? StatusTone.Success : StatusTone.Danger, test.Message, null);
+    }
+
+    private void ShowTest(StatusTone tone, string text, string? tooltip)
+    {
+        TestIcon.Tone = tone;
+        TestIcon.Glyph = tone == StatusTone.Success ? StatusGlyph.Check : tone == StatusTone.Danger ? StatusGlyph.Close : StatusGlyph.Info;
+        TestText.Text = text;
+        TestText.ToolTip = tooltip;
+        TestResult.Visibility = Visibility.Visible;
+    }
+
+    private void SetTesting(bool on)
+    {
+        _testing = on;
+        TestProgress.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        if (on) TestResult.Visibility = Visibility.Collapsed;
+        BtnOk.IsEnabled = !on && !_busy;
+        UpdateTestButton();
+    }
+
+    private void UpdateTestButton()
+    {
+        var reason = _mode == EditorMode.View ? "查看模式只读，不能测试连接"
+            : _testing ? "正在测试…"
+            : _service is null ? DbTestCapability.DisabledReason(true, false)
+            : _serviceOnline == false ? DbTestCapability.DisabledReason(false, true)
+            : DbTestCapability.DisabledReason(true, true);
+        BtnTest.DisabledReason = reason ?? "";
+        BtnTest.IsEnabled = reason is null && !_testing && !_busy;
+        BtnTest.Content = _testing ? "正在测试…" : "测试连接";
+    }
+
+    // ============ 目录类字段的「浏览…」（Win7 / Server 2008 R2 没有 OpenFolderDialog，net4x 轨回落 WinForms） ============
 
     private void BrowseFolder(string title, TextBox target)
     {
-        // 类型级分轨：OpenFolderDialog 为 .NET 8+ WPF 类型，net4x 老系统轨回落 WinForms 树形选目录
-        var cur = target.Text.Trim();
+        var current = target.Text.Trim();
 #if NET10_0_OR_GREATER
-        var dlg = new OpenFolderDialog { Title = title };
+        var dialog = new OpenFolderDialog { Title = title };
         try
         {
-            if (cur.Length > 0 && Directory.Exists(cur)) dlg.InitialDirectory = cur;
+            if (current.Length > 0 && Directory.Exists(current)) dialog.InitialDirectory = current;
         }
-        catch { /* 非法路径忽略，从默认位置开始浏览 */ }
-        if (dlg.ShowDialog(this) == true)
-            target.Text = dlg.FolderName;
+        catch
+        {
+            // 非法路径：从默认位置开始浏览
+        }
+        if (dialog.ShowDialog(this) == true) target.Text = dialog.FolderName;
 #else
-        using var dlg = new System.Windows.Forms.FolderBrowserDialog
+        using var dialog = new System.Windows.Forms.FolderBrowserDialog
         {
             Description = title,
             ShowNewFolderButton = false,
         };
         try
         {
-            if (cur.Length > 0 && Directory.Exists(cur)) dlg.SelectedPath = cur;
+            if (current.Length > 0 && Directory.Exists(current)) dialog.SelectedPath = current;
         }
-        catch { /* 非法路径忽略，从默认位置开始浏览 */ }
-        if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK)
-            target.Text = dlg.SelectedPath;
+        catch
+        {
+            // 非法路径：从默认位置开始浏览
+        }
+        if (dialog.ShowDialog(new System.Windows.Forms.NativeWindow()) == System.Windows.Forms.DialogResult.OK) target.Text = dialog.SelectedPath;
 #endif
     }
 
-    private void FileRateUp_Click(object sender, RoutedEventArgs e) => StepNumeric(FileRate, +1, min: 0, max: 100000);
-    private void FileRateDown_Click(object sender, RoutedEventArgs e) => StepNumeric(FileRate, -1, min: 0, max: 100000);
-    private void FileScanIntervalUp_Click(object sender, RoutedEventArgs e) => StepNumeric(FileScanInterval, +60, min: 1, max: 86400);
-    private void FileScanIntervalDown_Click(object sender, RoutedEventArgs e) => StepNumeric(FileScanInterval, -60, min: 1, max: 86400);
+    private void BtnBrowseSource_Click(object sender, RoutedEventArgs e) => BrowseFolder("选择源目录（主节点上要保护的目录）", FileSource);
+    private void BtnBrowseTarget_Click(object sender, RoutedEventArgs e) => BrowseFolder("选择目标目录（另一台服务器上的接收目录）", FileTarget);
+    private void BtnBrowseMyBin_Click(object sender, RoutedEventArgs e) => BrowseFolder("选择 MySQL 的安装目录（里面有 mysqldump 与 mysql）", MyBinDir);
+    private void BtnBrowsePgBin_Click(object sender, RoutedEventArgs e) => BrowseFolder("选择 PostgreSQL 的安装目录（里面有 pg_basebackup 与 pg_ctl）", PgBinDir);
+    private void BtnBrowseSqlBackup_Click(object sender, RoutedEventArgs e) => BrowseFolder("选择备份目录（要允许 SQL Server 服务的账号写入）", SqlBackupDir);
 
-    /// <summary>数值步进：保持文本框可手输，按钮按下按步长增减并夹在 [min,max]。非法输入按 min 起步。</summary>
-    private static void StepNumeric(TextBox box, int delta, int min, int max)
+    // ============ 保存 / 取消 ============
+
+    private async void BtnOk_Click(object sender, RoutedEventArgs e)
     {
-        if (!int.TryParse(box.Text.Trim(), out var v)) v = min;
-        // Math.Clamp 为 netcore 专属，net4x 手写夹取
-        v += delta;
-        if (v < min) v = min; else if (v > max) v = max;
-        box.Text = v.ToString();
+        try
+        {
+            await SaveOrCloseAsync();
+        }
+        catch (Exception ex)
+        {
+            // 保存流程自己会说明失败；这里是流程之外的异常，窗口留着并留痕
+            GuiLocalLog.Error("保存同步任务时出现内部错误：" + ex);
+            if (!_closed && _busy) SetSaving(false);
+        }
     }
 
-    // ============ 确定 / 取消 ============
-
-    private void BtnOk_Click(object sender, RoutedEventArgs e)
+    /// <summary>
+    /// 「保存」：先全量检查（有错显示到字段并聚焦第一个，窗口不关、输入不清），
+    /// 再把任务定义交给调用方（配置向导）或经保存通道写入配置。返回窗口是否已经关闭（已保存，或查看态关闭）。
+    /// </summary>
+    internal async Task<bool> SaveOrCloseAsync()
     {
+        if (_busy || _testing) return false;
         if (_mode == EditorMode.View)
         {
-            DialogResult = true; // 查看态：按钮即「关闭」
-            Close();
+            DialogCloser.CloseDialog(this, true);
+            return true;
+        }
+        if (!await ValidateAllAsync()) return false;
+        var job = BuildResult();
+        if (_shell is null)
+        {
+            // 配置向导：只把定义交给调用方
+            Result = job;
+            DialogCloser.CloseDialog(this, true);
+            return true;
+        }
+        await SaveStandaloneAsync(job);
+        return _closed;
+    }
+
+    /// <summary>保存到配置：以最新的配置为基底，只动这一个任务；服务端拒绝时把原因对应回字段。</summary>
+    private async Task SaveStandaloneAsync(SyncJobDefinition job)
+    {
+        var shell = _shell!;
+        var latest = ConfigStore.TryLoad() ?? shell.Config;
+        if (latest is null)
+        {
+            ShowTopError("本机还没有集群配置：请先运行「配置集群」。");
             return;
         }
-
-        Validate();
-        if (!_formValid) return;
-        Result = BuildResult();
-        DialogResult = true;
-        Close();
-    }
-
-    /// <summary>从当前表单构造 SyncJobDefinition（抽出以供冒烟测试：DialogResult 只能在
-    /// ShowDialog 后设置，测试无法走完整 BtnOk 路径）。修改态合并原 Settings 保留调优键，
-    /// 键名契约见类顶 K* 常量注释。</summary>
-    private SyncJobDefinition BuildResult()
-    {
-        // 修改态在原 Settings 上合并（大小写不敏感字典自动归一旧小写键的拼写）：
-        // 对话框没暴露的引擎调优键（PeerHost/Databases/StripeCount/RetentionHours 等）原样保留，
-        // 对话框管理的键按当前值覆盖
-        var settings = _mode == EditorMode.Modify && _origSettings is not null
-            ? new Dictionary<string, string>(_origSettings, StringComparer.OrdinalIgnoreCase)
-            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        switch (_kind)
+        var index = _mode == EditorMode.Modify ? latest.SyncJobs.FindIndex(j => j.Id == job.Id) : latest.SyncJobs.Count;
+        if (index < 0)
         {
-            case SyncKind.MySql:
-                settings[KHost] = MyHost.Text.Trim();
-                settings[KPort] = MyPort.Text.Trim();
-                settings[KUser] = MyUser.Text.Trim();
-                settings[KPassword] = MyPassword.Password;
-                settings[KRootPassword] = MyRootPassword.Password;
-                settings[KBinDir] = MyBinDir.Text.Trim();
-                break;
-            case SyncKind.SqlServer:
-                settings[KInstance] = SqlInstance.Text.Trim();
-                settings[KDatabase] = SqlDatabase.Text.Trim();
-                if (SqlAuth.SelectedIndex == 1)
-                {
-                    settings[KSaPassword] = SqlPassword.Password;
-                    settings.Remove(KIntegratedSecurity);
-                }
-                else
-                {
-                    settings[KIntegratedSecurity] = "true";
-                    settings.Remove(KSaPassword);
-                }
-                settings["BackupDir"] = SqlBackupDir.Text.Trim();
-                // 1.3.20 及更早 GUI 写过引擎不认识的 authMode/user 键——修改时顺手清掉
-                settings.Remove("authMode");
-                settings.Remove("user");
-                break;
-            case SyncKind.Files:
-                settings["sourceDir"] = FileSource.Text.Trim();
-                settings["targetDir"] = FileTarget.Text.Trim();
-                settings["exclude"] = FileExclude.Text.Trim();
-                // 键名对齐引擎 FileSyncSettings（SettingsEx 大小写不敏感读取；rateLimitMbps 为其原生 camelCase 键）
-                settings["rateLimitMbps"] = FileRate.Text.Trim();
-                settings["ScanIntervalSec"] = FileScanInterval.Text.Trim();
-                settings["verifyChecksum"] = ChkVerifyChecksum.IsChecked == true ? "true" : "false";
-                break;
-            case SyncKind.PostgreSql:
-                settings["host"] = PgHost.Text.Trim();
-                settings["port"] = PgPort.Text.Trim();
-                settings["user"] = PgUser.Text.Trim();
-                settings["password"] = PgPassword.Password;
-                settings["slotName"] = PgSlot.Text.Trim();
-                settings["binDir"] = PgBinDir.Text.Trim();
-                break;
+            ShowTopError("这个任务已经不在配置里（可能在另一台服务器上被删除了）。关闭这个窗口，刷新后再看。");
+            return;
         }
-        // 低峰窗口（策略页）：留空=移除键——引擎侧「无键=不限时间/立即执行」；修改时清空也要删旧键
-        if (TbSyncWindow.Text.Trim().Length > 0) settings["InitialSyncWindow"] = TbSyncWindow.Text.Trim();
-        else settings.Remove("InitialSyncWindow");
+        if (_mode == EditorMode.Modify) latest.SyncJobs[index] = job;
+        else latest.SyncJobs.Add(job);
 
-        var result = new SyncJobDefinition
+        var action = (_mode == EditorMode.Modify ? "修改同步任务「" : "添加同步任务「") + ClusterStatusMapper.JobName(job) + "」";
+        SetSaving(true);
+        FormSaveResult result;
+        try
         {
-            Kind = _kind,
-            Name = TbName.Text.Trim(),
-            Enabled = ChkEnabled.IsChecked == true,
-            WaitForCatchUpOnFailover = ChkWaitCatchUp.IsChecked == true,
-            Settings = settings
-        };
-        if (_editingId is not null) result.Id = _editingId; // 修改保留 Id：调用方按 Id 原位替换
-        return result;
+            result = await FormSaveFlow.SaveAsync(shell.Service, shell.Operations, latest, latest.ConfigRevision, action, this, _lifetime, shell.ShowToast);
+        }
+        finally
+        {
+            if (!_closed) SetSaving(false);
+        }
+        if (_closed) return;
+
+        if (result.Rejected)
+        {
+            var (mapped, unmapped) = FieldPathMapper.MapForJob(result.Errors, index, TaskField.ServerPathMap(job.Kind));
+            ShowErrors(mapped);
+            var extra = unmapped.Select(u => u.Message).ToList();
+            if (extra.Count == 0 && result.Errors.Count == 0 && !string.IsNullOrEmpty(result.Error)) extra.Add(result.Error);
+            ShowTopError(extra.Count == 0 ? null : "配置没有保存：" + string.Join("；", extra));
+            if (mapped.Count > 0) FocusFirst(mapped);
+            return;
+        }
+        if (result.Saved)
+        {
+            DialogCloser.CloseDialog(this, true);
+        }
+        // 超时未确认 / 写不进本机文件：保存流程已经把情况说清楚，窗口留着由用户决定
     }
 
-    private void BtnCancel_Click(object sender, RoutedEventArgs e)
+    private void SetSaving(bool on)
     {
-        DialogResult = false;
-        Close();
+        _busy = on;
+        GeneralPanel.IsEnabled = !on;
+        DataPanel.IsEnabled = !on;
+        BtnOk.Content = on ? "正在保存…" : "保存";
+        BtnOk.IsEnabled = !on && !_testing;
+        BtnCancel.IsEnabled = !on;
+        BusyText.Text = "正在保存配置，请稍候…";
+        BusyText.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        if (on) ShowTopError(null);
+    }
+
+    protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+    {
+        // 保存进行中不能关窗：关了就看不到保存结果，也可能重复提交
+        if (_busy) e.Cancel = true;
+        base.OnClosing(e);
+    }
+
+    private void Cancel()
+    {
+        if (_busy) return;
+        DialogCloser.CloseDialog(this, _mode == EditorMode.View ? true : false);
+    }
+
+    private void BtnCancel_Click(object sender, RoutedEventArgs e) => Cancel();
+
+    /// <summary>Esc 等同取消或关闭；保存进行中不响应。</summary>
+    private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Escape) return;
+        e.Handled = true;
+        Cancel();
     }
 }

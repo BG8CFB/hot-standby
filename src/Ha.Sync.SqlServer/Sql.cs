@@ -100,6 +100,22 @@ public static class Sql
             });
     }
 
+    /// <summary>
+    /// 语句的命令超时（秒）。BACKUP / RESTORE DATABASE 的耗时随库大小线性增长（数百 GB 的库在普通磁盘上一两个小时），
+    /// 1 小时（3600）的常规超时会把大库的备份/还原拦腰打断、下一轮重试同样超时，永远种不完——这类语句放宽到
+    /// 24 小时（86400）：远大于任何正常种子时长，同时仍是有限值——网络栈卡死、语句永不返回时，最终能以超时放手，
+    /// 种子按失败收场、数据库操作互斥量得以释放（配合 WaitDbAbortingSeedAsync 的硬上限，切换不会永久挂起）。
+    /// 其余语句（日志备份/日志重放/状态查询/ALTER）保持 3600 秒。
+    /// </summary>
+    internal static int CommandTimeoutOf(string sql)
+    {
+        var text = sql.TrimStart();
+        return text.StartsWith("BACKUP DATABASE", StringComparison.OrdinalIgnoreCase)
+               || text.StartsWith("RESTORE DATABASE", StringComparison.OrdinalIgnoreCase)
+            ? 86400
+            : 3600;
+    }
+
     private static async Task<T> RunAsync<T>(string target, string connectionString, string sql,
         CancellationToken ct, Func<SqlCommand, Task<T>> execute)
     {
@@ -109,7 +125,7 @@ public static class Sql
             await conn.OpenAsync(ct).ConfigureAwait(false);
             using var cmd = conn.CreateCommand();
             cmd.CommandText = sql;
-            cmd.CommandTimeout = 3600; // BACKUP/RESTORE 大库耗时长；连接超时 5s 只管握手
+            cmd.CommandTimeout = CommandTimeoutOf(sql); // 连接超时 5s 只管握手，与命令超时无关
             return await execute(cmd).ConfigureAwait(false);
         }
         catch (OperationCanceledException)

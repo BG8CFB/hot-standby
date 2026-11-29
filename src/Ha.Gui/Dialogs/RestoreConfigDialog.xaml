@@ -1,47 +1,85 @@
 <Window x:Class="Ha.Gui.Dialogs.RestoreConfigDialog"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="恢复配置" Height="440" Width="560" MinWidth="540"
-        WindowStartupLocation="CenterOwner" ResizeMode="NoResize" ShowInTaskbar="False">
-    <Grid Margin="18">
+        xmlns:ctl="clr-namespace:Ha.Gui.Controls"
+        Title="恢复配置" Width="600" Height="480" MinWidth="520" MinHeight="420"
+        WindowStartupLocation="CenterOwner" ResizeMode="CanResize" ShowInTaskbar="False" SnapsToDevicePixels="True">
+    <!--
+      恢复配置（规格 2/2 §5.3）：选文件 → 摘要 → 危险确认（键入「恢复」）→ 步骤列表（写入配置 → 重启服务 → 等待服务就绪）。
+      写入走服务端的保存通道（带修订号、校验、同步到对端），进行中不能关窗。
+    -->
+    <Window.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/HotHA.Gui;component/Dialogs/DialogResources.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </Window.Resources>
+
+    <Grid Margin="24,20,24,20">
         <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <TextBlock Grid.Row="0" Style="{StaticResource H2}" Text="恢复集群配置" Margin="0,0,0,4"/>
-        <TextBlock Grid.Row="1" Style="{StaticResource TxtMuted}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,12"
-                   Text="从备份文件恢复 cluster.json。恢复后 HotHA 服务将重启使新配置完全生效（端口/心跳参数热加载不覆盖的场景必须重启）。"/>
+        <StackPanel>
+            <TextBlock Text="用备份文件替换当前配置" Style="{StaticResource TextEmphasis}" TextWrapping="Wrap" />
+            <TextBlock Style="{StaticResource TextBody}" Foreground="{StaticResource BrushTextSecondary}" TextWrapping="Wrap" Margin="0,8,0,0"
+                       Text="恢复之后，需要的话会重启 HotHA 服务。备份之后新建或修改的同步任务和设置会回到备份时的样子。" />
+        </StackPanel>
 
-        <TextBlock Grid.Row="2" Text="备份文件" Style="{StaticResource Lbl}"/>
-        <Grid Grid.Row="3" Margin="0,0,0,10">
+        <Grid Grid.Row="1" Margin="0,16,0,0">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="8" />
+                <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
-            <TextBox x:Name="TbPath" Style="{StaticResource TbIn}" TextChanged="TbPath_Changed"/>
-            <Button x:Name="BtnBrowse" Grid.Column="1" Style="{StaticResource BtnOutline}" Content="浏览(B)…" Click="BtnBrowse_Click" Margin="8,0,0,0"/>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+            <TextBlock Text="备份文件" Style="{StaticResource FieldLabel}" />
+            <TextBox x:Name="TbPath" Grid.Row="1" Style="{StaticResource InputBox}" TextChanged="TbPath_TextChanged" />
+            <Button x:Name="BtnBrowse" Grid.Row="1" Grid.Column="2" Style="{StaticResource BtnSecondary}" Content="浏览…" Click="BtnBrowse_Click" />
+            <ctl:ValidationHint x:Name="PathHint" Grid.Row="2" Grid.ColumnSpan="3" Target="{Binding ElementName=TbPath}" />
         </Grid>
 
-        <Border Grid.Row="4" Style="{StaticResource Card}" Padding="12" VerticalAlignment="Top">
-            <TextBlock x:Name="RoSummary" Style="{StaticResource TxtMuted}" FontSize="12" TextWrapping="Wrap"
-                       Text="选择备份文件后显示配置摘要。"/>
+        <Border Grid.Row="2" Style="{StaticResource SummaryCard}" Margin="0,12,0,0">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel>
+                    <TextBlock x:Name="SummaryTitle" Style="{StaticResource TextCaption}" Text="摘要" Margin="0,0,0,6" />
+                    <StackPanel x:Name="SummaryRows" />
+                    <TextBlock x:Name="SummaryNote" Style="{StaticResource FieldHint}" Visibility="Collapsed" />
+                </StackPanel>
+            </ScrollViewer>
         </Border>
 
-        <Grid Grid.Row="5" Margin="0,12,0,0">
+        <Border x:Name="WarnBar" Grid.Row="3" Style="{StaticResource WarnBar}" Margin="0,12,0,0" Visibility="Collapsed">
+            <TextBlock TextWrapping="Wrap" Text="恢复会覆盖当前配置并重启服务，期间约 1 分钟没有保护；另一台服务器在线时可能触发一次切换。" />
+        </Border>
+        <ctl:StepList x:Name="Steps" Grid.Row="3" Margin="0,12,0,0" Visibility="Collapsed" />
+        <Border x:Name="FailBar" Grid.Row="3" Style="{StaticResource ErrorBar}" Margin="0,12,0,0" Visibility="Collapsed">
+            <StackPanel>
+                <TextBlock x:Name="FailText" TextWrapping="Wrap" />
+                <Expander Style="{StaticResource Fold}" Header="详细信息" Margin="0,6,0,0">
+                    <TextBox x:Name="FailDetail" Style="{StaticResource InputBoxMultiline}" IsReadOnly="True" FontFamily="Consolas" FontSize="12" Margin="0,6,0,0" />
+                </Expander>
+            </StackPanel>
+        </Border>
+
+        <Grid Grid.Row="4" Margin="0,16,0,0">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
-            <TextBlock x:Name="HintText" Grid.Column="0" FontSize="12" Foreground="{StaticResource BrushWarn}"
-                       VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,12,0"/>
-            <Button Grid.Column="1" Style="{StaticResource BtnGhost}" Content="取消(C)" Click="BtnCancel_Click" Margin="0,0,8,0"/>
-            <Button x:Name="BtnOk" Grid.Column="2" Style="{StaticResource BtnPrimary}" Content="执行恢复(R)" Click="BtnOk_Click" IsEnabled="False"/>
+            <TextBlock x:Name="BusyText" Grid.Column="0" Style="{StaticResource TextCaption}" VerticalAlignment="Center" Visibility="Collapsed" />
+            <Button x:Name="BtnCancel" Grid.Column="1" Style="{StaticResource BtnGhost}" Content="取消" Margin="0,0,8,0" Click="BtnCancel_Click" />
+            <Button x:Name="BtnOk" Grid.Column="2" Style="{StaticResource BtnPrimary}" Content="恢复…" IsDefault="True" Click="BtnOk_Click" />
         </Grid>
     </Grid>
 </Window>

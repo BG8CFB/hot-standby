@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
@@ -43,17 +44,50 @@ public interface IEnhancedSyncTransfer
 /// <summary>对端 PUT 半成品状态（GetPeerPartStatAsync 产物；Size=已落盘字节数，HeadSha256=前 1MB 哈希）。</summary>
 public sealed record PeerPartStat(long Size, string HeadSha256);
 
+/// <summary>对端以 4xx/5xx 拒收了一次请求（带状态码与应答体摘要）。400=内容校验失败 / 请求体不完整；408=请求体空闲超时。
+/// 派生自 InvalidOperationException：既有调用方的 catch 与失败分类不必区分。</summary>
+public sealed class PeerRejectedException : InvalidOperationException
+{
+    public int StatusCode { get; }
+
+    public PeerRejectedException(int statusCode, string message) : base(message) => StatusCode = statusCode;
+}
+
+/// <summary>
+/// 对端改名原语（能力探测式：底层通道支持时文件同步才走它，不支持时退回「下载到本机再传回对端」）。
+/// 把对端的一个文件改名到另一个路径：同卷原子替换，不经过网络——冲突隔离、完全镜像把对端文件挪进冲突目录都靠它。
+/// </summary>
+public interface IPeerMoveTransfer
+{
+    /// <summary>对端 from 改名为 to（to 已存在则覆盖）。受管根由通道自身申报（ManagedRootTransfer）；
+    /// 对端不支持本原语（旧版本无 /move 端点）或源不存在（404）抛 NotSupportedException——调用方据此退回下载再回传；
+    /// 任一路径穿过重解析点或不在受管根内抛 PeerRejectedException（400）。</summary>
+    Task MoveOnPeerAsync(string remoteFrom, string remoteTo, CancellationToken ct);
+}
+
+/// <summary>对端某目录所在卷的空间。</summary>
+public sealed record PeerDiskSpace(long AvailableBytes, long TotalBytes);
+
+/// <summary>对端磁盘空间查询（能力探测式）：推送前预检对端目标盘，写满目标盘会撕裂镜像一致性。</summary>
+public interface IPeerDiskSpaceTransfer
+{
+    /// <summary>对端目录所在卷的可用 / 总字节数；目录不存在、UNC 共享或卷未就绪时为 null。</summary>
+    Task<PeerDiskSpace?> GetPeerDiskSpaceAsync(string remoteDir, CancellationToken ct);
+}
+
 /// <summary>
 /// 跨节点数据通道：HTTP（HttpListener，轻量无 ASP.NET 依赖）。
 /// 端点（Header X-HotHA-Token 鉴权，Token=集群密钥，安装向导生成，两节点一致）：
 ///   GET    /stat?path=...      → 文件元信息 JSON 或 404
-///   GET    /list?dir=...       → 一层子项 JSON 数组
+///   GET    /list?dir=...       → 一层子项 JSON 数组（条目带 IsReparsePoint；目录不存在回 404）
 ///   GET    /file?path=...      → 文件字节流
 ///   GET    /hash?path=...      → 文件 SHA256（分块流式计算，verifyChecksum 比对用）
-///   PUT    /file?path=...      → 请求体写入（1MB 分块流式落盘临时文件+替换，原子；
-///                                X-HotHA-MTime=源 mtime ticks 则落盘后保留；Content-SHA256 校验失败删半成品+400）
+///   PUT    /file?path=...      → 请求体写入（1MB 分块流式落盘临时文件+替换，原子；X-HotHA-MTime=源 mtime ticks 则落盘后保留；
+///                                Content-SHA256 校验失败保留半成品+400；请求体空闲超时保留半成品+408）
 ///   DELETE /file?path=...[&amp;recurse=1&amp;root=受管根] → 文件删除（同名半成品一并清理）；目录需 recurse=1 且目标严格位于 root 内才递归删
 ///   POST   /mkdir?dir=...
+///   POST   /move?from=...&path=...&root=受管根 → 对端改名（同卷原子替换；源与目标须严格位于受管根内，源不存在 404）
+///   GET    /disk?dir=...             → 对端该目录所在卷的 {availableBytes,totalBytes}（目录不存在 404；UNC 时两者为 null）
 ///   POST   /peer/takeover      → 集群命令：本节点立即升主（手动倒换协调用）
 ///   POST   /peer/demote        → 集群命令：本节点降级（对端协调倒换用）
 ///   POST   /peer/switchover    → 计划内切换（对端发起）：本节点静默、排空并让出主角色，到达不可逆点即应答
@@ -61,6 +95,8 @@ public sealed record PeerPartStat(long Size, string HeadSha256);
 ///   POST   /config-sync        → 配置同步（P1#8：任务定义跨节点；修订号大者胜，防回环防回滚）
 ///   POST   /pair               → 向导配对（免集群 Token：一次性配对码鉴权，见 onPair）
 /// 请求体上限：/pair 64KB、/config-sync 1MB（超限 413）——/pair 免鉴权，不限长即未认证的内存耗尽。
+/// 请求体空闲超时（<see cref="RequestIdleTimeout"/>，R3N-02）：客户端在请求体中途消失（半开连接，不发 FIN）时读请求体会永久阻塞，
+/// 这次处理与其持有的 .hotha.tmp（独占打开）一直被占住；读请求体这么久没有新字节到达即以 408 结束，PUT 的半成品保留供续传。
 /// 查询参数约定：path / dir / root 在查询串里只做一次百分号解码（见 QueryParam），业务层不得再解码。
 /// </summary>
 public sealed class TransferServer : IAsyncDisposable
@@ -75,6 +111,10 @@ public sealed class TransferServer : IAsyncDisposable
 
     /// <summary>计划内切换请求方可申报的排空预算上限（10 分钟）：预算由请求方给出，但停服多久由本机把关。</summary>
     public const int MaxSwitchoverBudgetMs = 600_000;
+
+    /// <summary>读请求体的空闲超时：这么久没有收到任何字节即判客户端失联。须大于限速推送下相邻两块之间的最大间隔
+    /// （1Mbps、1MB 块、4 路并发共用令牌桶时约 35 秒），并小于 http.sys 自身的请求体超时（默认 120 秒）——让本机的 408 与中文原因先于内核的断连到达客户端。</summary>
+    public TimeSpan RequestIdleTimeout { get; set; } = TimeSpan.FromSeconds(60);
 
     private HttpListener _listener = new();
     private readonly Func<string> _token;
@@ -273,13 +313,14 @@ public sealed class TransferServer : IAsyncDisposable
                     {
                         var fi = new FileInfo(path);
                         // 键名对齐 RemoteFileInfo 契约（FullPath/Size）——客户端按属性名绑定，
-                        // 旧键 FullName/Length 绑不上导致真实 HTTP 路径 FullPath=null、Size=0（审计 C4/C14 实测缺陷）
-                        await WriteJsonAsync(ctx, new { FullPath = fi.FullName, IsDirectory = false, Size = fi.Length, fi.LastWriteTimeUtc });
+                        // 旧键 FullName/Length 绑不上导致真实 HTTP 路径 FullPath=null、Size=0（审计 C4/C14 实测缺陷）。
+                        // FullPath 回报磁盘上的真实大小写（见 TrueCasedLeafName）：客户端据此识别「仅大小写不同的改名」
+                        await WriteJsonAsync(ctx, new { FullPath = TrueCasedLeafName(fi.FullName), IsDirectory = false, Size = fi.Length, fi.LastWriteTimeUtc });
                     }
                     else if (Directory.Exists(path))
                     {
                         var di = new DirectoryInfo(path);
-                        await WriteJsonAsync(ctx, new { FullPath = di.FullName, IsDirectory = true, Size = 0L, di.LastWriteTimeUtc });
+                        await WriteJsonAsync(ctx, new { FullPath = TrueCasedLeafName(di.FullName), IsDirectory = true, Size = 0L, di.LastWriteTimeUtc });
                     }
                     else { ctx.Response.StatusCode = 404; ctx.Response.Close(); }
                     break;
@@ -294,12 +335,16 @@ public sealed class TransferServer : IAsyncDisposable
                     var items = new List<object>();
                     foreach (var fi in new DirectoryInfo(dir).EnumerateFileSystemInfos())
                     {
+                        // IsReparsePoint：目录联接 / 符号链接 / 云占位符。客户端必须据此不展开它——对穿过重解析点的
+                        // 路径本服务一律回 400（见 RejectReparseAsync），客户端若不知道这是个联接就会把它当成
+                        // 「列不出来的子目录」，对端清单恒不完整（备侧对账恒 Error、偏差校验恒阻断、删除传播恒暂停）
                         items.Add(new
                         {
                             FullPath = fi.FullName,
                             IsDirectory = fi is DirectoryInfo,
                             Size = fi is FileInfo f ? f.Length : 0L,
-                            fi.LastWriteTimeUtc
+                            fi.LastWriteTimeUtc,
+                            IsReparsePoint = (fi.Attributes & FileAttributes.ReparsePoint) != 0
                         });
                     }
                     await WriteJsonAsync(ctx, items);
@@ -346,7 +391,8 @@ public sealed class TransferServer : IAsyncDisposable
                     // 断点续传（syncthing .tmp 块复用对标）：resume=<offset> 且 tmp 存在
                     // 且长度精确吻合 → 追加续写；不吻合（残留属另一版本/被外部清理）→ 全量覆盖重写。
                     // 校验语义：Content-SHA256 恒为「完整文件」的哈希——续传时先把 tmp 既有前缀喂入哈希
-                    // 再喂请求体，校验失败保留 tmp（下次续传的资产；孤儿由覆盖式 PUT / 删除传播 / 磁盘守卫收敛）
+                    // 再喂请求体；校验失败保留 tmp（下次续传的资产；孤儿由覆盖式 PUT / 删除传播 / 磁盘守卫收敛），
+                    // 但带续传的请求校验失败时 tmp 的前提已被证伪，删掉（见下方校验分支）
                     var resumeOffset = 0L;
                     long.TryParse(QueryParam(ctx.Request, "resume"), out resumeOffset);
                     var append = resumeOffset > 0;
@@ -355,81 +401,81 @@ public sealed class TransferServer : IAsyncDisposable
                         try { append = new FileInfo(tmp).Length == resumeOffset; }
                         catch { append = false; }
                     }
-                    try
+                    var expectedSha = ctx.Request.Headers["Content-SHA256"];
+                    string? actualSha = null;
+                    long received = 0;
+                    using (var fs = append
+                               ? new FileStream(tmp, FileMode.Append, FileAccess.Write, FileShare.Read)
+                               : File.Create(tmp))
                     {
-                        var expectedSha = ctx.Request.Headers["Content-SHA256"];
-                        string? actualSha = null;
-                        long received = 0;
-                        using (var fs = append
-                                   ? new FileStream(tmp, FileMode.Append, FileAccess.Write, FileShare.Read)
-                                   : File.Create(tmp))
+                        // 1MB 分块流式落盘（内存与文件大小无关）；带校验头时边收边算哈希
+                        var buf = new byte[IoChunkBytes];
+                        using var sha = !string.IsNullOrEmpty(expectedSha)
+                            ? System.Security.Cryptography.SHA256.Create()
+                            : null;
+                        if (sha is not null && append)
                         {
-                            // 1MB 分块流式落盘（内存与文件大小无关）；带校验头时边收边算哈希
-                            var buf = new byte[IoChunkBytes];
-                            using var sha = !string.IsNullOrEmpty(expectedSha)
-                                ? System.Security.Cryptography.SHA256.Create()
-                                : null;
-                            if (sha is not null && append)
-                            {
-                                // 续传前缀并入全文件哈希：读一遍本地盘（不占网络），保证校验覆盖完整内容。
-                                // 共享标志双方向显式（FileStream 默认 FileShare.None，两流互斥直接 IOException——
-                                // 2026-10-20 续传测试实测暴露）
-                                using var prefix = new FileStream(tmp, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                                int p;
-                                while ((p = await prefix.ReadAsync(buf, 0, buf.Length, _cts.Token)) > 0)
-                                    sha.TransformBlock(buf, 0, p, null, 0);
-                            }
-                            int n;
-                            while ((n = await ctx.Request.InputStream.ReadAsync(buf, 0, buf.Length, _cts.Token)) > 0)
-                            {
-                                await fs.WriteAsync(buf, 0, n, _cts.Token);
-                                sha?.TransformBlock(buf, 0, n, null, 0);
-                                received += n;
-                            }
-                            if (sha is not null)
-                            {
-                                sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
-                                actualSha = HexCompat.ToHexString(sha.Hash!);
-                            }
+                            // 续传前缀并入全文件哈希：读一遍本地盘（不占网络），保证校验覆盖完整内容。
+                            // 共享标志双方向显式（FileStream 默认 FileShare.None，两流互斥直接 IOException——
+                            // 2026-10-20 续传测试实测暴露）
+                            using var prefix = new FileStream(tmp, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                            int p;
+                            while ((p = await prefix.ReadAsync(buf, 0, buf.Length, _cts.Token)) > 0)
+                                sha.TransformBlock(buf, 0, p, null, 0);
                         }
-                        // 截断防护（断点续传引入后从弱点升格为必修）：实收字节必须与 Content-Length
-                        // 声明精确一致——声明 10MB 实收 5MB 的截断请求（连接半途 EOF）不得被当
-                        // 完整文件落盘。残缺 tmp 保留（续传资产），返回 400 促客户端重试/续传
-                        if (ctx.Request.ContentLength64 is long declared && received != declared)
+                        int n;
+                        while ((n = await ReadRequestChunkAsync(ctx, buf)) > 0)
                         {
-                            ctx.Response.StatusCode = 400;
-                            ctx.Response.ContentType = "application/json";
-                            var tmsg = System.Text.Encoding.UTF8.GetBytes(
-                                $"{{\"error\":\"请求体不完整（声明 {declared} 字节实收 {received}），半成品已保留供断点续传\"}}");
-                            await StreamCompat.WriteAsync(ctx.Response.OutputStream, tmsg);
-                            ctx.Response.Close();
-                            break;
+                            await fs.WriteAsync(buf, 0, n, _cts.Token);
+                            sha?.TransformBlock(buf, 0, n, null, 0);
+                            received += n;
                         }
-                        if (actualSha is not null && !string.Equals(actualSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+                        if (sha is not null)
                         {
-                            // 内容校验失败：保留半成品（续传资产——下次 PUT 仍可从 tmp 断点续传）+ 400。
-                            // 旧版本文件不受影响（Move 未执行）；失败重试由客户端既有批次机制承担
-                            ctx.Response.StatusCode = 400;
-                            ctx.Response.ContentType = "application/json";
-                            var msg = System.Text.Encoding.UTF8.GetBytes("{\"error\":\"SHA256 校验失败（半成品已保留供断点续传）\"}");
-                            await StreamCompat.WriteAsync(ctx.Response.OutputStream, msg);
-                            ctx.Response.Close();
-                            break;
+                            sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+                            actualSha = HexCompat.ToHexString(sha.Hash!);
                         }
-                        FileCompat.MoveWithOverwrite(tmp, path);
-                        // 保留源 mtime：否则对端落盘时间=写入时刻，与源永不相等 → 服务重启后指纹丢失即整库重推
-                        //（对齐拉取路径 File.SetLastWriteTimeUtc 的既有行为）
-                        var mtimeTicks = ctx.Request.Headers["X-HotHA-MTime"];
-                        if (long.TryParse(mtimeTicks, out var ticks) &&
-                            ticks > DateTime.MinValue.Ticks && ticks <= DateTime.MaxValue.Ticks)
-                            File.SetLastWriteTimeUtc(path, new DateTime(ticks, DateTimeKind.Utc));
-                        await WriteJsonAsync(ctx, new { ok = true });
                     }
-                    catch
+                    // 截断防护（断点续传引入后从弱点升格为必修）：实收字节必须与 Content-Length
+                    // 声明精确一致——声明 10MB 实收 5MB 的截断请求（连接半途 EOF）不得被当
+                    // 完整文件落盘。残缺 tmp 保留（续传资产），返回 400 促客户端重试/续传
+                    if (ctx.Request.ContentLength64 is long declared && received != declared)
                     {
-                        // 半成品保留（续传资产；异常中断恰是续传的目标场景——删了就白传）
-                        throw; // 交外层统一 500
+                        ctx.Response.StatusCode = 400;
+                        ctx.Response.ContentType = "application/json";
+                        var tmsg = System.Text.Encoding.UTF8.GetBytes(
+                            $"{{\"error\":\"请求体不完整（声明 {declared} 字节实收 {received}），半成品已保留供断点续传\"}}");
+                        await StreamCompat.WriteAsync(ctx.Response.OutputStream, tmsg);
+                        ctx.Response.Close();
+                        break;
                     }
+                    if (actualSha is not null && !string.Equals(actualSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+                    {
+                        // 内容校验失败：保留半成品（续传资产——下次 PUT 仍可从 tmp 断点续传）+ 400。
+                        // 旧版本文件不受影响（Move 未执行）；失败重试由客户端既有批次机制承担。
+                        // 例外——带续传的请求校验失败：续传的前提「半成品是本版本的前缀」已被证伪（它只由头 1MB 哈希证明，
+                        // 大文件中段被原地改写而头部不变时会一直吻合），留着它客户端就会每次探测续传、每次校验失败，这个文件
+                        // 永远同步不下来——删掉半成品，下次整传
+                        if (append) TryDeleteFile(tmp);
+                        ctx.Response.StatusCode = 400;
+                        ctx.Response.ContentType = "application/json";
+                        // 文案区分带没带续传：带续传的失败已删 tmp，说「已保留」会误导排障
+                        var msg = System.Text.Encoding.UTF8.GetBytes(append
+                            ? "{\"error\":\"SHA256 校验失败（续传前提已证伪，半成品已删除，下次整传）\"}"
+                            : "{\"error\":\"SHA256 校验失败（半成品已保留供断点续传）\"}");
+                        await StreamCompat.WriteAsync(ctx.Response.OutputStream, msg);
+                        ctx.Response.Close();
+                        break;
+                    }
+                    FileCompat.MoveWithOverwrite(tmp, path);
+                    // 保留源 mtime：否则对端落盘时间=写入时刻，与源永不相等 → 服务重启后指纹丢失即整库重推
+                    //（对齐拉取路径 File.SetLastWriteTimeUtc 的既有行为）
+                    var mtimeTicks = ctx.Request.Headers["X-HotHA-MTime"];
+                    if (long.TryParse(mtimeTicks, out var ticks) &&
+                        ticks > DateTime.MinValue.Ticks && ticks <= DateTime.MaxValue.Ticks)
+                        File.SetLastWriteTimeUtc(path, new DateTime(ticks, DateTimeKind.Utc));
+                    await WriteJsonAsync(ctx, new { ok = true });
+                    // 异常中断（含请求体空闲超时）时半成品随 fs 的释放一起保留：它恰是续传的资产——删了就白传
                     break;
                 }
 
@@ -521,6 +567,55 @@ public sealed class TransferServer : IAsyncDisposable
                     Directory.CreateDirectory(dir);
                     await WriteJsonAsync(ctx, new { ok = true });
                     break;
+
+                case "POST /hotha/move":
+                {
+                    // 对端改名原语：查询串 from=源、path=目标，须申报受管根（root），且两者都严格位于受管根之内。
+                    // 用途：冲突隔离 / 完全镜像把对端文件挪进冲突目录——同卷改名，不经过网络；
+                    // 没有它就只能「下载到本机再传回对端」，大文件双向走一遍网络。
+                    var from = Sanitize(QueryParam(ctx.Request, "from") ?? "");
+                    var rootTrimmed = declaredRoot.TrimEnd('\\');
+                    var rootOk = rootTrimmed.Length > 0;
+                    bool StrictlyUnderRoot(string p) => rootOk && p.Length > rootTrimmed.Length + 1
+                                                                && p.StartsWith(rootTrimmed + "\\", StringComparison.OrdinalIgnoreCase);
+                    if (!rootOk || !StrictlyUnderRoot(from) || !StrictlyUnderRoot(path))
+                    {
+                        ctx.Response.StatusCode = 400;
+                        await WriteJsonAsync(ctx, new { ok = false, error = "拒绝改名：须申报受管根，且源与目标都严格位于受管根之内" });
+                        break;
+                    }
+                    if (await RejectReparseAsync(ctx, from, declaredRoot)) break;  // 源本身也不得是重解析点（目标由 checkLeaf 覆盖）
+                    if (await RejectReparseAsync(ctx, path, declaredRoot)) break;
+                    if (!File.Exists(from)) { ctx.Response.StatusCode = 404; ctx.Response.Close(); break; }
+                    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                    FileCompat.MoveWithOverwrite(from, path); // 同卷原子替换（目标已存在则覆盖）；跨卷由 MoveFileEx 自行回退为复制+删除
+                    await WriteJsonAsync(ctx, new { ok = true });
+                    break;
+                }
+
+                case "GET /hotha/disk":
+                {
+                    // 对端磁盘空间查询：dir（或 path）所在卷的可用 / 总字节数。目录不存在回 404；UNC / 卷未就绪时两个值为 null。
+                    // 用途：推送前预检对端目标盘（写满备机目标盘会撕裂镜像一致性）
+                    var target = string.IsNullOrEmpty(dir) ? path : dir;
+                    if (string.IsNullOrWhiteSpace(target) || !Directory.Exists(target)) { ctx.Response.StatusCode = 404; ctx.Response.Close(); break; }
+                    long? available = null, total = null;
+                    try
+                    {
+                        var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(target))!);
+                        if (drive.IsReady)
+                        {
+                            available = drive.AvailableFreeSpace;
+                            total = drive.TotalSize;
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+                    {
+                        // 取不到（网络共享、未就绪的可移动盘）：按未知回报
+                    }
+                    await WriteJsonAsync(ctx, new { availableBytes = available, totalBytes = total });
+                    break;
+                }
 
                 case "GET /hotha/info":
                     // 双机时间偏差检测材料（对端时钟；Token 鉴权已过）。protocolVersion：本机心跳协议版本——
@@ -618,6 +713,21 @@ public sealed class TransferServer : IAsyncDisposable
                     break;
             }
         }
+        catch (RequestBodyIdleException idle)
+        {
+            // 客户端在请求体中途失联（见 ReadRequestChunkAsync）：408 并关连接——请求体没读完，连接不能复用。
+            // 客户端多半已不在，写不出去是预期的
+            try
+            {
+                ctx.Response.StatusCode = 408;
+                ctx.Response.KeepAlive = false;
+                ctx.Response.ContentType = "application/json";
+                var msg = System.Text.Encoding.UTF8.GetBytes($"{{\"error\":\"{idle.Message}\"}}");
+                ctx.Response.OutputStream.Write(msg, 0, msg.Length);
+            }
+            catch { /* 已写一半或客户端已断：只能放弃 */ }
+            try { ctx.Response.Close(); } catch { /* 已关闭 */ }
+        }
         catch (Exception ex)
         {
             // 排障刚需：把服务端异常写到响应体（客户端 StatusErrorAsync 会带出），并尽力设 500。
@@ -652,12 +762,67 @@ public sealed class TransferServer : IAsyncDisposable
         using var buffer = new MemoryStream();
         var chunk = new byte[64 * 1024];
         int n;
-        while ((n = await ctx.Request.InputStream.ReadAsync(chunk, 0, chunk.Length, _cts.Token)) > 0)
+        while ((n = await ReadRequestChunkAsync(ctx, chunk)) > 0)
         {
             if (buffer.Length + n > maxBytes) return (false, "");
             buffer.Write(chunk, 0, n);
         }
         return (true, Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length));
+    }
+
+    /// <summary>
+    /// 读一段请求体，带空闲超时（RequestIdleTimeout）：这么久没有任何字节到达即判客户端失联——观察被放弃的读取，
+    /// 抛 RequestBodyIdleException（HandleAsync 统一回 408）。只看「有没有新字节」而不看总量：限速推送的请求体
+    /// 一块一块地到，整次传输可以合法地持续数十小时。服务停止按取消结束。
+    /// </summary>
+    private async Task<int> ReadRequestChunkAsync(HttpListenerContext ctx, byte[] buffer)
+    {
+        var ct = _cts.Token;
+        var read = ctx.Request.InputStream.ReadAsync(buffer, 0, buffer.Length, ct);
+        if (RequestIdleTimeout <= TimeSpan.Zero) return await read;
+        // 计时器挂在可立即取消的令牌上、离开时收掉：Task.Delay 的底层定时器与 ct 注册只在到点或取消时释放，
+        // 完成路径不收的话每个 1MB 块都会挂满整个空闲窗口（取消产生的 Canceled 任务不被观察也无害）
+        using var timerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        try
+        {
+            var timer = Task.Delay(RequestIdleTimeout, timerCts.Token);
+            if (await Task.WhenAny(read, timer) == read) return await read;
+            ct.ThrowIfCancellationRequested();
+            if (read.IsCompleted) return await read; // 到点的同时读取恰好返回
+            _ = read.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+            throw new RequestBodyIdleException($"请求体 {RequestIdleTimeout.TotalSeconds:0#} 秒内没有新数据到达（客户端可能在发送中途失联）");
+        }
+        finally
+        {
+            timerCts.Cancel();
+        }
+    }
+
+    /// <summary>客户端在请求体中途失联（见 ReadRequestChunkAsync）。</summary>
+    private sealed class RequestBodyIdleException : IOException
+    {
+        public RequestBodyIdleException(string message) : base(message) { }
+    }
+
+    /// <summary>
+    /// 把路径的最后一段换成磁盘上的真实大小写（CORE2-29）：FileInfo/DirectoryInfo 的 FullName 原样回显
+    /// 请求里的写法，客户端因此永远识别不出「仅大小写不同的改名」，改名分支成了死代码——改名后对端保留旧大小写，
+    /// 直接推送落在同一路径上不会改名。只解析最后一段：客户端的大小写改名判定只比较文件名一段。
+    /// 枚举失败（权限/竞态删除）时原样返回，等价旧行为。
+    /// </summary>
+    private static string TrueCasedLeafName(string path)
+    {
+        var parent = Path.GetDirectoryName(path);
+        var leaf = Path.GetFileName(path);
+        if (string.IsNullOrEmpty(parent) || string.IsNullOrEmpty(leaf)) return path;
+        try
+        {
+            foreach (var e in new DirectoryInfo(parent).EnumerateFileSystemInfos())
+                if (string.Equals(e.Name, leaf, StringComparison.OrdinalIgnoreCase))
+                    return parent.TrimEnd('\\') + "\\" + e.Name;
+        }
+        catch { /* 枚举失败：按请求原样回显 */ }
+        return path;
     }
 
     /// <summary>请求体超限：413 并关闭连接——请求体没读完，连接不能复用；回调不得被触发。</summary>
@@ -717,8 +882,9 @@ public sealed class TransferServer : IAsyncDisposable
     /// </summary>
     private static string? QueryParam(HttpListenerRequest request, string name)
     {
-        var query = request.Url?.Query;
-        if (string.IsNullOrEmpty(query)) return null;
+        // 属性模式判空收窄：net4x 的参考程序集里 string.IsNullOrEmpty 没有 NotNullWhen 注解，
+        // 用它守门后编译器仍认为 query 可空（CS8602）
+        if (request.Url?.Query is not { Length: > 0 } query) return null;
         foreach (var pair in query.TrimStart('?').Split('&'))
         {
             var eq = pair.IndexOf('=');
@@ -763,8 +929,18 @@ public sealed class TransferServer : IAsyncDisposable
 /// <summary>
 /// 传输/对端命令客户端（指向对端节点；多地址支持换路）。
 /// 对端地址含 IPv6 字面量时，请求抛 NotSupportedException（当前版本仅支持 IPv4）。
+/// 对端失联防护（R3N-02）：对端在请求中途崩溃（掉电/蓝屏/内核挂死，不发 FIN/RST）时，本端作为接收方没有数据可重传，
+/// TCP 自身永远不会报错——所以每个请求都必须自己有界：
+///  - 元数据类小请求（stat / partstat / mkdir / DELETE 文件）：单请求硬超时 <see cref="MetadataTimeout"/>；
+///  - 目录列举：<see cref="ListTimeout"/>（百万条目的目录枚举与序列化可达数十秒，放宽）；
+///  - 流式读写（拉取正文、PUT 的请求体与等响应）：<see cref="StreamIdleTimeout"/> 的「无进展」看门狗——
+///    这么久没有推进一个字节才判失联。没有固定总时长：限速推送下大文件+低速率的总时长远超任何固定超时
+///    （100GB@8Mbps≈27h），固定 30min 会误杀合法慢传输；看门狗只看「有没有进展」，每块都过令牌桶的慢推送不算停滞；
+///  - 对端哈希（/hash，服务端整文件计算）与集群命令（对端排空预算可达数分钟）不设硬超时，由 TCP keepalive 与调用方 ct 兜底；
+///  - TCP keepalive 常开（两轨）：对端「消失但不发任何报文」时由协议栈在 keepalive 周期内判死，是所有长请求的最后一道界。
+/// 超时一律抛 TimeoutException；调用方取消仍是 OperationCanceledException。
 /// </summary>
-public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
+public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer, IPeerMoveTransfer, IPeerDiskSpaceTransfer, IDisposable
 {
     /// <summary>
     /// .NET Framework 轨每对端并发连接数的下限。4.x 目标进程的 ServicePoint 默认不限连接数（实测 2147483647），
@@ -773,6 +949,12 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
     /// </summary>
     public const int MinConnectionLimit = 16;
 
+    /// <summary>TCP keepalive：连接空闲这么久（毫秒）后开始探测。</summary>
+    private const int TcpKeepAliveDelayMs = 30_000;
+
+    /// <summary>TCP keepalive：探测无应答时每次重发请求的间隔（毫秒）；系统连续若干次（Windows 默认 5 次）无应答即判连接死亡。</summary>
+    private const int TcpKeepAliveIntervalMs = 10_000;
+
     private readonly string[] _baseUrls; // 多地址：[0]=首选，其余为备选（TransferAddresses）
     private int _activeIdx; // 当前粘住的下标（连接失败轮转，成功即粘住）
     private readonly HttpClient _http;
@@ -780,25 +962,64 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
     /// <summary>多地址换路统计（观测/测试用）：连接层失败后轮转到备选地址的次数。</summary>
     public long AddressRotations;
 
+    /// <summary>元数据类小请求（stat / partstat / mkdir / DELETE 文件）的单请求硬超时。对端进程活着但请求无人应答
+    /// （应答前崩溃、半开连接）时，到点即放弃并抛 TimeoutException；请求本身很小，正常网络下毫秒级返回。</summary>
+    public TimeSpan MetadataTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>目录列举的单请求硬超时。目录条目多时对端要枚举并序列化整个清单（百万条目可达数十秒），比小请求放宽。</summary>
+    public TimeSpan ListTimeout { get; set; } = TimeSpan.FromSeconds(120);
+
+    /// <summary>
+    /// 流式读写的「无进展」看门狗：拉取正文的一次读取、PUT 请求体的一次读出或等响应，这么久没有任何进展即判对端失联。
+    /// 取值须大于限速下相邻两块之间的最大间隔（rateLimitMbps 最小 1Mbps 时 1MB 块约 8 秒，4 路并发共用令牌桶时约 35 秒）。
+    /// </summary>
+    public TimeSpan StreamIdleTimeout { get; set; } = TimeSpan.FromSeconds(120);
+
+    /// <summary>TCP keepalive 是否已对本对端生效（未生效=平台拒绝了设置；观测/测试用）。</summary>
+    public (bool Enabled, TimeSpan Delay, TimeSpan Interval) TcpKeepAliveForTests { get; private set; }
+
+    /// <summary>地址列表里被忽略的 IPv6 字面量（当前版本不支持）：只要还有 IPv4 / 主机名地址可用就照常工作，不让一个备选地址拖垮整个通道。</summary>
+    public IReadOnlyList<string> IgnoredAddresses { get; } = Array.Empty<string>();
+
     public TransferClient(string peerAddress, int port, string token)
         : this(new[] { peerAddress }, port, token) { }
 
     /// <param name="peerAddresses">对端地址列表（首选在前）；单元素行为与旧构造完全一致。</param>
     public TransferClient(IReadOnlyList<string> peerAddresses, int port, string token)
     {
-        _baseUrls = peerAddresses
+        var trimmed = peerAddresses
             .Where(a => !string.IsNullOrWhiteSpace(a))
             .Select(a => a.Trim())
             .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Select(a => $"http://{a}:{port}/hotha")
-            .ToArray();
-        if (_baseUrls.Length == 0) throw new ArgumentException("至少需要一个对端地址", nameof(peerAddresses));
-        var ipv6 = peerAddresses.FirstOrDefault(a => IPAddress.TryParse((a ?? "").Trim(), out var ip) && ip.AddressFamily == AddressFamily.InterNetworkV6);
-        if (ipv6 is not null)
-            _unsupportedReason = $"当前版本不支持 IPv6 对端地址（{ipv6.Trim()}）：心跳、传输与虚拟 IP 仅支持 IPv4，请填写对端的 IPv4 地址";
-        // 超时=无限，取消职责移交调用方 CancellationToken（所有请求都带 ct）：
+            .ToList();
+        var ipv6 = trimmed.Where(a => IPAddress.TryParse(a, out var ip) && ip.AddressFamily == AddressFamily.InterNetworkV6).ToList();
+        IgnoredAddresses = ipv6;
+        _baseUrls = trimmed.Except(ipv6).Select(a => $"http://{a}:{port}/hotha").ToArray();
+        if (_baseUrls.Length == 0)
+        {
+            if (trimmed.Count == 0) throw new ArgumentException("至少需要一个对端地址", nameof(peerAddresses));
+            _unsupportedReason = $"当前版本不支持 IPv6 对端地址（{string.Join("、", ipv6)}）：心跳、传输与虚拟 IP 仅支持 IPv4，请填写对端的 IPv4 地址";
+        }
+        // 超时=无限，取消职责移交调用方 CancellationToken（所有请求都带 ct），单请求的上界由各类超时与看门狗给出：
         // 分块限速推送下，大文件+低速率的总时长远超任何固定超时（100GB@8Mbps≈27h），固定 30min 会误杀合法慢传输
-        _http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+#if NET10_0_OR_GREATER
+        var handler = new SocketsHttpHandler
+        {
+            // 对端是集群内网直连地址：不走系统代理（SYSTEM 账户的代理设置若未把对端 IP 列入例外，请求会被代理截走）
+            UseProxy = false,
+            // Always：有请求在途时也探测。默认策略只在连接空闲时探测，而「对端收下请求后崩溃」恰恰发生在有请求在途的时候
+            KeepAlivePingPolicy = HttpKeepAlivePingPolicy.Always,
+            KeepAlivePingDelay = TimeSpan.FromMilliseconds(TcpKeepAliveDelayMs),
+            KeepAlivePingTimeout = TimeSpan.FromMilliseconds(TcpKeepAliveIntervalMs)
+        };
+        _http = new HttpClient(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
+        TcpKeepAliveForTests = (true, TimeSpan.FromMilliseconds(TcpKeepAliveDelayMs), TimeSpan.FromMilliseconds(TcpKeepAliveIntervalMs));
+#else
+        // 交付轨（net4x）：HttpClientHandler 显式不走系统代理——SYSTEM 账户的 Internet Settings 若配了代理
+        // 且未把对端 IP 列入例外，对端请求会被代理截走并以 4xx/超时返回（R3N-16，与 net10 的 UseProxy=false 同口径）
+        var handler = new HttpClientHandler { UseProxy = false };
+        _http = new HttpClient(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
+#endif
         _http.DefaultRequestHeaders.Add("X-HotHA-Token", token);
 #if !NET10_0_OR_GREATER
         // net10 的 SocketsHttpHandler 默认不限每服务器连接数，无需干预；net4x 走 ServicePoint
@@ -808,21 +1029,27 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
             {
                 var servicePoint = ServicePointManager.FindServicePoint(new Uri(baseUrl));
                 if (servicePoint.ConnectionLimit < MinConnectionLimit) servicePoint.ConnectionLimit = MinConnectionLimit;
+                // keepalive 作用于此后建立的连接：构造时设置，任何请求之前（平台不支持时抛异常，按未生效处理）
+                servicePoint.SetTcpKeepAlive(true, TcpKeepAliveDelayMs, TcpKeepAliveIntervalMs);
+                TcpKeepAliveForTests = (true, TimeSpan.FromMilliseconds(TcpKeepAliveDelayMs), TimeSpan.FromMilliseconds(TcpKeepAliveIntervalMs));
             }
             catch { /* 非法地址 / 主机名无法处理：请求时按原有方式报错，构造阶段不因此失败 */ }
         }
 #endif
     }
 
+    /// <summary>释放 HttpClient（及其连接池）。引擎热重载换对端地址时旧实例应释放；不释放也只等终结器回收，不影响功能。</summary>
+    public void Dispose() => _http.Dispose();
+
     /// <summary>
     /// 多地址换路（复制连接 IP 列表+优先级）：连接层失败（HttpRequestException——
     /// 拒连/不可达/DNS）时轮转到下一地址。retryInline=true（幂等轻量操作 GET/DELETE/POST）轮转后
     /// 立即重试；false（PUT 流式推送——StreamContent 被消费后不可重发）只轮转并抛出，由调用方的
     /// 既有重试机制（批次退避/全量比对）用新地址重发。全地址各试一遍仍失败则抛最后异常。
-    /// TaskCanceledException=调用方取消（无限超时下仅 ct 触发），不换路。
+    /// TaskCanceledException=调用方取消或超时放弃（ct 触发），不换路。
     /// </summary>
     private async Task<HttpResponseMessage> SendAsync(
-        Func<string, Task<HttpResponseMessage>> send, bool retryInline)
+        Func<string, CancellationToken, Task<HttpResponseMessage>> send, bool retryInline, CancellationToken ct)
     {
         if (_unsupportedReason is not null) throw new NotSupportedException(_unsupportedReason);
         for (var attempt = 0; ; attempt++)
@@ -830,7 +1057,7 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
             var i = Volatile.Read(ref _activeIdx);
             try
             {
-                return await send(_baseUrls[i]);
+                return await send(_baseUrls[i], ct);
             }
             catch (HttpRequestException) when (_baseUrls.Length > 1)
             {
@@ -843,16 +1070,16 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
     }
 
     private Task<HttpResponseMessage> GetAsync(string pathAndQuery, CancellationToken ct) =>
-        SendAsync(u => _http.GetAsync(u + pathAndQuery, ct), retryInline: true);
+        SendAsync((u, token) => _http.GetAsync(u + pathAndQuery, token), retryInline: true, ct);
 
     private Task<HttpResponseMessage> GetAsync(string pathAndQuery, HttpCompletionOption completion, CancellationToken ct) =>
-        SendAsync(u => _http.GetAsync(u + pathAndQuery, completion, ct), retryInline: true);
+        SendAsync((u, token) => _http.GetAsync(u + pathAndQuery, completion, token), retryInline: true, ct);
 
     private Task<HttpResponseMessage> DeleteAsync(string pathAndQuery, CancellationToken ct) =>
-        SendAsync(u => _http.DeleteAsync(u + pathAndQuery, ct), retryInline: true);
+        SendAsync((u, token) => _http.DeleteAsync(u + pathAndQuery, token), retryInline: true, ct);
 
     private Task<HttpResponseMessage> PutAsync(string pathAndQuery, System.Net.Http.HttpContent content, CancellationToken ct) =>
-        SendAsync(u => _http.PutAsync(u + pathAndQuery, content, ct), retryInline: false);
+        SendAsync((u, token) => _http.PutAsync(u + pathAndQuery, content, token), retryInline: false, ct);
 
     private static string Q(string s) => Uri.EscapeDataString(s);
 
@@ -861,14 +1088,28 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
 
     /// <summary>受管根（managedRoot）非空时随请求申报（root 查询参数），对端据此启用落盘 / 读取前的重解析点防线。
     /// 文件同步的每次对端访问都应带上——见 ManagedRootTransfer。</summary>
-    private static string RootQuery(string? managedRoot) => string.IsNullOrEmpty(managedRoot) ? "" : "&root=" + Q(managedRoot);
+    private static string RootQuery(string? managedRoot) =>
+        managedRoot is not { Length: > 0 } root ? "" : "&root=" + Q(root);
 
     public async Task<Stream> OpenReadUnderRootAsync(string remotePath, string? managedRoot, CancellationToken ct)
     {
-        var resp = await GetAsync($"/file?path={Q(remotePath)}{RootQuery(managedRoot)}", HttpCompletionOption.ResponseHeadersRead, ct);
-        resp.EnsureSuccessStatusCode();
-        // net4x 无带 ct 重载：取消职责已由发起请求的 GetAsync(ct) 承担，正文流式读取不再重复取消
-        return await resp.Content.ReadAsStreamAsync();
+        // 守卫随返回的流一起存活：正文读取期间的看门狗与取消都经它落实到这次请求（见 IdleWatchStream）
+        var guard = new RequestGuard(ct);
+        try
+        {
+            var resp = await guard.SendAsync(
+                token => GetAsync($"/file?path={Q(remotePath)}{RootQuery(managedRoot)}", HttpCompletionOption.ResponseHeadersRead, token),
+                hardTimeout: null, StreamIdleTimeout, $"GET file {remotePath}");
+            resp.EnsureSuccessStatusCode();
+            // net4x 无带 ct 重载：取消职责已由发起请求的令牌承担（守卫持有它），正文读取的看门狗在 IdleWatchStream
+            var inner = await resp.Content.ReadAsStreamAsync();
+            return new IdleWatchStream(inner, resp, guard, StreamIdleTimeout);
+        }
+        catch
+        {
+            guard.Dispose();
+            throw;
+        }
     }
 
     public Task PushToPeerAsync(string localPath, string remotePath, CancellationToken ct) =>
@@ -918,6 +1159,10 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
         long sendLength = fs.Length - resumeFrom;
         if (resumeFrom > 0)
             fs.Seek(resumeFrom, SeekOrigin.Begin); // 跳过已在对端半成品中的前缀；ChunkGatedStream 包装的正是 fs，起点随 Position 生效
+        // 无进展看门狗：请求体每被读出一块算一次进展（HttpClient 只在写得出 socket 时才来读），此后等响应头也算同一段空闲。
+        // 不设总时长——限速推送每块都要在令牌桶前等待，整次传输可以合法地持续数十小时
+        using var guard = new RequestGuard(ct);
+        body = new ProgressStream(body, guard);
         using var content = new StreamContent(body);
         // 必须显式 Content-Type：HttpListener 对无类型 PUT 体在部分系统返回 400
         content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
@@ -928,12 +1173,13 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
             content.Headers.Add("X-HotHA-MTime", sourceMtimeUtc.Value.Ticks.ToString()); // 对端落盘保留源 mtime
 
         var query = $"/file?path={Q(remotePath)}" + (resumeFrom > 0 ? $"&resume={resumeFrom}" : "") + RootQuery(managedRoot);
-        using var resp = await PutAsync(query, content, ct);
+        using var resp = await guard.SendAsync(
+            token => PutAsync(query, content, token), hardTimeout: null, StreamIdleTimeout, $"PUT {remotePath}");
         if (!resp.IsSuccessStatusCode)
         {
             // net4x 无带 ct 重载；错误正文经 TruncateBody 截断，取消语义丢失可接受
             var respBody = await resp.Content.ReadAsStringAsync();
-            throw new InvalidOperationException($"PUT {resp.StatusCode}: {TruncateBody(respBody)}");
+            throw new PeerRejectedException((int)resp.StatusCode, $"PUT {resp.StatusCode}: {TruncateBody(respBody)}");
         }
     }
 
@@ -942,7 +1188,9 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
 
     public async Task<PeerPartStat?> GetPeerPartStatUnderRootAsync(string remotePath, string? managedRoot, CancellationToken ct)
     {
-        using var resp = await GetAsync($"/partstat?path={Q(remotePath)}{RootQuery(managedRoot)}", ct);
+        using var guard = new RequestGuard(ct);
+        using var resp = await guard.SendAsync(
+            token => GetAsync($"/partstat?path={Q(remotePath)}{RootQuery(managedRoot)}", token), MetadataTimeout, idleTimeout: null, $"GET partstat {remotePath}");
         if (resp.StatusCode == HttpStatusCode.NotFound) return null;
         if (!resp.IsSuccessStatusCode) throw await StatusErrorAsync("GET partstat", resp, ct);
         var body = await resp.Content.ReadFromJsonAsync<PartStatResult>(cancellationToken: ct);
@@ -954,6 +1202,7 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
 
     public async Task<string?> GetPeerSha256UnderRootAsync(string remotePath, string? managedRoot, CancellationToken ct)
     {
+        // 不设硬超时：对端要整文件计算哈希，大文件耗时与大小成正比；对端失联由 TCP keepalive 与调用方 ct 兜底
         using var resp = await GetAsync($"/hash?path={Q(remotePath)}{RootQuery(managedRoot)}", ct);
         if (resp.StatusCode == HttpStatusCode.NotFound) return null;
         if (!resp.IsSuccessStatusCode) throw await StatusErrorAsync("GET hash", resp, ct);
@@ -963,7 +1212,8 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
 
     public async Task DeleteDirOnPeerAsync(string remotePath, string managedRoot, CancellationToken ct)
     {
-        // recurse=1 + root 申报：服务端校验目标严格位于受管根内才执行递归删除（防误删闸门）
+        // recurse=1 + root 申报：服务端校验目标严格位于受管根内才执行递归删除（防误删闸门）。
+        // 不设硬超时：大树递归删除耗时与条目数成正比，中途放弃只会让调用方把一次已在进行的删除记成失败
         using var resp = await DeleteAsync($"/file?path={Q(remotePath)}&recurse=1&root={Q(managedRoot)}", ct);
         if (!resp.IsSuccessStatusCode) throw await StatusErrorAsync("DELETE dir", resp, ct);
     }
@@ -975,7 +1225,9 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
 
     public async Task<Ha.Core.Contracts.RemoteFileInfo?> StatUnderRootAsync(string remotePath, string? managedRoot, CancellationToken ct)
     {
-        using var resp = await GetAsync($"/stat?path={Q(remotePath)}{RootQuery(managedRoot)}", ct);
+        using var guard = new RequestGuard(ct);
+        using var resp = await guard.SendAsync(
+            token => GetAsync($"/stat?path={Q(remotePath)}{RootQuery(managedRoot)}", token), MetadataTimeout, idleTimeout: null, $"GET stat {remotePath}");
         if (resp.StatusCode == HttpStatusCode.NotFound) return null;
         if (!resp.IsSuccessStatusCode) throw await StatusErrorAsync("GET stat", resp, ct);
         return await resp.Content.ReadFromJsonAsync<Ha.Core.Contracts.RemoteFileInfo>(cancellationToken: ct);
@@ -986,7 +1238,9 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
 
     public async Task<List<Ha.Core.Contracts.RemoteFileInfo>> ListUnderRootAsync(string remoteDir, string? managedRoot, CancellationToken ct)
     {
-        using var resp = await GetAsync($"/list?dir={Q(remoteDir)}{RootQuery(managedRoot)}", ct);
+        using var guard = new RequestGuard(ct);
+        using var resp = await guard.SendAsync(
+            token => GetAsync($"/list?dir={Q(remoteDir)}{RootQuery(managedRoot)}", token), ListTimeout, idleTimeout: null, $"GET list {remoteDir}");
         if (!resp.IsSuccessStatusCode) throw await StatusErrorAsync("GET list", resp, ct);
         return await resp.Content.ReadFromJsonAsync<List<Ha.Core.Contracts.RemoteFileInfo>>(cancellationToken: ct)
                ?? new List<Ha.Core.Contracts.RemoteFileInfo>();
@@ -997,7 +1251,9 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
 
     public async Task DeleteUnderRootAsync(string remotePath, string? managedRoot, CancellationToken ct)
     {
-        using var resp = await DeleteAsync($"/file?path={Q(remotePath)}{RootQuery(managedRoot)}", ct);
+        using var guard = new RequestGuard(ct);
+        using var resp = await guard.SendAsync(
+            token => DeleteAsync($"/file?path={Q(remotePath)}{RootQuery(managedRoot)}", token), MetadataTimeout, idleTimeout: null, $"DELETE file {remotePath}");
         if (!resp.IsSuccessStatusCode) throw await StatusErrorAsync("DELETE file", resp, ct);
     }
 
@@ -1006,19 +1262,57 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
 
     public async Task MkdirUnderRootAsync(string remoteDir, string? managedRoot, CancellationToken ct)
     {
-        using var resp = await PostAsync($"/mkdir?dir={Q(remoteDir)}{RootQuery(managedRoot)}", ct);
+        using var guard = new RequestGuard(ct);
+        using var resp = await guard.SendAsync(
+            token => PostAsync($"/mkdir?dir={Q(remoteDir)}{RootQuery(managedRoot)}", token), MetadataTimeout, idleTimeout: null, $"POST mkdir {remoteDir}");
         if (!resp.IsSuccessStatusCode) throw await StatusErrorAsync("POST mkdir", resp, ct);
     }
 
     private Task<HttpResponseMessage> PostAsync(string pathAndQuery, CancellationToken ct) =>
-        SendAsync(u => _http.PostAsync(u + pathAndQuery, content: null, ct), retryInline: true);
+        SendAsync((u, token) => _http.PostAsync(u + pathAndQuery, content: null, token), retryInline: true, ct);
+
+    public Task MoveOnPeerAsync(string remoteFrom, string remoteTo, CancellationToken ct) =>
+        MoveUnderRootAsync(remoteFrom, remoteTo, managedRoot: null, ct);
+
+    /// <summary>同 <see cref="MoveOnPeerAsync"/>，并随请求申报受管根（服务端要求改名的源与目标都在受管根内）。</summary>
+    public async Task MoveUnderRootAsync(string remoteFrom, string remoteTo, string? managedRoot, CancellationToken ct)
+    {
+        using var guard = new RequestGuard(ct);
+        using var resp = await guard.SendAsync(
+            token => PostAsync($"/move?from={Q(remoteFrom)}&path={Q(remoteTo)}{RootQuery(managedRoot)}", token),
+            MetadataTimeout, idleTimeout: null, $"POST move {remoteFrom}");
+        // 404 统一按「对端不支持本原语」降级（对齐 GET /disk 的口径）：旧版本对端没有 /move 端点，或源文件已不在。
+        // 两种情况都抛 NotSupportedException 让调用方退回「下载到本机再传回」——源不在时下载同样 404 失败，
+        // 语义不劣化；照 4xx/5xx 抛 InvalidOperationException 的话，升级窗口内调用方的降级 catch 永远接不住
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+            throw new NotSupportedException("对端不支持改名原语（HotHA 版本过旧或源文件不存在）");
+        if (!resp.IsSuccessStatusCode) throw await StatusErrorAsync("POST move", resp, ct);
+    }
+
+    public Task<PeerDiskSpace?> GetPeerDiskSpaceAsync(string remoteDir, CancellationToken ct) =>
+        GetPeerDiskSpaceUnderRootAsync(remoteDir, managedRoot: null, ct);
+
+    /// <summary>同 <see cref="GetPeerDiskSpaceAsync"/>，并随请求申报受管根。</summary>
+    public async Task<PeerDiskSpace?> GetPeerDiskSpaceUnderRootAsync(string remoteDir, string? managedRoot, CancellationToken ct)
+    {
+        using var guard = new RequestGuard(ct);
+        using var resp = await guard.SendAsync(
+            token => GetAsync($"/disk?dir={Q(remoteDir)}{RootQuery(managedRoot)}", token), MetadataTimeout, idleTimeout: null, $"GET disk {remoteDir}");
+        if (resp.StatusCode == HttpStatusCode.NotFound) return null; // 目录不存在，或对端版本过旧没有本端点
+        if (!resp.IsSuccessStatusCode) throw await StatusErrorAsync("GET disk", resp, ct);
+        var body = await resp.Content.ReadFromJsonAsync<DiskSpaceResult>(cancellationToken: ct);
+        return body is null || body.AvailableBytes is null || body.TotalBytes is null
+            ? null
+            : new PeerDiskSpace(body.AvailableBytes.Value, body.TotalBytes.Value);
+    }
 
     /// <summary>统一状态码异常（带端点名与响应体，实测排障刚需）。</summary>
     private static async Task<Exception> StatusErrorAsync(string op, HttpResponseMessage resp, CancellationToken ct)
     {
-        // net4x 无带 ct 重载；错误正文经 TruncateBody 截断，取消语义丢失可接受
+        // net4x 无带 ct 重载；错误正文经 TruncateBody 截断，取消语义丢失可接受。
+        // 带上数字状态码：日志检索与脚本匹配按 "400"/"404"/"500" 比 HttpStatusCode 枚举名直接
         var body = await resp.Content.ReadAsStringAsync();
-        return new InvalidOperationException($"{op} {resp.StatusCode}: {TruncateBody(body)}");
+        return new InvalidOperationException($"{op} {(int)resp.StatusCode} {resp.StatusCode}: {TruncateBody(body)}");
     }
 
     /// <summary>
@@ -1126,7 +1420,7 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
     {
         using var content = new System.Net.Http.StringContent(
             System.Text.Json.JsonSerializer.Serialize(new { sessionId, budgetMs }), System.Text.Encoding.UTF8, "application/json");
-        using var resp = await SendAsync(u => _http.PostAsync(u + "/peer/switchover", content, ct), retryInline: false);
+        using var resp = await SendAsync((u, token) => _http.PostAsync(u + "/peer/switchover", content, token), retryInline: false, ct);
         if (resp.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.NotImplemented)
             return await PeerDemoteAsync(ct).ConfigureAwait(false); // 旧版本对端（404），或对端未挂该处理（501）
         if (!resp.IsSuccessStatusCode) return $"对端响应 {(int)resp.StatusCode}";
@@ -1142,7 +1436,7 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
     {
         using var content = new System.Net.Http.StringContent(
             System.Text.Json.JsonSerializer.Serialize(new { sessionId }), System.Text.Encoding.UTF8, "application/json");
-        using var resp = await SendAsync(u => _http.PostAsync(u + "/peer/promote", content, ct), retryInline: false);
+        using var resp = await SendAsync((u, token) => _http.PostAsync(u + "/peer/promote", content, token), retryInline: false, ct);
         if (resp.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.NotImplemented)
             return await PeerTakeoverAsync(ct).ConfigureAwait(false); // 旧版本对端（404），或对端未挂该处理（501）
         if (!resp.IsSuccessStatusCode) return $"对端响应 {(int)resp.StatusCode}";
@@ -1152,6 +1446,8 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
 
     /// <summary>配置同步推送（P1#8）：POST 完整配置 JSON 到对端。返回 null=连接层失败（对端离线，
     /// 调用方记待重试）；协议应答体反序列化为 ConfigSyncResult（Accepted=false 携带拒因）。
+    /// 对端以 4xx/5xx 应答（如配置超 1MB 的 413、接收方处理异常的 500）也返回 Accepted=false 与状态码——
+    /// 这不是「离线」，周期重推同样的负载永远不会有不同结果，调用方须停止重推并留痕（R3N-10）。
     /// 不内联换路重试（StringContent 一次性）：失败交给调用方的周期重推兜底。</summary>
     public async Task<Ha.Core.Contracts.ConfigSyncResult?> ConfigSyncToPeerAsync(
         Ha.Core.Contracts.ConfigSyncPayload payload, CancellationToken ct)
@@ -1160,8 +1456,17 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
         {
             var json = System.Text.Json.JsonSerializer.Serialize(payload);
             using var content = new System.Net.Http.StringContent(json, System.Text.Encoding.UTF8, "application/json");
-            using var resp = await SendAsync(u => _http.PostAsync(u + "/config-sync", content, ct), retryInline: false);
-            resp.EnsureSuccessStatusCode();
+            using var resp = await SendAsync((u, token) => _http.PostAsync(u + "/config-sync", content, token), retryInline: false, ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                // net4x 无带 ct 重载；错误正文经 TruncateBody 截断
+                var errBody = await resp.Content.ReadAsStringAsync();
+                return new Ha.Core.Contracts.ConfigSyncResult
+                {
+                    Accepted = false,
+                    Reason = $"对端以 HTTP {(int)resp.StatusCode} 拒绝了配置同步：{TruncateBody(errBody)}"
+                };
+            }
             var text = await resp.Content.ReadAsStringAsync();
             return System.Text.Json.JsonSerializer.Deserialize<Ha.Core.Contracts.ConfigSyncResult>(text)
                 ?? new Ha.Core.Contracts.ConfigSyncResult { Accepted = false, Reason = "对端应答不可解析" };
@@ -1177,6 +1482,8 @@ public sealed class TransferClient : ISyncTransfer, IEnhancedSyncTransfer
     private sealed record HashResult(string? Sha256);
 
     private sealed record PartStatResult(long Size, string? HeadSha256);
+
+    private sealed record DiskSpaceResult(long? AvailableBytes, long? TotalBytes);
 }
 
 /// <summary>
@@ -1235,13 +1542,303 @@ internal sealed class ChunkGatedStream : Stream
 
 #if NET10_0_OR_GREATER
     /// <summary>net10 客户端（StreamContent）走 Memory 重载：经数组中转委托给 byte[] 核心，
-    /// 与其共享同一限速逻辑（一次块级拷贝，1MB 块粒度下可忽略）。</summary>
+    /// 与其共享同一限速逻辑（一次块级拷贝，1MB 块粒度下可忽略）。中转数组从共享池租借：
+    /// 这条路径每 1MB 块执行一次，ToArray 会把每块都变成 LOH 分配。</summary>
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
     {
-        var rent = buffer.ToArray();
-        var n = await ReadAsync(rent, 0, rent.Length, cancellationToken);
-        rent.AsSpan(0, n).CopyTo(buffer.Span);
-        return n;
+        var rent = System.Buffers.ArrayPool<byte>.Shared.Rent(buffer.Length);
+        try
+        {
+            var n = await ReadAsync(rent, 0, buffer.Length, cancellationToken);
+            rent.AsSpan(0, n).CopyTo(buffer.Span);
+            return n;
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(rent);
+        }
     }
 #endif
+}
+
+/// <summary>
+/// 一次对端请求的守卫（R3N-02）：把「硬超时 / 无进展看门狗 / 调用方取消」落实到同一条 linked 取消令牌上。
+/// 到点或被取消即取消该令牌——HttpClient 中止在途请求、丢弃这条连接而不是把它还回连接池——并观察被放弃任务的异常，
+/// 迟到的响应直接释放，不泄漏连接。调用方取消仍抛 OperationCanceledException；到点抛 TimeoutException。
+/// </summary>
+internal sealed class RequestGuard : IDisposable
+{
+    private readonly CancellationTokenSource _linked;
+    private readonly CancellationToken _caller;
+    private readonly long _started = Stopwatch.GetTimestamp();
+    private long _lastProgress = Stopwatch.GetTimestamp();
+    private bool _abandoned;
+
+    public RequestGuard(CancellationToken caller)
+    {
+        _caller = caller;
+        _linked = CancellationTokenSource.CreateLinkedTokenSource(caller);
+    }
+
+    /// <summary>这次请求用的取消令牌：调用方取消、超时放弃、流式读取的看门狗到点都经它中止请求。</summary>
+    public CancellationToken Token => _linked.Token;
+
+    /// <summary>记一次进展：无进展看门狗从这一刻重新计时。</summary>
+    public void Progress() => Volatile.Write(ref _lastProgress, Stopwatch.GetTimestamp());
+
+    /// <summary>中止这次请求（流式读取的看门狗到点时由流包装调用）：此后流不可再用。</summary>
+    public void Abort()
+    {
+        _abandoned = true;
+        try { _linked.Cancel(); } catch { /* 已释放 */ }
+    }
+
+    public void Dispose()
+    {
+        // 被放弃的请求仍持有它的令牌：不在它脚下拆走取消源，留给 GC
+        if (!_abandoned) _linked.Dispose();
+    }
+
+    private static TimeSpan Since(long timestamp) =>
+        TimeSpan.FromSeconds((Stopwatch.GetTimestamp() - timestamp) * (1.0 / Stopwatch.Frequency));
+
+    /// <summary>
+    /// 发送并等待响应头。hardTimeout=自守卫创建起算的总时限（元数据类请求）；idleTimeout=距最近一次进展的时限
+    /// （流式读写）；都为 null=只受调用方取消约束（长操作，由 TCP keepalive 兜底）。
+    /// </summary>
+    public async Task<HttpResponseMessage> SendAsync(Func<CancellationToken, Task<HttpResponseMessage>> send,
+        TimeSpan? hardTimeout, TimeSpan? idleTimeout, string op)
+    {
+        var task = send(_linked.Token);
+        // 循环里每轮起的等待计时器在请求结束路径统一收掉：不收的话最后一个要挂满剩余超时窗口才自然到期
+        //（每个元数据请求至少一个；取消产生的 Canceled 任务不被观察也无害）
+        using var timerCts = CancellationTokenSource.CreateLinkedTokenSource(_caller);
+        try
+        {
+            while (true)
+            {
+                var remaining = Remaining(hardTimeout, idleTimeout);
+                if (remaining > TimeSpan.Zero)
+                {
+                    var timer = Task.Delay(remaining, timerCts.Token);
+                    if (await Task.WhenAny(task, timer) == task) break;
+                    if (_caller.IsCancellationRequested)
+                    {
+                        Abandon(task);
+                        throw new OperationCanceledException(_caller);
+                    }
+                    // 计时器到点：回到循环顶按此刻的进展重算（进展可能恰在计时器到点前后发生）
+                    continue;
+                }
+                if (task.IsCompleted) break; // 到点的同时请求恰好完成：按结果处理
+                Abandon(task);
+                var bound = hardTimeout is { } h
+                    ? $"{h.TotalSeconds:0#} 秒内未得到对端应答"
+                    : $"{idleTimeout!.Value.TotalSeconds:0#} 秒内没有任何进展";
+                throw new TimeoutException($"{op} {bound}（对端可能在处理该请求时失联）");
+            }
+            return await task;
+        }
+        finally
+        {
+            timerCts.Cancel();
+        }
+    }
+
+    private TimeSpan Remaining(TimeSpan? hardTimeout, TimeSpan? idleTimeout)
+    {
+        if (hardTimeout is { } h) return h - Since(_started);
+        if (idleTimeout is { } i) return i - Since(Volatile.Read(ref _lastProgress));
+        return Timeout.InfiniteTimeSpan;
+    }
+
+    private void Abandon(Task<HttpResponseMessage> task)
+    {
+        Abort();
+        // 被放弃的请求：迟到的响应直接释放（不还回连接池）；异常被观察，不触发 UnobservedTaskException
+        _ = task.ContinueWith(t =>
+        {
+            if (t.Status != TaskStatus.RanToCompletion)
+            {
+                _ = t.Exception;
+                return;
+            }
+            try { t.Result.Dispose(); } catch { /* 已释放 */ }
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+}
+
+/// <summary>向守卫报告进展的请求体包装（PUT 方向）：每成功读出一块即记一次进展。HttpClient 只在写得出 socket 时才来读请求体，
+/// 所以「读出」等价于「对端在收」。</summary>
+internal sealed class ProgressStream : Stream
+{
+    private readonly Stream _inner;
+    private readonly RequestGuard _guard;
+
+    public ProgressStream(Stream inner, RequestGuard guard)
+    {
+        _inner = inner;
+        _guard = guard;
+    }
+
+    public override bool CanRead => _inner.CanRead;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => _inner.Length;
+    public override long Position
+    {
+        get => _inner.Position;
+        set => throw new NotSupportedException();
+    }
+
+    public override void Flush() { }
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        var n = _inner.Read(buffer, offset, count);
+        if (n > 0) _guard.Progress();
+        return n;
+    }
+
+    public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        var n = await _inner.ReadAsync(buffer, offset, count, cancellationToken);
+        if (n > 0) _guard.Progress();
+        return n;
+    }
+
+#if NET10_0_OR_GREATER
+    /// <summary>net10 的响应流读取走 Memory 重载：经数组中转委托给 byte[] 核心（看门狗逻辑在那里）。
+    /// 中转数组从共享池租借——这条路径每 1MB 块执行一次，ToArray 会把每块都变成 LOH 分配。</summary>
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        var rent = System.Buffers.ArrayPool<byte>.Shared.Rent(buffer.Length);
+        try
+        {
+            var n = await ReadAsync(rent, 0, buffer.Length, cancellationToken);
+            rent.AsSpan(0, n).CopyTo(buffer.Span);
+            return n;
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(rent);
+        }
+    }
+#endif
+}
+
+/// <summary>
+/// 带无进展看门狗的只读响应流（拉取正文方向，R3N-02）：一次读取在 idle 内没有返回即判对端失联——
+/// 中止这次请求（取消令牌）并关闭响应（两轨都保证挂起的读取被打断），流从此不可用，抛 TimeoutException。
+/// 没有固定总时长：每次成功读取都重新起算空闲窗口，限速拉取时两次读取之间的等待发生在调用方（令牌桶）而不在本流内。
+/// </summary>
+internal sealed class IdleWatchStream : Stream
+{
+    private readonly Stream _inner;
+    private readonly HttpResponseMessage _response;
+    private readonly RequestGuard _guard;
+    private readonly TimeSpan _idle;
+    private bool _disposed;
+
+    public IdleWatchStream(Stream inner, HttpResponseMessage response, RequestGuard guard, TimeSpan idle)
+    {
+        _inner = inner;
+        _response = response;
+        _guard = guard;
+        _idle = idle;
+    }
+
+    public override bool CanRead => !_disposed;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position
+    {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+    }
+
+    public override void Flush() { }
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        ThrowIfDisposed();
+        return _inner.Read(buffer, offset, count); // 同步读没有看门狗：调用方一律走 ReadAsync（net10 的响应流本就不支持同步读）
+    }
+
+    /// <summary>看门狗核心逻辑落在本重载：net4x 的 Stream 没有 ReadAsync(Memory) 虚方法可 override。</summary>
+    public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _guard.Token);
+        // 等待计时器挂在可立即取消的令牌上、离开时收掉：完成路径不收的话它要挂满整个空闲窗口
+        // （这条路径每块读取执行一次；取消产生的 Canceled 任务不被观察也无害）
+        using var timerCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Task<int> read;
+        try
+        {
+            read = _inner.ReadAsync(buffer, offset, count, linked.Token);
+            var timer = Task.Delay(_idle, timerCts.Token);
+            if (await Task.WhenAny(read, timer) == read) return await read;
+            if (cancellationToken.IsCancellationRequested)
+            {
+                Observe(read);
+                throw new OperationCanceledException(cancellationToken);
+            }
+            if (read.IsCompleted) return await read; // 到点的同时读取恰好返回
+            _guard.Abort();
+            try { _response.Dispose(); } catch { /* 已释放 */ }
+            Observe(read);
+            throw new TimeoutException($"读取对端响应正文 {_idle.TotalSeconds:0#} 秒内没有任何进展（对端可能在发送中途失联）");
+        }
+        finally
+        {
+            timerCts.Cancel();
+        }
+    }
+
+#if NET10_0_OR_GREATER
+    /// <summary>net10 的响应流读取走 Memory 重载：经数组中转委托给 byte[] 核心（看门狗逻辑在那里）。
+    /// 中转数组从共享池租借——这条路径每 1MB 块执行一次，ToArray 会把每块都变成 LOH 分配。</summary>
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        var rent = System.Buffers.ArrayPool<byte>.Shared.Rent(buffer.Length);
+        try
+        {
+            var n = await ReadAsync(rent, 0, buffer.Length, cancellationToken);
+            rent.AsSpan(0, n).CopyTo(buffer.Span);
+            return n;
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(rent);
+        }
+    }
+#endif
+
+    private static void Observe(Task<int> read) =>
+        _ = read.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+
+    private void ThrowIfDisposed()
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(IdleWatchStream));
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && !_disposed)
+        {
+            _disposed = true;
+            try { _inner.Dispose(); } catch { /* 看门狗已先行关闭 */ }
+            try { _response.Dispose(); } catch { /* 同上 */ }
+            _guard.Dispose();
+        }
+        base.Dispose(disposing);
+    }
 }

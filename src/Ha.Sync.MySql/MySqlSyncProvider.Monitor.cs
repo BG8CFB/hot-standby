@@ -168,23 +168,58 @@ public sealed partial class MySqlSyncProvider
         ReconcileHoldMarker(st, jobId);
         await TryResolveHoldAsync(jobId, s, st, admin, ct);
         await RefreshReplicaStatus(st, admin, ct);
+        // 待裁决期间每拍重申只读：MySQL 重启会丢运行时值，带着本机独有写入的实例不能在这段时间再被写入。
+        // 「等待重种子」不重申：导入种子期间实例会临时解除只读，重申会让导入 1290 失败
+        bool held;
+        lock (_lock) held = st.HoldReason is not null;
+        if (held) await SetStandbyReadOnlyAsync(admin, ct);
     }
+
+    /// <summary>主库「非冻结的只读」自愈尝试的最小间隔：恢复不了（my.ini 里写死只读等）时不该每 2s 发一次语句。</summary>
+    internal static TimeSpan ReadOnlyHealInterval = TimeSpan.FromSeconds(30);
 
     private async Task MonitorPrimaryTickAsync(JobState st, MySqlAdminClient admin, CancellationToken ct)
     {
         var ro = await admin.IsReadOnlyAsync(ct);
+        bool frozen, tryHeal;
         lock (_lock)
         {
             // 计划内切换钩子设的只读是切换流程的一部分，不是故障：如实显示「已冻结、排空中」
-            if (ro && st.SwitchoverFrozen)
+            frozen = st.SwitchoverFrozen;
+            tryHeal = ro && !frozen && DateTime.UtcNow - st.LastReadOnlyHealUtc >= ReadOnlyHealInterval;
+            if (tryHeal) st.LastReadOnlyHealUtc = DateTime.UtcNow;
+        }
+        if (ro && frozen)
+        {
+            lock (_lock)
             {
                 st.Status.State = "Syncing";
                 st.Status.Lag = "计划内切换：本机写入已冻结，等待对端排空";
                 st.Status.LastError = null;
-                return;
             }
+            return;
+        }
+        var roError = "主库处于只读状态";
+        if (tryHeal)
+        {
+            // 主库只读而并非切换冻结，没有人会再解除它：解除冻结时管理连接瞬断只留下一行错误日志、冻结之后服务
+            // 被杀重启前的窗口——业务写入从此全部 1290。按不变量恢复可写（与主角色启动无条件开写同一口径）
+            try
+            {
+                await admin.ExecuteAsync(SqlText.SetReadOnly(false), ct);
+                ro = await admin.IsReadOnlyAsync(ct);
+                if (!ro) EventSink.Warn($"任务 {st.Status.JobId} 主库处于只读状态且并非计划内切换冻结，已恢复可写");
+                else roError = "主库处于只读状态，尝试恢复可写后仍为只读（my.ini 里可能写有 read_only，请手工移除后重启 MySQL）";
+            }
+            catch (MySqlException ex)
+            {
+                roError = $"主库处于只读状态，恢复可写失败: {DescribeMySqlError(ex)}";
+            }
+        }
+        lock (_lock)
+        {
             st.Status.State = ro ? "Error" : "CaughtUp";
-            if (ro) st.Status.LastError = "主库处于只读状态";
+            if (ro) st.Status.LastError = roError;
             else
             {
                 st.Status.Lag = st.SeedNote ?? "主库运行中";

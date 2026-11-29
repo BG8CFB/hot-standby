@@ -84,6 +84,8 @@ public enum PipeFailureKind
     Protocol,
     /// <summary>窗口关闭等自身原因取消了等待；服务端可能仍在执行。</summary>
     Canceled,
+    /// <summary>管道被服务端中途断开（服务刚重启，或请求被判为畸形后静默关闭）：预算还没用完就断了，这次操作的结果未知。</summary>
+    ConnectionLost,
 }
 
 /// <summary>一次失败的管道调用。Error 是给人看的一句话（服务端原因或异常原文），Detail 只进「详细信息」折叠区。</summary>
@@ -141,6 +143,8 @@ public static class PipeMessage
                 return $"{whatHappens}：{failure.Service?.ReasonText ?? "无法连接本机 HotHA 服务"}。{failure.Service?.HowTo ?? "请确认 HotHA 服务正在运行"}。";
             case PipeFailureKind.Protocol:
                 return $"{whatHappens}：HotHA 服务返回了无法识别的数据，可能与管理控制台版本不一致。请确认两者是同一版本。";
+            case PipeFailureKind.ConnectionLost:
+                return $"{whatHappens}：HotHA 服务中断了连接（服务可能刚重启或没有接受这次请求）。请到事件页确认这次操作的结果，再决定是否重试，不要立即重复操作。";
             default:
                 return $"{whatHappens}：控制台已停止等待，操作可能仍在后台进行。请稍后查看状态。";
         }
@@ -243,10 +247,16 @@ public sealed class ControlService : IControlService
     {
         var r = await CallAsync(new ControlRequest { Op = Ops.ConfigGet }, OpBudget.ConfigGet, ct).ConfigureAwait(false);
         if (!r.Ok) return PipeResult<ClusterConfig?>.From(r);
-        var resp = r.Value!;
-        // 服务在线但没有配置文件（未初始化）不是故障：按成功 + null 处理
-        return PipeResult<ClusterConfig?>.Success(resp.Config, resp);
+        return ConfigResultOf(r.Value!);
     }
+
+    /// <summary>
+    /// config.get 的应答 → 结果。服务在线但应答 Ok=false（配置文件损坏、读取被拒绝）不是「没有配置」：
+    /// 一律按失败交给调用方（GUIS-01）——当成成功 + null 会让界面显示「未配置」，用户照提示重跑配置向导，
+    /// 第一次保存就覆盖了原配置。只有服务在线且确实没有配置文件时才是成功 + null。
+    /// </summary>
+    internal static PipeResult<ClusterConfig?> ConfigResultOf(ControlResponse resp) =>
+        resp.Ok ? PipeResult<ClusterConfig?>.Success(resp.Config, resp) : PipeResult<ClusterConfig?>.Rejected(resp);
 
     public async Task<PipeResult<ConfigSaveResultDto?>> SaveConfigAsync(ClusterConfig cfg, long? baseRevision, CancellationToken ct = default)
     {
@@ -382,36 +392,39 @@ public sealed class ControlService : IControlService
 
     public async Task<PipeResult<int>> ProbeTcpAsync(string host, int port, int timeoutMs = 3000, CancellationToken ct = default)
     {
-        // net48 没有 ConnectAsync(host, port, ct) 重载：三轨统一用 WhenAny 硬超时，到点丢弃客户端
-        var connect = ConnectAsync(client: new System.Net.Sockets.TcpClient(), host, port);
+        // 本类的约定是不抛异常：没有可探测的目标直接回「被拒绝」，构造与发起连接都在 try 之内（GUIS-05）
+        var target = (host ?? "").Trim();
+        if (target.Length == 0 || port < 1 || port > 65535)
+            return PipeResult<int>.Fail(new PipeFailure(PipeFailureKind.Rejected, "没有填写要探测的地址或端口", null));
+        var client = new System.Net.Sockets.TcpClient();
         try
         {
-            var done = await Task.WhenAny(connect.Task, Task.Delay(timeoutMs, ct)).ConfigureAwait(false);
-            if (done != connect.Task)
+            // net48 没有 ConnectAsync(host, port, ct) 重载：三轨统一用 WhenAny 硬超时，到点丢弃客户端
+            var connecting = client.ConnectAsync(target, port);
+            var done = await Task.WhenAny(connecting, Task.Delay(timeoutMs, ct)).ConfigureAwait(false);
+            if (done != connecting)
             {
-                connect.Client.Dispose();
                 ct.ThrowIfCancellationRequested();
                 return PipeResult<int>.Fail(new PipeFailure(PipeFailureKind.Timeout,
                     $"等待 {Math.Max(1, (int)Math.Round(timeoutMs / 1000.0))} 秒没有连上", null));
             }
-            await connect.Task.ConfigureAwait(false);
-            connect.Client.Dispose();
+            await connecting.ConfigureAwait(false);
             return PipeResult<int>.Success(0);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            connect.Client.Dispose();
             return PipeResult<int>.Fail(new PipeFailure(PipeFailureKind.Canceled, "已取消", null));
         }
         catch (Exception ex)
         {
-            connect.Client.Dispose();
+            // 连接被拒、主机解析不了、网络不可达：都是「连不上」，原文只进 Detail
             return PipeResult<int>.Fail(new PipeFailure(PipeFailureKind.Unreachable, ex.Message, ex.Message));
         }
+        finally
+        {
+            client.Dispose();   // 到点丢弃的那个客户端也在这里释放
+        }
     }
-
-    private static (Task Task, System.Net.Sockets.TcpClient Client) ConnectAsync(System.Net.Sockets.TcpClient client, string host, int port) =>
-        (client.ConnectAsync(host, port), client);
 
     // ============ 统一入口 ============
 
@@ -419,6 +432,7 @@ public sealed class ControlService : IControlService
     {
         if (ct.IsCancellationRequested)
             return PipeResult<ControlResponse>.Fail(new PipeFailure(PipeFailureKind.Canceled, "已取消", null));
+        var watch = System.Diagnostics.Stopwatch.StartNew();
         try
         {
             var resp = await ControlClient.CallAsync(req, timeoutMs, ct).ConfigureAwait(false);
@@ -436,12 +450,18 @@ public sealed class ControlService : IControlService
         {
             // 超时与连不上都先过 ServiceStateProbe：管道不存在时「等待超时」的真实原因是服务未安装 / 已停止（UX-04）
             var failure = ServiceStateProbe.Classify(ex, timeoutMs);
+            // 管道被服务端中途断开（服务刚重启、请求被判为畸形后静默关闭）：预算还没用完就断了，不是「等待超时」，
+            // 这次操作的结果未知（GUIS-06）。客户端自己的硬超时抛的是 TimeoutException，不会走到这里
+            var brokenPipe = ex is IOException && watch.ElapsedMilliseconds < timeoutMs;
             var kind = failure.Reason switch
             {
                 ServiceDownReason.AccessDenied => PipeFailureKind.AccessDenied,
-                ServiceDownReason.Timeout => PipeFailureKind.Timeout,
+                ServiceDownReason.Timeout => brokenPipe ? PipeFailureKind.ConnectionLost : PipeFailureKind.Timeout,
                 _ => PipeFailureKind.Unreachable,
             };
+            if (kind == PipeFailureKind.ConnectionLost)
+                failure = new ServiceFailure(ServiceDownReason.Unknown, "HotHA 服务中断了连接",
+                    "服务可能刚重启或没有接受这次请求，稍后会自动重新连接", ex.Message);
             return PipeResult<ControlResponse>.Fail(new PipeFailure(kind, ex.Message, ex.Message, failure));
         }
     }

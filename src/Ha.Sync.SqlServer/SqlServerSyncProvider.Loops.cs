@@ -1,6 +1,7 @@
 using Ha.Core.Contracts;
 using Ha.Core.Models;
 using Ha.Core.Support;
+using Ha.Net.Transfer;
 
 namespace Ha.Sync.SqlServer;
 
@@ -125,6 +126,7 @@ public sealed partial class SqlServerSyncProvider
                 }
 
                 HousekeepingPrimary(job, rt, root, taskDir, retention, lagWarnSec);
+                await RetryReseedFlagCleanupAsync(rt, ct).ConfigureAwait(false);
                 if (seeded && SyncLoginsEnabled(job)
                     && DateTime.UtcNow - SnapshotLastLoginSyncUtc(rt) >= LoginSyncInterval(job))
                 {
@@ -219,11 +221,51 @@ public sealed partial class SqlServerSyncProvider
     private void HousekeepingPrimary(SyncJobDefinition job, JobRuntime rt, string root, string taskDir, TimeSpan retention, int lagWarnSec)
     {
         var cursor = SnapshotLastPushed(rt);
-        CleanupTaskDir(taskDir, retention, name => string.CompareOrdinal(name, cursor) <= 0 || !IsProduced(rt, name), seedInFlight: false);
+        CleanupTaskDir(taskDir, retention, name => string.CompareOrdinal(name, cursor) <= 0 || !IsProduced(rt, name),
+            seedInFlight: SnapshotSeedRunning(rt));
         CleanupLegacyDuplicates(root, taskDir, retention);
         CompactJournalIfNeeded(rt, taskDir);
         EmitLagWarnIfNeeded(job, rt, lagWarnSec);
         MonitorBackupSpace(job, rt, taskDir);
+    }
+
+    /// <summary>
+    /// 种子收尾时没能从对端删掉的重新种子标志在这里补删：留着它备侧会一直暂停应用日志（直到标志过期）。
+    /// </summary>
+    private async Task RetryReseedFlagCleanupAsync(JobRuntime rt, CancellationToken ct)
+    {
+        bool pending;
+        lock (_gate) pending = rt.ReseedFlagCleanupPending;
+        var transfer = SyncRuntime.Transfer;
+        if (!pending || transfer is null) return;
+        try
+        {
+            if (await ClearReseedingFlagAsync(transfer, TaskDirOf(rt.Def)).ConfigureAwait(false))
+            {
+                lock (_gate) rt.ReseedFlagCleanupPending = false;
+                return;
+            }
+            // 没清成（对端删除失败在 ClearReseedingFlagAsync 内部转为 false，不抛出）：下一轮再试，失败留痕
+            //（限频 EventEmitInterval）——对端长期不可达时备侧一直报 reseeding，没有这条日志主侧无从知道补删一直在失败
+            WarnReseedFlagCleanupStuck(rt, "");
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // 防御：清标志链路上意料之外的异常同样按「没清成、下一轮再试」处理，留痕后不放大
+            WarnReseedFlagCleanupStuck(rt, SafeMessage(ex));
+        }
+    }
+
+    private void WarnReseedFlagCleanupStuck(JobRuntime rt, string detail)
+    {
+        lock (_gate)
+        {
+            if (DateTime.UtcNow - rt.LastReseedFlagCleanupWarnUtc < EventEmitInterval) return;
+            rt.LastReseedFlagCleanupWarnUtc = DateTime.UtcNow;
+            EventSink.Warn($"任务 [{rt.Def.Name}] 重新种子标志补删失败（每轮循环自动重试）{(detail.Length > 0 ? "：" + detail : "")}。"
+                + "补删成功前对端会一直按重新种子暂停应用日志——请检查对端可达性与任务目录权限");
+        }
     }
 
     private bool IsProduced(JobRuntime rt, string fileName)

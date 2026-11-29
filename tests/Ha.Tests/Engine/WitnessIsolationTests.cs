@@ -105,12 +105,17 @@ public class WitnessIsolationTests : IAsyncLifetime
         cfg.GuardedServices = new List<string> { "HothaNoSuchServiceX" }; // 不存在的服务：验证不崩、有留痕
         var log = new RingEventLog();
         var engine = new ClusterEngine(cfg, log, new NullProviderHost());
-        // 阶段一：全部不可达（对端+见证）
-        engine.PingOverride = _ => Task.FromResult(false);
+        // 阶段零：启动时见证可达（启动单机升主须有仲裁）→ 协商成主；阶段一：全部不可达（对端+见证）
+        var witnessUp = true;
+        engine.PingOverride = ip => Task.FromResult(witnessUp && ip == "127.0.0.2");
         await engine.StartAsync(CancellationToken.None);
         try
         {
-            // 协商窗（无对端单机成主 ~10s）+ 判死宽限 ~12s + 首个见证检查窗 → ~26s 内出现隔离停止
+            var primaryDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(15);
+            while (DateTime.UtcNow < primaryDeadline && engine.Snapshot().MyRole != NodeRole.Primary) await Task.Delay(200);
+            Assert.Equal(NodeRole.Primary, engine.Snapshot().MyRole);
+            witnessUp = false;
+            // 判死宽限 ~12s + 见证连续 3 窗不可达（每窗 2s）→ ~20s 内出现隔离停止
             var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(40);
             var sawIsolation = false;
             while (DateTime.UtcNow < deadline && !sawIsolation)
@@ -125,8 +130,8 @@ public class WitnessIsolationTests : IAsyncLifetime
             Assert.Equal(NodeRole.Primary, engine.Snapshot().MyRole);
 
             // 阶段二：见证恢复（网络回來）→ 自动恢复服务 + 回 Online
-            engine.PingOverride = ip => Task.FromResult(ip == "127.0.0.2");
-            deadline = DateTime.UtcNow + TimeSpan.FromSeconds(20);
+            witnessUp = true;
+            deadline = DateTime.UtcNow + TimeSpan.FromSeconds(25);
             var sawRecover = false;
             while (DateTime.UtcNow < deadline && !sawRecover)
             {
@@ -151,11 +156,14 @@ public class WitnessIsolationTests : IAsyncLifetime
         cfg.Heartbeat.StopAppsWhenIsolated = true;
         var log = new RingEventLog();
         var engine = new ClusterEngine(cfg, log, new NullProviderHost());
-        // 可变探测序列：阶段一全断 → 阶段二闪断（1 窗通 1 窗断循环）→ 阶段三持续通
-        var phase = 1;
+        // 可变探测序列：阶段一全断 → 阶段二闪断（1 窗通 1 窗断循环）→ 阶段三持续通。
+        // 隔离期间主机也探测对端主机（恢复服务须过与接管相同的仲裁），交替计数只针对见证地址
+        var phase = 0;
         var probeCount = 0;
         engine.PingOverride = ip =>
         {
+            if (ip != "127.0.0.2") return Task.FromResult(false); // 对端主机：始终不可达
+            if (phase == 0) return Task.FromResult(true);          // 启动期：见证可达，单机成主
             if (phase == 1) return Task.FromResult(false);
             if (phase == 2) { probeCount++; return Task.FromResult(probeCount % 2 == 1); } // 交替通断
             return Task.FromResult(true);
@@ -163,7 +171,12 @@ public class WitnessIsolationTests : IAsyncLifetime
         await engine.StartAsync(CancellationToken.None);
         try
         {
+            var primaryDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(15);
+            while (DateTime.UtcNow < primaryDeadline && engine.Snapshot().MyRole != NodeRole.Primary) await Task.Delay(200);
+            Assert.Equal(NodeRole.Primary, engine.Snapshot().MyRole);
+
             // 阶段一：进入隔离停止
+            phase = 1;
             var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(40);
             while (DateTime.UtcNow < deadline && !log.Snapshot().Any(e => e.Message.Contains("隔离检测"))) await Task.Delay(300);
             Assert.True(log.Snapshot().Any(e => e.Message.Contains("隔离检测")), "未见隔离停止");
@@ -192,10 +205,15 @@ public class WitnessIsolationTests : IAsyncLifetime
         cfg.Heartbeat.StopAppsWhenIsolated = false;
         var log = new RingEventLog();
         var engine = new ClusterEngine(cfg, log, new NullProviderHost());
-        engine.PingOverride = _ => Task.FromResult(false);
+        var witnessUp = true;
+        engine.PingOverride = ip => Task.FromResult(witnessUp && ip == "127.0.0.2"); // 启动时见证可达：单机成主
         await engine.StartAsync(CancellationToken.None);
         try
         {
+            var primaryDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(15);
+            while (DateTime.UtcNow < primaryDeadline && engine.Snapshot().MyRole != NodeRole.Primary) await Task.Delay(200);
+            Assert.Equal(NodeRole.Primary, engine.Snapshot().MyRole);
+            witnessUp = false;
             // 等过判死+见证确认窗口
             await Task.Delay(TimeSpan.FromSeconds(20));
             Assert.DoesNotContain(log.Snapshot(), e => e.Message.Contains("隔离检测"));

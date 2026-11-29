@@ -77,6 +77,7 @@ public sealed class OperationRunner
 /// 操作记录（规格 2/2 §10「所有写操作完成后在事件页写一条操作记录」）：
 /// 时间 / Windows 用户 / 操作 / 结果。内存环形队列 + 本地文件留痕（跨重启可查），
 /// 文件按行追加 JSON，超过 1 MB 轮转一次。detail 不得写入密码等敏感内容。
+/// 文件 IO（追加、首次读取、轮转改名）全部在线程池上串行执行：界面线程只写内存队列、只读内存快照（GUIS-07）。
 /// </summary>
 public sealed record OperationRecord(DateTime Time, string User, string Action, bool Success, string Detail);
 
@@ -86,13 +87,16 @@ public static class OperationLog
     private const long RotateBytes = 1024 * 1024;
 
     private static readonly object Gate = new();
-    private static readonly Queue<OperationRecord> Queue = new();
+    private static Queue<OperationRecord> Queue = new();
     private static bool _loaded;
+
+    /// <summary>文件操作链：每次追加接在上一次后面，后台单消费者逐个执行。</summary>
+    private static Task _tail = Task.CompletedTask;
 
     /// <summary>事件页订阅：有新记录时刷新。</summary>
     public static event Action? Changed;
 
-    /// <summary>当前 Windows 用户（域\\用户名）。</summary>
+    /// <summary>当前 Windows 用户（域\用户名）。</summary>
     public static string UserName
     {
         get
@@ -110,28 +114,34 @@ public static class OperationLog
 
     /// <summary>
     /// 测试用：把留痕文件指到别的目录并清空内存队列（不让测试写使用者的真实记录、也不读进既有记录）。
-    /// 传 null 恢复默认目录。
+    /// 传 null 恢复默认目录。之前已排队的追加仍写到记录时的那个目录，不会因为换了目录而错投。
     /// </summary>
     internal static void UseDirectory(string? directory)
     {
         lock (Gate)
         {
             _directoryOverride = directory;
-            Queue.Clear();
+            Queue = new Queue<OperationRecord>();
             _loaded = false;
         }
     }
 
-    /// <summary>记录一次写操作的结果。</summary>
+    /// <summary>记录一次写操作的结果：立刻进内存队列（事件页马上可见），文件追加在后台进行。</summary>
     public static void Record(string action, bool success, string detail = "")
     {
         var record = new OperationRecord(DateTime.Now, UserName, action, success, detail ?? "");
         lock (Gate)
         {
-            LoadLocked();
+            // 目录在记录时就定下来：测试场景结束后切回默认目录，排队中的记录不会写到使用者的真实位置
+            var directory = _directoryOverride;
             Queue.Enqueue(record);
-            while (Queue.Count > Capacity) { Queue.Dequeue(); }
-            AppendLocked(record);
+            while (Queue.Count > Capacity) Queue.Dequeue();
+            _tail = Enqueue(_tail, () =>
+            {
+                if (!string.Equals(directory, _directoryOverride, StringComparison.Ordinal)) return;
+                EnsureLoadedLocked();
+                AppendLocked(record);
+            });
         }
         Changed?.Invoke();
     }
@@ -141,35 +151,65 @@ public static class OperationLog
     {
         lock (Gate)
         {
-            LoadLocked();
+            // 还没读过留痕文件（刚启动）：在后台读进来，这一轮先给内存里的
+            if (!_loaded) _tail = Enqueue(_tail, EnsureLoadedLocked);
             return Queue.ToList();
         }
     }
 
-    private static void LoadLocked()
+    /// <summary>等排队的文件操作写完（退出前调用，限时）。</summary>
+    public static Task FlushAsync(TimeSpan timeout)
     {
-        if (_loaded) return;
-        _loaded = true;
+        Task tail;
+        lock (Gate) tail = _tail;
+        return Task.WhenAny(tail, Task.Delay(timeout));
+    }
+
+    /// <summary>把一段文件操作接在链尾：等上一次结束后在线程池上执行。</summary>
+    private static Task Enqueue(Task previous, Action work) => Task.Run(async () =>
+    {
+        try { await previous.ConfigureAwait(false); } catch { /* 上一次的失败不挡这一次 */ }
         try
         {
-            if (!File.Exists(LogPath)) return;
-            foreach (var line in File.ReadAllLines(LogPath))
-            {
-                if (line.Length == 0) continue;
-                try
-                {
-                    var r = System.Text.Json.JsonSerializer.Deserialize<OperationRecord>(line);
-                    if (r is null || string.IsNullOrEmpty(r.Action)) continue;
-                    Queue.Enqueue(r);
-                }
-                catch (System.Text.Json.JsonException) { /* 半截行：跳过 */ }
-            }
-            while (Queue.Count > Capacity) { Queue.Dequeue(); }
+            lock (Gate) work();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // 留痕文件读不了不影响使用：从空队列开始
+            // 留痕文件写不了 / 读不了：内存记录仍在，事件页照常显示
         }
+    });
+
+    /// <summary>第一次用到留痕文件时把它读进来（只做一次）：文件里的旧记录排在内存里新记录的前面。</summary>
+    private static void EnsureLoadedLocked()
+    {
+        if (_loaded) return;
+        _loaded = true;
+        var fromFile = new List<OperationRecord>();
+        try
+        {
+            if (File.Exists(LogPath))
+            {
+                foreach (var line in File.ReadAllLines(LogPath))
+                {
+                    if (line.Length == 0) continue;
+                    try
+                    {
+                        var r = System.Text.Json.JsonSerializer.Deserialize<OperationRecord>(line);
+                        if (r is not null && !string.IsNullOrEmpty(r.Action)) fromFile.Add(r);
+                    }
+                    catch (System.Text.Json.JsonException) { /* 半截行：跳过 */ }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 留痕文件读不了不影响使用：从内存里已有的记录开始
+        }
+        if (fromFile.Count == 0) return;
+        var merged = new Queue<OperationRecord>(fromFile);
+        foreach (var record in Queue) merged.Enqueue(record);
+        while (merged.Count > Capacity) merged.Dequeue();   // 超出上限时丢最旧的
+        Queue = merged;
     }
 
     private static void AppendLocked(OperationRecord record)

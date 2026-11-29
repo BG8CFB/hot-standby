@@ -46,6 +46,7 @@ public static class ConfigValidator
         cfg.Vip.FailoverAdapterName = NormalizeNullable(cfg.Vip.FailoverAdapterName);
         cfg.Failback ??= new FailbackConfig();
         cfg.Failback.Policy = string.IsNullOrWhiteSpace(cfg.Failback.Policy) ? "Manual" : cfg.Failback.Policy.Trim();
+        cfg.Switchover ??= new SwitchoverConfig();
         cfg.AppMonitor ??= new AppMonitorConfig();
         cfg.GuardedServices = NormalizeList(cfg.GuardedServices);
         cfg.TransferAddresses = NormalizeList(cfg.TransferAddresses);
@@ -94,6 +95,9 @@ public static class ConfigValidator
             Fail($"见证探活方式须为 Icmp 或 Tcp（当前 '{cfg.Heartbeat.WitnessProbeMode}'）");
         if (cfg.Heartbeat.MaxReplicaLagSec is < 0 or > 86400)
             Fail($"接管数据新鲜度门控秒数须在 0~86400，0=关闭（当前 {cfg.Heartbeat.MaxReplicaLagSec}）");
+        // 见证确认次数 ≤0 会让「见证连续可达满 N 窗」的判定恒真：见证不可达也放行接管。行规 1~60 窗
+        if (cfg.Heartbeat.WitnessConfirmCount is < 1 or > 60)
+            Fail($"见证确认次数须在 1~60（当前 {cfg.Heartbeat.WitnessConfirmCount}）");
         CheckHost(cfg.Heartbeat.WitnessAddress, "见证地址（WitnessAddress）", allowEmpty: true, Fail);
         foreach (var witness in cfg.Heartbeat.WitnessAddresses)
             CheckHost(witness, "附加见证地址（WitnessAddresses）", allowEmpty: false, Fail);
@@ -147,6 +151,12 @@ public static class ConfigValidator
         if (cfg.Failback.PeerStableSec < 0) Fail($"自动回切的心跳稳定时长不能为负（当前 {cfg.Failback.PeerStableSec}s）");
         if (cfg.Failback.ResyncGateSec < 0) Fail($"自动回切的追平时长不能为负（当前 {cfg.Failback.ResyncGateSec}s）");
         if (cfg.Failback.DeviationFiles < 0) Fail($"回切偏差文件数阈值不能为负（当前 {cfg.Failback.DeviationFiles}）");
+
+        // 计划内切换的排空预算：预排空 0=跳过；终排空至少 5s（再短等于不容许任何滞后）；上限 30 分钟
+        if (cfg.Switchover.PreDrainBudgetSec is < 0 or > 1800)
+            Fail($"计划内切换预排空预算须在 0~1800 秒，0=跳过预排空（当前 {cfg.Switchover.PreDrainBudgetSec}s）");
+        if (cfg.Switchover.DrainBudgetSec is < 5 or > 1800)
+            Fail($"计划内切换排空预算须在 5~1800 秒（当前 {cfg.Switchover.DrainBudgetSec}s）");
 
         // 系统盘告警阈值：0=禁用，其余须是合法百分比
         if (cfg.DiskWarnPercent is < 0 or > 100)

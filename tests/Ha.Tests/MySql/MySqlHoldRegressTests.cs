@@ -147,6 +147,7 @@ public class MySqlHoldRegressTests : MySqlEnvBase
     public async Task DivergenceHold_StaleSeedPredatingTheDecision_IsDiscardedNotImported()
     {
         // 分叉前推送、本机一直没来得及消费的旧种子：内容比分叉还旧，不能拿它解除待裁决
+        //（待裁决期间到达的种子一律不导入——不按 mtime 判陈旧，反向用例见 MySqlR3RegressTests）
         var (a, _, jobA, _, oldPrimary) = await EnterDivergenceHoldAsync();
         await As(a, async () =>
         {
@@ -161,7 +162,7 @@ public class MySqlHoldRegressTests : MySqlEnvBase
         });
         Assert.Equal(0, _importRuns);
         Assert.False(File.Exists(Path.Combine(a.SeedDir, "seed-hold.sql")));
-        Assert.Contains(Events(), e => e.Level == "WARN" && e.Message.Contains("陈旧数据"));
+        Assert.Contains(Events(), e => e.Level == "WARN" && e.Message.Contains("不导入"));
     }
 
     [Fact]

@@ -74,6 +74,7 @@ public partial class JobsStep : WizardPage
         SyncJobPrefill? prefill = kind == SyncKind.Files ? null : new SyncJobPrefill(kind,
             Host: "127.0.0.1", Port: instance?.Port?.ToString() ?? "", InstanceName: InstanceNameOf(instance));
         var editor = new TaskEditorDialog(prefill, Names()) { Owner = Window.GetWindow(this) };
+        editor.EnableConnectionTest(Host.Service);
         if (editor.ShowDialog() == true && editor.Result is { } job)
         {
             State.Jobs.Add(WizardState.CloneJob(job));
@@ -109,6 +110,7 @@ public partial class JobsStep : WizardPage
     {
         if (Selected is not { } job) return Task.CompletedTask;
         var editor = TaskEditorDialog.ForModify(job, Names());
+        editor.EnableConnectionTest(Host.Service);
         editor.Owner = Window.GetWindow(this);
         if (editor.ShowDialog() != true || editor.Result is not { } edited) return Task.CompletedTask;
         var index = State.Jobs.FindIndex(j => j.Id == edited.Id);

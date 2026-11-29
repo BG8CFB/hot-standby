@@ -23,7 +23,7 @@ $VmB = if ($Track -eq '2025') { 'HA25-B' } else { 'HA12-B' }
 $Pw = ConvertTo-SecureString 'HotHA-Lab#2026' -AsPlainText -Force
 $Cred = New-Object System.Management.Automation.PSCredential('Administrator', $Pw)
 # 两轨统一经 HotHA-Setup 安装（1.3.3 起单包 net48 轨），CLI 路径一致
-$CliPath = 'C:\Program Files\HotHA\Ha.Cli.exe'
+$CliPath = 'C:\Program Files\HotHA\hotha.exe'
 $CfgPath = 'C:\ProgramData\HotHA\cluster.json'
 $DataDir = 'C:\ha-data'
 # DB 布局（hyperv-deploy-db.ps1 落地）：MySQL/PG portable 在 C:\db\，数据在 C:\dbdata\

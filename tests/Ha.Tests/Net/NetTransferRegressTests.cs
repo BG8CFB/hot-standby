@@ -344,6 +344,100 @@ public sealed class NetTransferRegressTests : IAsyncLifetime
         Assert.Contains("IPv6", ex.Message);
     }
 
+    /// <summary>地址列表里混有 IPv6 备选（TransferAddresses）：只忽略 IPv6 字面量，IPv4 首选照常工作（第二轮审核 R3N-06）——
+    /// 此前只要列表里有任何一个 IPv6 地址，整个通道对所有请求（包括走 IPv4 的）都抛「不支持 IPv6」。</summary>
+    [Fact]
+    public async Task R3N06_地址列表含IPv6备选_IPv4首选照常工作()
+    {
+        using var client = new TransferClient(new[] { "127.0.0.1", "fd00::2" }, _port, Token);
+        Assert.Equal(new[] { "fd00::2" }, client.IgnoredAddresses);
+        var remote = Peer("r3n06.txt");
+        await FileCompat.WriteAllBytesAsync(remote, "x"u8.ToArray());
+        var stat = await client.StatOnPeerAsync(remote, CancellationToken.None);
+        Assert.NotNull(stat);
+        Assert.Equal(1, stat!.Size);
+    }
+
+    // ========================= 接收端配合事项 3 / 4：对端改名原语与磁盘空间查询 =========================
+
+    /// <summary>POST /move：申报受管根后在根内同卷改名，目标已存在则覆盖、mtime 保留；不申报受管根一律 400；源不存在 / 旧版本对端（404）统一转 NotSupportedException 供调用方降级。</summary>
+    [Fact]
+    public async Task MOVE_受管根内改名_覆盖已存在目标并保留mtime_未申报受管根拒绝_源不存在404()
+    {
+        var root = Peer("move-root");
+        Directory.CreateDirectory(Path.Combine(root, "conflict"));
+        var src = Path.Combine(root, "a.bin");
+        var dst = Path.Combine(root, "conflict", "a.bin");
+        var mtime = new DateTime(2021, 2, 3, 4, 5, 6, DateTimeKind.Utc);
+        await FileCompat.WriteAllBytesAsync(src, "AAA"u8.ToArray());
+        File.SetLastWriteTimeUtc(src, mtime);
+        await FileCompat.WriteAllBytesAsync(dst, "old"u8.ToArray());
+
+        // 不申报受管根：拒绝（通用文件通道不知道边界，改名必须是受管根内的操作）
+        var bare = await Assert.ThrowsAsync<InvalidOperationException>(() => _client.MoveOnPeerAsync(src, dst, CancellationToken.None));
+        Assert.Contains("400", bare.Message);
+        Assert.True(File.Exists(src));
+
+        var rooted = new ManagedRootTransfer(_client, root);
+        await rooted.MoveOnPeerAsync(src, dst, CancellationToken.None);
+        Assert.False(File.Exists(src));
+        Assert.Equal("AAA"u8.ToArray(), await FileCompat.ReadAllBytesAsync(dst)); // 目标已存在：覆盖
+        Assert.Equal(mtime, File.GetLastWriteTimeUtc(dst));                        // 同卷改名：mtime 保留
+
+        // 源已不在（404）：按「对端不支持本原语」转 NotSupportedException——与旧版本对端（无 /move 端点，
+        // default 分支同样 404）统一口径，调用方（冲突隔离）catch 它退回「下载到本机再传回」，升级窗口内隔离通道不失效
+        var missing = await Assert.ThrowsAsync<NotSupportedException>(
+            () => rooted.MoveOnPeerAsync(src, dst, CancellationToken.None));
+        Assert.Contains("不支持改名原语", missing.Message);
+    }
+
+    /// <summary>GET /disk：回报目录所在卷的可用 / 总字节数；目录不存在返回 null。</summary>
+    [Fact]
+    public async Task DISK_回报目录所在卷的空间_目录不存在为null()
+    {
+        var dir = Peer("disk-probe");
+        Directory.CreateDirectory(dir);
+        var space = await _client.GetPeerDiskSpaceAsync(dir, CancellationToken.None);
+        Assert.NotNull(space);
+        Assert.True(space!.AvailableBytes > 0 && space.TotalBytes >= space.AvailableBytes, $"可用 {space.AvailableBytes} / 总 {space.TotalBytes}");
+
+        Assert.Null(await _client.GetPeerDiskSpaceAsync(Peer("disk-probe\\missing"), CancellationToken.None));
+    }
+
+    /// <summary>对端以 4xx 拒绝配置同步（R3N-10）：不是「离线」——返回携带状态码的拒因（Accepted=false），
+    /// 调用方据此停止对同一负载的周期重推并留痕；只有连接层失败才返回 null（真离线，重推有意义）。
+    /// 用超过 /config-sync 1MB 上限的请求体触发真实 413（须挂上 onConfigSync 回调，否则服务端在限量检查前就回 501）。</summary>
+    [Fact]
+    public async Task R3N10_配置同步被对端413拒绝_返回拒因而不是当作离线()
+    {
+        var l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        l.Start();
+        var port = ((System.Net.IPEndPoint)l.LocalEndpoint).Port;
+        l.Stop();
+        await using var server = new TransferServer(port, Token,
+            onConfigSync: (p, _) => Task.FromResult(new Ha.Core.Contracts.ConfigSyncResult { Accepted = true }));
+        server.Start();
+
+        var payload = new Ha.Core.Contracts.ConfigSyncPayload
+        {
+            Revision = 7,
+            Sender = "node-a",
+            Config = new Ha.Core.Models.ClusterConfig
+            {
+                SyncJobs = new List<Ha.Core.Models.SyncJobDefinition>
+                {
+                    new() { Id = "oversize", Kind = Ha.Core.Models.SyncKind.Files, Settings = new Dictionary<string, string> { ["pad"] = new string('x', 1200 * 1024) } }
+                }
+            }
+        };
+        using var client = new TransferClient("127.0.0.1", port, Token);
+        var result = await client.ConfigSyncToPeerAsync(payload, CancellationToken.None);
+
+        Assert.NotNull(result); // 413 不是离线：不得返回 null 让调用方无限重推
+        Assert.False(result!.Accepted);
+        Assert.Contains("413", result.Reason);
+    }
+
     // ========================= NET-15：监听失败的上下文 =========================
 
     /// <summary>监听前缀被别的监听者占住：最终异常必须带每个前缀组的 HttpListener Win32 错误码与排查提示——

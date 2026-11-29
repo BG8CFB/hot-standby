@@ -60,6 +60,7 @@ public sealed partial class ClusterEngine
             WitnessAddress = cfg.Heartbeat.WitnessAddress,
             WitnessReachable = _obs.WitnessReachable,
             WitnessOkCount = _obs.WitnessOkCount,
+            WitnessFailStreak = _obs.WitnessFailStreak,
             WitnessConfirmCount = cfg.Heartbeat.WitnessConfirmCount,
             PeerProbeDone = _obs.PeerProbeDone,
             PeerHostReachable = _obs.PeerHostReachable,
@@ -69,7 +70,7 @@ public sealed partial class ClusterEngine
             Isolated = _obs.Isolated,
             IsolationRecoveryOkCount = _obs.IsolationRecoveryOkCount,
             ManualOverrideActive = _obs.ManualOverrideActive,
-            InMaintenance = now < _obs.MaintenanceUntilUtc,
+            InMaintenance = DateTime.UtcNow < _obs.MaintenanceUntilUtc, // 维护窗是持久化的墙钟截止时刻，只与墙钟比
             InSession = _obs.InSession,
             Handoff = _obs.Handoff,
             PromoteExemptUntilUtc = _obs.PromoteExemptUntilUtc,
@@ -97,6 +98,7 @@ public sealed partial class ClusterEngine
             ResyncGateSec = cfg.Failback.ResyncGateSec,
             NicErrorDelayMs = cfg.Vip.NicErrorDelayMs,
             HeartbeatIntervalMs = cfg.Heartbeat.IntervalMs,
+            CatchUpBudget = EffectiveCatchUpBudget,
             SelfName = cfg.Self.Name,
             PeerName = cfg.Peer.Name,
             Jobs = jobs,
@@ -112,7 +114,7 @@ public sealed partial class ClusterEngine
             {
                 try
                 {
-                    var now = DateTime.UtcNow;
+                    var now = NowUtc;
                     TickObservation(now);
                     ScheduleProbeRound(now, ct);
                     TryPlan(now);
@@ -168,7 +170,7 @@ public sealed partial class ClusterEngine
             else _obs.BothStandbySinceUtc = DateTime.MinValue;
 
             // 自动回切门控计时：前提成立才累计「对端稳定」与「数据追平保持」时长
-            inMaintenance = now < _obs.MaintenanceUntilUtc;
+            inMaintenance = DateTime.UtcNow < _obs.MaintenanceUntilUtc;
             var gatePreconditions = _role == NodeRole.Standby && _obs.PeerAlive && cfg.Failback.IsAutoEffective(cfg.Vip)
                                     && cfg.PreferPrimary && !_obs.RelinquishActive && _obs.LastPeerRole == NodeRole.Primary
                                     && !inMaintenance && _obs.Handoff is null;
@@ -195,6 +197,18 @@ public sealed partial class ClusterEngine
                 handoffDone = true;
                 _obs.Handoff = null;
             }
+            // 对端发来「正在本会话的 SwitchoverIn 里」的心跳：它还在为升主干活，交接时限自这一包重新起算
+            if (_obs.Handoff is not null && _obs.PeerAlive
+                && RolePlanner.PeerInSession(_obs.LastPeerTransition, TransitionKind.SwitchoverIn, _obs.Handoff.SessionId))
+                _obs.Handoff = _obs.Handoff with { SessionSeenUtc = now };
+            // 等待超过 T2 后的对端会话超限留痕（60s 限频）：正常升主 T2 内应完成，迟迟不落定说明对端升主流程
+            // 异常缓慢或已挂死（豁免到绝对上限后本机会收回）——这一段不能无声
+            if (_obs.Handoff is { } waiting && now - waiting.StartedUtc >= RolePlanner.HandoffWait(EffectiveCatchUpBudget, cfg.Heartbeat.IntervalMs)
+                && now - _lastHandoffLongWaitLogUtc >= TimeSpan.FromSeconds(60))
+            {
+                _lastHandoffLongWaitLogUtc = now;
+                _log.Warn($"对端在升主会话内已 {(int)(now - waiting.StartedUtc).TotalSeconds}s（交接时限 {RolePlanner.HandoffWait(EffectiveCatchUpBudget, cfg.Heartbeat.IntervalMs).TotalSeconds:0}s），等待其完成；超过豁免上限后将收回主角色");
+            }
 
             // 维护到期
             maintenanceExpired = !inMaintenance && _obs.MaintenanceUntilUtc != DateTime.MinValue;
@@ -220,6 +234,9 @@ public sealed partial class ClusterEngine
         }
         _obs.TrackIsolationRecovery(now);
 
+        // 心跳回调里只置了标志的代次对齐：落盘是跨进程互斥的文件写（最长可等一个互斥窗），移到后台单飞——
+        // 留在节拍里会把整个主循环（判死、TryPlan、VIP 事务）卡住。chore 单飞期间新的对齐请求先回到 pending
+        if (Interlocked.Exchange(ref _epochAlignPending, 0) != 0) RunChore("epochalign", DrainEpochAlign);
         if (dead.JustDied)
             _log.Warn($"对端 {cfg.Peer.Name} 心跳丢失 {cfg.Heartbeat.DeadThreshold} 次，判定不可用");
         if (dead.NeverSeenDead)
@@ -228,8 +245,12 @@ public sealed partial class ClusterEngine
             _log.Info($"计划内切换完成：对端 {cfg.Peer.Name} 已升主，本机以备节点运行");
         if (maintenanceExpired)
         {
-            NodeStateStore.SetMaintenance(null);
-            _log.Info("§ 维护模式已到期：自动接管、自动回切与自动让位恢复");
+            // 维护窗清除同样写节点状态文件：不在节拍内同步等互斥
+            RunChore("mntclear", () => Task.Run(() =>
+            {
+                NodeStateStore.SetMaintenance(null);
+                _log.Info("§ 维护模式已到期：自动接管、自动回切与自动让位恢复");
+            }));
         }
         if (relinquishCleared)
             _log.Info($"本机故障已消除并连续健康 {RolePlanner.RelinquishClearAfter.TotalMinutes:0} 分钟，恢复自动回切资格");
@@ -247,11 +268,13 @@ public sealed partial class ClusterEngine
         RunChore("probe", () => ProbeRoundAsync(ct));
     }
 
-    /// <summary>调用判定器：执行器空闲时才把自动决策入队；不接管的原因限频留痕。</summary>
+    /// <summary>调用判定器：执行器空闲时才把自动决策入队；不接管的原因限频留痕。
+    /// 执行器忙时只有安全动作（隔离自停、双主收敛败者降级）才继续——它们可以打断在途的可中断变更；
+    /// 其余决策照旧丢弃，等下一节拍按最新事实重算。</summary>
     private void TryPlan(DateTime now)
     {
         var executor = _executor;
-        if (executor is null || executor.IsBusy) return;
+        if (executor is null) return;
         ObservationView view;
         IReadOnlyList<SyncJobStatus> jobs;
         lock (_stateLock)
@@ -260,6 +283,13 @@ public sealed partial class ClusterEngine
             view = BuildViewLocked(now, jobs);
         }
         if (view.Role == NodeRole.Unknown) return;
+        if (executor.IsBusy)
+        {
+            var safety = RolePlanner.Plan(view with { ExecutorBusy = false });
+            if (safety is null || !RolePlanner.IsSafetyAction(safety)) return;
+            executor.Preempt(ToRequest(safety, view), out _);
+            return;
+        }
         var decision = RolePlanner.Plan(view);
         if (decision is null)
         {
@@ -268,22 +298,27 @@ public sealed partial class ClusterEngine
         }
         // 这里不记「判定」日志：每个变更过程自己的日志都带着原因（成为主 / 备节点、故障切换开始 / 完成、
         // 隔离检测…），而动作早于日志完成之前，一条带原因的前置日志会让人把「刚判定」读成「已执行」
-        if (decision.ReasonKind == FailoverReason.AutoFailback)
+        if (decision.Basis == DecisionBasis.AutoFailback)
         {
-            // 发起即计入防抖：无论成否，30s 内不再发起
+            // 自动回切与手动接管走同一入口：先请求现任主机让出，确认让出后再提交升主。这段含网络请求，
+            // 放后台单飞、不占主循环；发起即计入防抖：无论成否，30s 内不再发起
             lock (_stateLock) _obs.LastFailbackAttemptUtc = now;
+            RunChore("failback", () => CoordinatedTakeoverAsync(decision.Reason, decision.ReasonKind, automatic: true));
+            return;
         }
-        executor.Submit(new TransitionRequest
-        {
-            Kind = decision.Kind,
-            Reason = decision.Reason,
-            ReasonKind = decision.ReasonKind,
-            Basis = decision.Basis,
-            FromRole = view.Role,
-            RelinquishForNic = decision.RelinquishForNic,
-            Automatic = true,
-        }, out _);
+        executor.Submit(ToRequest(decision, view), out _);
     }
+
+    private static TransitionRequest ToRequest(RoleDecision decision, ObservationView view) => new()
+    {
+        Kind = decision.Kind,
+        Reason = decision.Reason,
+        ReasonKind = decision.ReasonKind,
+        Basis = decision.Basis,
+        FromRole = view.Role,
+        RelinquishForNic = decision.RelinquishForNic,
+        Automatic = true,
+    };
 
     /// <summary>
     /// 备机此刻不动作的原因留痕（快照里另有结构化字段）：对端判死而不接管时按原因分别 30s 限频——
@@ -291,6 +326,16 @@ public sealed partial class ClusterEngine
     /// </summary>
     private void LogStandbyHoldReasons(DateTime now, ObservationView view)
     {
+        // 隔离中的主机、对端仍判死、但恢复服务的仲裁不成立：原因必须可见（30s 限频），否则只看到「一直隔离」
+        if (view.Isolated && view.PeerDead && view.IsolationRecoveryOkCount >= RolePlanner.IsolationRecoveryConfirm)
+        {
+            var hold = RolePlanner.EvaluateTakeoverArbitration(view)?.BlockedReason;
+            if (hold is null) return;
+            if (_holdReasonLogs.TryGetValue(hold, out var lastHold) && now - lastHold < TimeSpan.FromSeconds(30)) return;
+            _holdReasonLogs[hold] = now;
+            _log.Warn($"隔离恢复暂缓：对端主机可达性未满足接管仲裁（{hold}）——不回绑虚拟 IP，仲裁成立后自动恢复服务");
+            return;
+        }
         if (view.Role != NodeRole.Standby) return;
         if (view.PeerDead)
         {
@@ -319,6 +364,16 @@ public sealed partial class ClusterEngine
 
     private readonly Dictionary<string, DateTime> _holdReasonLogs = new(StringComparer.Ordinal);
     private DateTime _lastFailbackWaitLogUtc = DateTime.MinValue;
+    private DateTime _lastHandoffLongWaitLogUtc = DateTime.MinValue;
+
+    /// <summary>后台消费代次对齐的落盘请求：chore 单飞与置位之间有竞态窗口（循环刚查完 pending、chore 尚未
+    /// 结束时新请求会被 RunChore 丢弃），靠完成前再查一次 pending 兜底——即便仍漏一次，对齐幂等，
+    /// 对端的下一包心跳会再次触发。</summary>
+    private Task DrainEpochAlign()
+    {
+        while (Interlocked.Exchange(ref _epochAlignPending, 0) != 0) PersistAlignedEpoch();
+        return Task.CompletedTask;
+    }
 
     /// <summary>后台单飞执行一段慢事务：同名事务上一次没结束就不再起第二次，结果只经观测状态影响主循环。</summary>
     private void RunChore(string name, Func<Task> work)
@@ -347,11 +402,23 @@ public sealed partial class ClusterEngine
             relinquisForNic = _obs.RelinquishActive && _obs.RelinquishIsNic;
         }
 
-        if (_executor is { Faulted: true } && !_loopFaultLogged)
+        if (_executor is { Faulted: true })
         {
-            _loopFaultLogged = true;
-            lock (_stateLock) _health = NodeHealth.Degraded;
-            _log.Error("角色变更执行器已退出：本节点不再执行任何升主 / 降备，请重启 HotHA 服务");
+            if (!_loopFaultLogged)
+            {
+                _loopFaultLogged = true;
+                _log.Error("角色变更执行器已退出（线程异常）：本节点一度不再执行任何升主 / 降备——已重建执行器；请检查日志里的执行器异常并反馈");
+            }
+            // 自愈：换一个新的执行器。旧执行器的线程已死，在途变更的结果任务已以失败完成，不会再动引擎。
+            // Degraded 保持到下一次成功的角色变更（与未预期异常同一口径）
+            lock (_stateLock)
+            {
+                _health = NodeHealth.Degraded;
+                _transitionFaulted = true;
+            }
+            _executor = NewExecutor();
+            _loopFaultLogged = false;
+            _log.Warn("角色变更执行器已重建");
         }
 
         // 1) 周期状态日志（每 60s）
@@ -377,6 +444,19 @@ public sealed partial class ClusterEngine
         {
             _lastVipChoreUtc = now;
             RunChore("vip", () => StandbyVipResidualAsync(ct));
+        }
+
+        // 2b) 受控服务没停下来时的周期重试（降备 / 隔离后仍有服务在跑：每 30s 再停一次，直到停妥）
+        bool stopPending, isolated;
+        lock (_stateLock)
+        {
+            stopPending = _servicesStopPending;
+            isolated = _obs.Isolated;
+        }
+        if (stopPending && (role == NodeRole.Standby || isolated) && (now - _lastStopRetryUtc).TotalSeconds >= 30)
+        {
+            _lastStopRetryUtc = now;
+            RunChore("stopretry", () => RetryStopGuardedServicesAsync(ct));
         }
 
         // 3) 活动网卡故障探测（主机每 2s；备机仅在网卡故障让位后每 5s 复查故障是否消除）
@@ -443,6 +523,8 @@ public sealed partial class ClusterEngine
     {
         var vip = _vip;
         if (vip is null) return;
+        // 动作前在锁内复核：角色仍是主、且没有角色变更在途——调度时的角色可能已被一次降备改掉
+        if (!VipChoreMayAct(NodeRole.Primary)) return;
         if (!vip.IsHeld())
         {
             if (now < _nextVipHealAttemptUtc) return;
@@ -452,8 +534,11 @@ public sealed partial class ClusterEngine
                 vip.BroadcastGratuitousArp(_cfg.Vip.GratuitousArpCount > 0 ? _cfg.Vip.GratuitousArpCount : 5);
                 lock (_stateLock)
                 {
-                    _vipHeldCache = true;
-                    _vipBindFailed = false;
+                    if (_role == NodeRole.Primary)
+                    {
+                        _vipHeldCache = true;
+                        _vipBindFailed = false;
+                    }
                 }
                 _log.Warn("VIP 持有期丢失自愈：已重新绑定并广播免费 ARP");
             }
@@ -473,25 +558,56 @@ public sealed partial class ClusterEngine
         }
     }
 
-    /// <summary>备机不该持有 VIP：解绑失败或残留的地址周期重试（与主机侧的自愈对称），每轮复核。</summary>
+    /// <summary>备机不该持有 VIP：解绑失败或残留的地址周期重试（与主机侧的自愈对称），每轮复核。
+    /// 动作前在锁内复核角色与在途变更：备机的残留清理若落在升主绑定之后，会把新主刚绑的 VIP 解掉。</summary>
     private async Task StandbyVipResidualAsync(CancellationToken ct)
     {
         var vip = _vip;
         if (vip is null || !vip.IsHeld()) return;
+        if (!VipChoreMayAct(NodeRole.Standby)) return;
         var err = await vip.UnbindAsync().ConfigureAwait(false);
         if (err is not null) _log.Warn($"备机仍持有 VIP，解绑未成功（30s 后重试）: {err}");
         else _log.Warn("备机发现本机残留 VIP，已解绑");
-        lock (_stateLock) _vipHeldCache = false;
+        lock (_stateLock)
+        {
+            if (_role == NodeRole.Standby) _vipHeldCache = false;
+        }
     }
 
-    /// <summary>活动网卡故障探测结果写回观测：首次发现记起点，防抖窗口内恢复即复位。</summary>
+    /// <summary>VIP 周期事务的动作许可：当前角色与调度时一致、不处于隔离自停态、没有角色变更在途
+    /// （变更自己管它的 VIP）。隔离自停不改角色、却已释放 VIP——主机的丢失自愈若不看隔离态，会在 10s 内把
+    /// 刚为防脑裂释放的 VIP 绑回来。</summary>
+    private bool VipChoreMayAct(NodeRole expectedRole)
+    {
+        lock (_stateLock)
+        {
+            if (_role != expectedRole || _obs.InSession || _obs.Isolated) return false;
+        }
+        return _executor?.IsBusy != true;
+    }
+
+    /// <summary>受控服务没停下来时的周期重试（降备 / 隔离之后）：停妥即清除标记与它写下的 TransitionError，
+    /// 健康评估随之恢复。</summary>
+    private async Task RetryStopGuardedServicesAsync(CancellationToken ct)
+    {
+        List<string> names;
+        lock (_stateLock) names = new List<string>(_servicesStopPendingNames);
+        if (names.Count == 0) return;
+        var err = await StopGuardedServicesAsync(CancellationToken.None, names).ConfigureAwait(false);
+        if (err.Count == 0) ClearServicesStopPending("此前没能停下的受控服务已全部停止");
+        else _log.Error($"受控服务仍未停止（30s 后重试）：{DescribeStopFailures(err)}");
+    }
+
+    /// <summary>活动网卡故障探测结果写回观测：首次发现记起点，防抖窗口内恢复即复位。
+    /// 起点用引擎的单调时钟（NowUtc）：R9 门控读的也是它——墙钟被 NTP 校正或手工拨动时，混用两套时钟会让
+    /// 「已持续多久」瞬间跳变（向后跳 = 无故障的主机立刻让位；向前跳 = 门控在跳变量时间内失明）。</summary>
     private Task NicProbeAsync(bool isPrimary, CancellationToken ct)
     {
         // 主机：注入优先；真实环境下持有 VIP 才看持有网卡的故障（非提权环境绑不上 VIP，无从探测）
         var err = _nicErrorProbeOverride is { } probe ? probe() : isPrimary
             ? (_vipHeldCache ? _vip?.HoldingAdapterError() : null)
             : LocalAdapterError();
-        var now = DateTime.UtcNow;
+        var now = NowUtc;
         bool logRecovered, logFound;
         string? nicError;
         lock (_stateLock)
@@ -682,7 +798,8 @@ public sealed partial class ClusterEngine
         else _log.Warn($"双机时间偏差 {absSeconds:0.0}s（>5s）。建议检查 NTP 同步（w32tm /query /status）");
     }
 
-    /// <summary>周期健康自评估：全部同步任务 Error（存在任务且无一健康）或 VIP 绑定失败 → Degraded；恢复正常 → Online。
+    /// <summary>周期健康自评估：全部同步任务 Error（存在任务且无一健康）、VIP 绑定失败、隔离自停态、受控服务没停下来、
+    /// 上次变更以未预期异常结束、执行器故障——任一成立 → Degraded；全部消除 → Online。
     /// 同时刷新任务状态缓存（回切门控与快照外的判定读它）。</summary>
     private async Task HealthEvalAsync()
     {
@@ -691,10 +808,20 @@ public sealed partial class ClusterEngine
             var jobs = _providerHost.GetAllStatuses();
             var allError = jobs.Count > 0 && jobs.All(j => j.State == "Error");
             NodeHealth newHealth;
+            string cause;
             lock (_stateLock)
             {
                 _jobStatusCache = jobs;
-                newHealth = (_vipBindFailed || allError) ? NodeHealth.Degraded : NodeHealth.Online;
+                var degraded =
+                    _vipBindFailed ? "VIP 绑定失败"
+                    : allError ? "全部同步任务 Error"
+                    : _obs.Isolated ? "隔离自停（服务已停止、VIP 已释放）"
+                    : _servicesStopPending ? "受控服务没能停下来"
+                    : _promoteFailed ? "有任务数据升主失败"
+                    : _transitionFaulted ? "上次角色变更异常结束"
+                    : null;
+                newHealth = degraded is null ? NodeHealth.Online : NodeHealth.Degraded;
+                cause = degraded ?? "";
             }
             NodeHealth old;
             lock (_stateLock)
@@ -703,7 +830,6 @@ public sealed partial class ClusterEngine
                 if (newHealth != _health) _health = newHealth;
             }
             if (newHealth == old) return;
-            var cause = _vipBindFailed ? "VIP 绑定失败" : "全部同步任务 Error";
             if (newHealth == NodeHealth.Degraded) _log.Warn($"节点健康降级为 Degraded（{cause}）");
             else _log.Info("节点健康恢复为 Online");
         }

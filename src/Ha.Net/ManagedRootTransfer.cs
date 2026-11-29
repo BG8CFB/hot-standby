@@ -12,12 +12,16 @@ namespace Ha.Net.Transfer;
 ///
 /// 包装后的通道同时实现 <see cref="IEnhancedSyncTransfer"/>：底层通道支持增强能力（分块 / 断点续传 / 哈希）时转给底层，
 /// 不支持（旧版本对端、测试替身）时退回基础方法——调用方「能用增强就用、不能用就退回」的写法保持不变。
+/// <see cref="IPeerMoveTransfer"/> / <see cref="IPeerDiskSpaceTransfer"/> 同理：底层通道支持才可用；
+/// 不支持时改名抛 NotSupportedException（调用方退回「下载到本机再传回对端」），空间查询返回 null（调用方不做预检）。
 /// </summary>
-public sealed class ManagedRootTransfer : ISyncTransfer, IEnhancedSyncTransfer
+public sealed class ManagedRootTransfer : ISyncTransfer, IEnhancedSyncTransfer, IPeerMoveTransfer, IPeerDiskSpaceTransfer
 {
     private readonly ISyncTransfer _inner;
     private readonly TransferClient? _http;
     private readonly IEnhancedSyncTransfer? _enhanced;
+    private readonly IPeerMoveTransfer? _move;
+    private readonly IPeerDiskSpaceTransfer? _disk;
     private readonly string _root;
 
     /// <summary>managedRoot 须是对端机器上的绝对路径；inner 通常取自 SyncRuntime.Transfer。</summary>
@@ -29,6 +33,8 @@ public sealed class ManagedRootTransfer : ISyncTransfer, IEnhancedSyncTransfer
         // 只有真实的 HTTP 通道能申报受管根；其它实现（测试替身）按原样转发
         _http = inner as TransferClient;
         _enhanced = inner as IEnhancedSyncTransfer;
+        _move = inner as IPeerMoveTransfer;
+        _disk = inner as IPeerDiskSpaceTransfer;
     }
 
     public Task<Stream> OpenReadFromPeerAsync(string remotePath, CancellationToken ct) =>
@@ -76,4 +82,18 @@ public sealed class ManagedRootTransfer : ISyncTransfer, IEnhancedSyncTransfer
             : _http is not null
                 ? _http.DeleteDirOnPeerAsync(remotePath, managedRoot, ct)
                 : DeleteOnPeerAsync(remotePath, ct);
+
+    public Task MoveOnPeerAsync(string remoteFrom, string remoteTo, CancellationToken ct) =>
+        _http is not null
+            ? _http.MoveUnderRootAsync(remoteFrom, remoteTo, _root, ct)
+            : _move is not null
+                ? _move.MoveOnPeerAsync(remoteFrom, remoteTo, ct)
+                : throw new NotSupportedException("底层通道不支持对端改名");
+
+    public Task<PeerDiskSpace?> GetPeerDiskSpaceAsync(string remoteDir, CancellationToken ct) =>
+        _http is not null
+            ? _http.GetPeerDiskSpaceUnderRootAsync(remoteDir, _root, ct)
+            : _disk is not null
+                ? _disk.GetPeerDiskSpaceAsync(remoteDir, ct)
+                : Task.FromResult<PeerDiskSpace?>(null);
 }

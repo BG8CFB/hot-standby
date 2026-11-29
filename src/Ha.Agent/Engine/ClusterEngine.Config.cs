@@ -96,6 +96,7 @@ public sealed partial class ClusterEngine
         if (Json(a.Self) != Json(b.Self)) reasons.Add("本机节点信息（名称 / 地址）");
         if (Json(a.Peer) != Json(b.Peer)) reasons.Add("对端节点地址");
         if (a.Heartbeat.Port != b.Heartbeat.Port || a.Heartbeat.PeerPort != b.Heartbeat.PeerPort) reasons.Add("心跳端口");
+        if (a.Heartbeat.IntervalMs != b.Heartbeat.IntervalMs) reasons.Add("心跳间隔（发送节拍由心跳通道的专属线程按启动时的间隔运行，须重建通道）");
         if (Json(a.Heartbeat.ExtraLinks) != Json(b.Heartbeat.ExtraLinks)) reasons.Add("附加心跳链路");
         if (a.Vip.Ip != b.Vip.Ip || a.Vip.PrefixLength != b.Vip.PrefixLength) reasons.Add("虚拟 IP");
         if (a.Vip.AdapterName != b.Vip.AdapterName || a.Vip.FailoverAdapterName != b.Vip.FailoverAdapterName) reasons.Add("VIP 绑定网卡");
@@ -110,6 +111,7 @@ public sealed partial class ClusterEngine
         if (a.Vip.PreventAutoFallback != b.Vip.PreventAutoFallback || a.Vip.NicErrorDelayMs != b.Vip.NicErrorDelayMs
             || a.Vip.GratuitousArpCount != b.Vip.GratuitousArpCount) reasons.Add("VIP 行为参数");
         if (Json(a.Failback) != Json(b.Failback)) reasons.Add("回切策略");
+        if (Json(a.Switchover) != Json(b.Switchover)) reasons.Add("计划内切换排空预算");
         if (Json(a.GuardedServices) != Json(b.GuardedServices)) reasons.Add("受控服务");
         if (Json(a.AppMonitor) != Json(b.AppMonitor)) reasons.Add("受控服务巡检");
         if (Json(a.EventHooks) != Json(b.EventHooks)) reasons.Add("事件钩子");
@@ -180,6 +182,16 @@ public sealed partial class ClusterEngine
             return result;
         }
 
+        // 启动协商还没落定（角色 Unknown）：任务运行时要以角色启动，此刻重载会让它们以「未决」角色起来。
+        // 等协商落定再提交——协商窗 10s，加上协商出的首个变更收尾的余量
+        if (!await WaitForNegotiationAsync().ConfigureAwait(false))
+        {
+            result.Errors.Add(new FieldErrorDto("", "引擎仍在启动协商中，配置暂未应用——请稍后重试（或等配置同步的重推）"));
+            LastConfigApply = result;
+            return result;
+        }
+
+        lock (_stateLock) role = _role; // 协商落定后角色可能已变
         var applyError = await SubmitAsync(new TransitionRequest
         {
             Kind = TransitionKind.ApplyConfig,
@@ -196,6 +208,22 @@ public sealed partial class ClusterEngine
         }
         LastConfigApply = result;
         return result;
+    }
+
+    /// <summary>等启动协商落定（角色不再 Unknown）或引擎停止；超时返回 false。</summary>
+    private async Task<bool> WaitForNegotiationAsync()
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromMilliseconds(NegotiationWindowMs + 15_000);
+        while (DateTime.UtcNow < deadline)
+        {
+            lock (_stateLock)
+            {
+                if (_role != NodeRole.Unknown) return true;
+                if (!_running) return false;
+            }
+            await Task.Delay(100).ConfigureAwait(false);
+        }
+        return false;
     }
 
     /// <summary>执行器上执行配置应用：与角色变更串行，任务运行时的重载不会撞上升主 / 降备对同一批运行时的操作。</summary>
@@ -225,8 +253,10 @@ public sealed partial class ClusterEngine
         ctx.Advance(3);
         if (role == NodeRole.Primary && !jobsOnly)
         {
-            // 主机上新增的受控服务立即纳入管理（已在运行的是空操作）；被移出清单的服务不再受管，不去动它
-            await StartGuardedServicesAsync(CancellationToken.None).ConfigureAwait(false);
+            // 主机上新增的受控服务立即纳入管理（已在运行的是空操作）；被移出清单的服务不再受管，不去动它。
+            // 这一步尊重变更令牌：热应用是可打断变更，安全动作（双主收敛 / 隔离自停）Preempt 时这里不能
+            // 拖着 45s 的服务启动不放（打断后 ApplyConfig 会自动重跑、再次对齐），否则安全动作被白拖延一回
+            await StartGuardedServicesAsync(ctx.Token).ConfigureAwait(false);
         }
         return null;
     }

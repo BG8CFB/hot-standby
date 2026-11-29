@@ -54,13 +54,14 @@ public sealed partial class SqlServerSyncProvider
         }
     }
 
-    private async Task<string?> SeedAsync(SyncJobDefinition job, JobRuntime rt, string db, string root, string peerHost, CancellationToken ct)
+    private async Task<string?> SeedAsync(SyncJobDefinition job, JobRuntime rt, string db, string root, string peerHost, CancellationToken callerCt)
     {
         var instance = Cfg(job, SettingsKeys.Instance, ".");
         var target = TargetOf(instance);
         var cs = ConnectionStringOf(job, instance);
 
         // 低峰窗口门控（C15）：窗口外不启动重活。不是故障：状态如实展示等待原因，不置 Error
+        var taskDir = BackupLayout.TaskDir(root, db, job.Id);
         var windowText = Cfg(job, SettingsKeys.InitialSyncWindow);
         if (windowText.Length > 0)
         {
@@ -68,6 +69,7 @@ public sealed partial class SqlServerSyncProvider
                 return "Settings[InitialSyncWindow] 格式非法（应为 HH:mm-HH:mm，如 22:00-06:00；留空=不限时间）";
             if (!window.Contains(DateTime.Now))
             {
+                TouchResumeMaterials(taskDir);
                 SetStatus(rt, "Idle", $"等待低峰窗口 {window}（当前 {DateTime.Now:HH:mm}），窗口开启后自动开始");
                 return $"初始同步等待低峰窗口 {window}（Settings[InitialSyncWindow]），窗口开启后由引擎自动重试";
             }
@@ -83,6 +85,7 @@ public sealed partial class SqlServerSyncProvider
         }
         if (backoffUntil is not null && DateTime.UtcNow < backoffUntil.Value)
         {
+            TouchResumeMaterials(taskDir);
             var wait = $"种子上次失败（{lastFailure}），{backoffUntil.Value.ToLocalTime():HH:mm} 后自动重试";
             SetStatus(rt, "Idle", wait);
             return wait;
@@ -90,6 +93,7 @@ public sealed partial class SqlServerSyncProvider
 
         if (SnapshotPaused(rt))
         {
+            TouchResumeMaterials(taskDir);
             SetStatus(rt, "Paused", "种子已暂停（手动暂停/维护模式）。恢复同步后由引擎自动重入，从已完成的分片续传");
             return "种子已暂停：恢复同步后由引擎重入续传";
         }
@@ -101,6 +105,14 @@ public sealed partial class SqlServerSyncProvider
             return "跨节点传输通道未就绪（SyncRuntime.Transfer 为空，引擎尚未启动？）";
         }
 
+        // 计划内切换进行中（库已被冻结）不启动种子：对端即将升主，此刻往它那边推全量、做 RESTORE … WITH REPLACE 会撞上角色翻转。
+        // 不是故障：引擎在切换结束后重入
+        if (SnapshotFrozen(rt))
+        {
+            SetStatus(rt, "Idle", "本机库已冻结（计划内切换进行中），切换结束后由引擎重入种子");
+            return "种子推迟：本机库已冻结（计划内切换进行中），切换结束后由引擎重入";
+        }
+
         lock (_gate)
         {
             rt.Status.JobId = job.Id;
@@ -110,9 +122,90 @@ public sealed partial class SqlServerSyncProvider
             rt.SeedRunning = true;
         }
 
-        var taskDir = EnsureTaskDir(job, rt);
+        // 种子全程持有数据库操作互斥量：主循环的日志备份、切换钩子、接管/降级都在它上面排队。
+        // 全量备份的重做起点是备份开始时的检查点，备份期间与「备份结束、两端清链」之间取的日志备份若被收尾整批清掉，
+        // 下一条日志在备侧就报 4305（too recent），每 MinReseedInterval 重种子一次、永不收敛——所以种子期间主循环不取日志备份，
+        // 收尾后的第一条日志备份直接接在全量基准之后。
+        // 角色/可写性变更（接管、降级、冻结）经 SeedCts 中止种子并等它让出互斥量；代次比对关掉「取消源还没登记」的窗口。
+        using var seedCts = CancellationTokenSource.CreateLinkedTokenSource(callerCt);
+        int epoch;
+        lock (_gate)
+        {
+            rt.SeedCts = seedCts;
+            epoch = rt.DbRoleEpoch;
+        }
+        taskDir = EnsureTaskDir(job, rt);
         try
         {
+            await rt.DbGate.WaitAsync(callerCt).ConfigureAwait(false);
+            try
+            {
+                bool superseded;
+                lock (_gate) superseded = epoch != rt.DbRoleEpoch;
+                if (superseded)
+                {
+                    SetStatus(rt, "Idle", "种子尚未开始即遇到本机角色/可写性变更（接管/降级/冻结），已让路；引擎稍后重入");
+                    return "种子已中止：本机角色或可写性变更（接管/降级/冻结），引擎稍后重入";
+                }
+                return await SeedUnderDbGateAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                rt.DbGate.Release();
+            }
+        }
+        catch (OperationCanceledException) when (AbortedByRoleChange(callerCt))
+        {
+            return SeedAborted(rt);
+        }
+        catch (OperationCanceledException)
+        {
+            SetStatus(rt, "Paused", "种子已取消（暂停同步/服务停止）。恢复后由引擎重入，从已完成的分片续传");
+            throw;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && AbortedByRoleChange(callerCt))
+        {
+            // 驱动把取消报成 SQL 错误（「Operation cancelled by user」）时也按中止处理：不算失败、不退避
+            return SeedAborted(rt);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            var message = SafeMessage(ex);
+            TimeSpan delay;
+            lock (_gate)
+            {
+                rt.SeedFailures++;
+                delay = TimeSpan.FromTicks(Math.Min(SeedBackoffFloor.Ticks << Math.Min(rt.SeedFailures - 1, 10), SeedBackoffCeiling.Ticks));
+                rt.Status.State = "Error";
+                rt.Status.InitialSyncDone = false;
+                rt.Status.LastError = message;
+                rt.Status.Lag = $"种子失败，{delay.TotalMinutes:0} 分钟后重试";
+                rt.SeedBackoffUntil = DateTime.UtcNow + delay;
+            }
+            NodeStateStore.SetInitialSyncDone(job.Id, false);
+            return message;
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                rt.SeedRunning = false;
+                rt.SeedCts = null;
+            }
+        }
+
+        bool AbortedByRoleChange(CancellationToken callerToken) => seedCts.IsCancellationRequested && !callerToken.IsCancellationRequested;
+
+        string SeedAborted(JobRuntime runtime)
+        {
+            SetStatus(runtime, "Idle", "种子因本机角色/可写性变更（接管/降级/冻结）而中止；引擎稍后重入，已写完的分片可续传");
+            return "种子已中止：本机角色或可写性变更（接管/降级/冻结），引擎稍后重入";
+        }
+
+        async Task<string?> SeedUnderDbGateAsync()
+        {
+            // 种子全程跟随联动令牌：调用方的取消（引擎停止/热重载）与角色变更的中止都经它传到每一条语句
+            var ct = seedCts.Token;
             EnsureJournalLoaded(rt, taskDir);
             var maxMBps = CfgInt(job, SettingsKeys.MaxMBPerSec, 0, 0, 1_000_000);
             var stripeCount = CfgInt(job, SettingsKeys.StripeCount, 1, 1, 64);
@@ -182,7 +275,12 @@ public sealed partial class SqlServerSyncProvider
             // 两轮清理的保留集不同：还原前那一轮必须留下本轮刚推上去的分片，还原成功后那一轮才把它们清掉
             var keepStripes = new HashSet<string>(stripes.Select(s => s.FileName), StringComparer.OrdinalIgnoreCase);
             var keepNothing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            await SetReseedingFlagAsync(transfer, taskDir, true, ct).ConfigureAwait(false);
+            // 还原会覆盖对端文件、清掉对端旧链：先确认对端确实是另一个实例、要写入的文件没有被别的数据库占用。
+            // 放在清旧链之前——拒绝时对端的原状不受影响
+            await EnsurePeerIsAnotherInstanceAsync(target, cs, peerTarget, peerCs, db, ct).ConfigureAwait(false);
+            if (!await SetReseedingFlagAsync(transfer, taskDir, true, ct).ConfigureAwait(false))
+                // 失败不阻断（备侧最坏多重放一轮、由 4305 兜底），但必须留痕：否则对端「为什么没暂停应用」无从排查
+                EventSink.Warn($"任务 [{job.Name}] 重新种子标志推送到对端失败（对端可能未暂停应用旧链，与本轮清链并发的读会以瞬时错误重试收敛）。种子继续");
             try
             {
                 await PurgeOldChainOnPeerAsync(transfer, taskDir, ct, keepStripes, peerTarget).ConfigureAwait(false);
@@ -204,7 +302,10 @@ public sealed partial class SqlServerSyncProvider
             }
             finally
             {
-                await SetReseedingFlagAsync(transfer, taskDir, false, ct).ConfigureAwait(false);
+                // 清标志不跟随取消令牌：种子被中止时也必须尽力摘掉它，否则备侧一直暂停应用。
+                // 删不掉（对端瞬时不可达）记下来，主循环每轮补删
+                var flagCleared = await SetReseedingFlagAsync(transfer, taskDir, false, CancellationToken.None).ConfigureAwait(false);
+                lock (_gate) rt.ReseedFlagCleanupPending = !flagCleared;
             }
             // 新链从零开始：本地旧日志、游标与生产记录一并清空；种子分片成功消费后两端清除
             PurgeOldChainFiles(taskDir, keepNothing);
@@ -272,32 +373,6 @@ public sealed partial class SqlServerSyncProvider
             }
             NodeStateStore.SetInitialSyncDone(job.Id, true);
             return null;
-        }
-        catch (OperationCanceledException)
-        {
-            SetStatus(rt, "Paused", "种子已取消（暂停同步/服务停止/角色变更）。恢复后由引擎重入，从已完成的分片续传");
-            throw;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            var message = SafeMessage(ex);
-            TimeSpan delay;
-            lock (_gate)
-            {
-                rt.SeedFailures++;
-                delay = TimeSpan.FromTicks(Math.Min(SeedBackoffFloor.Ticks << Math.Min(rt.SeedFailures - 1, 10), SeedBackoffCeiling.Ticks));
-                rt.Status.State = "Error";
-                rt.Status.InitialSyncDone = false;
-                rt.Status.LastError = message;
-                rt.Status.Lag = $"种子失败，{delay.TotalMinutes:0} 分钟后重试";
-                rt.SeedBackoffUntil = DateTime.UtcNow + delay;
-            }
-            NodeStateStore.SetInitialSyncDone(job.Id, false);
-            return message;
-        }
-        finally
-        {
-            lock (_gate) rt.SeedRunning = false;
         }
     }
 
@@ -407,8 +482,12 @@ public sealed partial class SqlServerSyncProvider
         }
     }
 
-    /// <summary>重新种子标志：置位后推到对端；清除时两端都删。推送失败不阻断种子（备侧最坏多重放一轮，由 4305 兜底）。</summary>
-    private static async Task SetReseedingFlagAsync(ISyncTransfer transfer, string taskDir, bool on, CancellationToken ct)
+    /// <summary>
+    /// 重新种子标志：置位后推到对端（内容 = 置位时刻的 UTC 时间，备侧据此判断标志是否过期）；清除时两端都删。
+    /// 推送失败不阻断种子（备侧最坏多重放一轮，由 4305 兜底）。返回是否完全如愿（置位=已推到对端；清除=对端已删，
+    /// 对端本来就没有也算）——清除失败由调用方记下来补删。
+    /// </summary>
+    private static async Task<bool> SetReseedingFlagAsync(ISyncTransfer transfer, string taskDir, bool on, CancellationToken ct)
     {
         var local = Path.Combine(taskDir, BackupLayout.ReseedingFlagFileName);
         var remote = Path.Combine(taskDir, BackupLayout.ReseedingFlagFileName);
@@ -420,16 +499,42 @@ public sealed partial class SqlServerSyncProvider
                 AtomicWriteText(local, DateTime.UtcNow.ToString("O"));
                 await transfer.MkdirOnPeerAsync(taskDir, ct).ConfigureAwait(false);
                 await transfer.PushToPeerAsync(local, remote, ct).ConfigureAwait(false);
-            }
-            else
-            {
-                TryDeleteFile(local);
-                await transfer.DeleteOnPeerAsync(remote, ct).ConfigureAwait(false);
+                return true;
             }
         }
+        catch (OperationCanceledException) { throw; }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            return false;
         }
+        return await ClearReseedingFlagAsync(transfer, taskDir).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 摘掉两端的重新种子标志。对端删除失败（通道异常、对端占用）返回 false，调用方稍后补删；
+    /// 取消原样抛出。不走取消令牌：种子被中止时也必须尽力清掉它，否则备侧一直暂停应用。
+    /// </summary>
+    private static async Task<bool> ClearReseedingFlagAsync(ISyncTransfer transfer, string taskDir)
+    {
+        var local = Path.Combine(taskDir, BackupLayout.ReseedingFlagFileName);
+        var remote = Path.Combine(taskDir, BackupLayout.ReseedingFlagFileName);
+        var cleared = true;
+        if (File.Exists(local))
+        {
+            try { File.Delete(local); }
+            catch (IOException) { cleared = false; }
+            catch (UnauthorizedAccessException) { cleared = false; }
+        }
+        try
+        {
+            await transfer.DeleteOnPeerAsync(remote, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            cleared = false;
+        }
+        return cleared;
     }
 
     /// <summary>
@@ -498,13 +603,16 @@ public sealed partial class SqlServerSyncProvider
 
         try
         {
-            var rows = await Sql.QueryAsync(peerTarget, peerCs, "EXEC master.dbo.xp_fixeddrives", ct).ConfigureAwait(false);
+            // 扩展过程的原始列名（Drive / MB Free）是否随实例语言本地化没有保证：结果先接进表变量，再按本模块自己起的列名读
+            const string driveSpaceSql = "DECLARE @drives TABLE (Drive char(2), MBFree int); "
+                + "INSERT INTO @drives EXEC master.dbo.xp_fixeddrives; SELECT Drive, MBFree FROM @drives";
+            var rows = await Sql.QueryAsync(peerTarget, peerCs, driveSpaceSql, ct).ConfigureAwait(false);
             var root = (Path.GetPathRoot(taskDir) ?? "").TrimEnd('\\');
             foreach (var row in rows)
             {
                 var drive = row.TryGetValue("Drive", out var d) ? d.Trim() : "";
                 if (!string.Equals(drive, root, StringComparison.OrdinalIgnoreCase)) continue;
-                if (long.TryParse(row.TryGetValue("MB Free", out var freeMb) ? freeMb.Trim() : "", out var mb))
+                if (long.TryParse(row.TryGetValue("MBFree", out var freeMb) ? freeMb.Trim() : "", out var mb))
                 {
                     var peerBytes = mb * 1024L * 1024;
                     if (peerBytes < dbBytes / 4 + marginBytes)
@@ -514,7 +622,49 @@ public sealed partial class SqlServerSyncProvider
             }
         }
         catch (SqlServerError) { /* 对端盘剩余查不到（无权限等）：不据此拒绝 */ }
+        await WarnIfLocalLogDiskTightAsync(job, target, cs, db, dbBytes, ct).ConfigureAwait(false);
         return null;
+    }
+
+    /// <summary>日志盘余量告警线的绝对下限（字节）：小库按数据文件 10% 推出的告警线过低时也至少要求这么多。</summary>
+    private const long LogDiskWarnFloorBytes = 5L * 1024 * 1024 * 1024;
+
+    /// <summary>
+    /// 种子前对本机日志盘余量的尽力而为告警（不阻断）。种子全程持数据库操作互斥量、主循环不做日志备份，
+    /// FULL 恢复模式下主库事务日志在种子结束前零截断——日志盘写满即 9002 拒写，伤的是生产业务而不只是同步软件自身。
+    /// 日志增长量 = 业务写入速率 × 种子时长，两者离线都拿不到，无法精确预估，取保守启发式：
+    /// 告警线 = max(数据文件总量 / 10, 5GB)（500GB 库按 100MB/s 盘速约 1.4 小时种完，10% ≈ 高写入负载 ~10MB/s
+    /// 在该时长内的日志增量量级）。日志文件物理路径或其所在卷剩余空间查不到（权限/UNC 路径）时告警说明
+    /// 预检缺项，同样不阻断。真实的增长速率只有业务方知道，告警只是提醒运维在种子前自行确认。
+    /// </summary>
+    private static async Task WarnIfLocalLogDiskTightAsync(
+        SyncJobDefinition job, string target, string cs, string db, long dbBytes, CancellationToken ct)
+    {
+        var gb = 1024.0 * 1024 * 1024;
+        try
+        {
+            var logPath = (await Sql.ScalarAsync(target, cs,
+                $"SELECT TOP (1) physical_name FROM sys.master_files WHERE database_id = DB_ID({SqlText.QuoteStringLiteral(db)}) AND type = 1",
+                ct).ConfigureAwait(false)).Trim();
+            var space = DriveSpaceOf(logPath);
+            if (space is null)
+            {
+                EventSink.Warn($"任务 [{job.Name}] 无法核实 {db} 的日志盘剩余空间（日志文件 {logPath} 不在本机盘符卷上或查询失败）。"
+                    + "种子期间事务日志不截断，请自行确认日志盘余量（这是尽力而为的预检）");
+                return;
+            }
+            var warnBelow = Math.Max(dbBytes / 10, LogDiskWarnFloorBytes);
+            if (space.Value.AvailableBytes < warnBelow)
+                EventSink.Warn($"任务 [{job.Name}] {db} 的日志盘剩余 {space.Value.AvailableBytes / gb:0.0} GB，低于种子期间的保守告警线"
+                    + $" {warnBelow / gb:0.0} GB（数据文件的 10%，下限 5GB）：种子全程不做日志备份、事务日志零截断，余量不足时日志盘可能写满"
+                    + "（9002 拒写，影响生产业务）。请扩容日志盘、把 BackupDir 换到更快的卷缩短种子时长，或安排在低峰窗口种子");
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (SqlServerError)
+        {
+            EventSink.Warn($"任务 [{job.Name}] 无法核实 {db} 的日志盘剩余空间（sys.master_files 查询失败）。"
+                + "种子期间事务日志不截断，请自行确认日志盘余量（这是尽力而为的预检）");
+        }
     }
 
     /// <summary>
@@ -546,8 +696,14 @@ public sealed partial class SqlServerSyncProvider
             throw new SqlServerError(target, "无法获取对端实例默认数据目录（SERVERPROPERTY('InstanceDefaultDataPath')，需 SQL Server 2012+）");
 
         var moves = new List<string>();
+        var targets = new List<string>();
         var dataIndex = 0;
         var logIndex = 0;
+        void Move(string logical, string to)
+        {
+            targets.Add(to);
+            moves.Add($"MOVE {SqlText.QuoteStringLiteral(logical)} TO {SqlText.QuotePath(to)}");
+        }
         foreach (var file in files)
         {
             var type = file.TryGetValue("Type", out var typeValue) ? typeValue! : "";
@@ -556,27 +712,144 @@ public sealed partial class SqlServerSyncProvider
             if (type == "D")
             {
                 dataIndex++;
-                var to = Path.Combine(dataDir, db + (dataIndex > 1 ? dataIndex.ToString() : "") + ".mdf");
-                moves.Add($"MOVE {SqlText.QuoteStringLiteral(logical)} TO {SqlText.QuotePath(to)}");
+                Move(logical, Path.Combine(dataDir, db + (dataIndex > 1 ? dataIndex.ToString() : "") + ".mdf"));
             }
             else if (type == "L")
             {
                 logIndex++;
-                var to = Path.Combine(logDir.Length > 0 ? logDir : dataDir, db + "_log" + (logIndex > 1 ? logIndex.ToString() : "") + ".ldf");
-                moves.Add($"MOVE {SqlText.QuoteStringLiteral(logical)} TO {SqlText.QuotePath(to)}");
+                Move(logical, Path.Combine(logDir.Length > 0 ? logDir : dataDir, db + "_log" + (logIndex > 1 ? logIndex.ToString() : "") + ".ldf"));
             }
             else if (type == "S")
             {
-                var to = Path.Combine(dataDir, db + "_" + logical);
-                moves.Add($"MOVE {SqlText.QuoteStringLiteral(logical)} TO {SqlText.QuotePath(to)}");
+                Move(logical, Path.Combine(dataDir, db + "_" + logical));
             }
         }
         if (moves.Count == 0)
             throw new SqlServerError(target, "种子备份中未找到数据/日志文件（FILELISTONLY Type D/L）");
 
+        await EnsureRestoreTargetsAreFreeAsync(target, connectionString, db, targets, ct).ConfigureAwait(false);
         var sql = $"RESTORE DATABASE {dbq} FROM {allDisks} WITH NORECOVERY, REPLACE, CHECKSUM, "
             + string.Join(", ", moves);
         await Sql.ExecAsync(target, connectionString, sql, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 对端实例身份核对：PeerHost 写成本机别名、VIP 或 IPv6 字面量时，按名字/IPv4 地址比对拦不住自引用，
+    /// 而种子的还原是对「对端」执行 RESTORE … WITH NORECOVERY, REPLACE——对端解析回本机就是对生产库自己做这件事。
+    /// 机器名与实例名（SERVERPROPERTY 的 MachineName / InstanceName，取自操作系统与实例配置，克隆机器改名后不会像
+    /// @@SERVERNAME 那样残留旧名）都相同即同一实例，拒绝。测试台（AllowSelfPeer）放行。
+    /// </summary>
+    private static async Task EnsurePeerIsAnotherInstanceAsync(
+        string target, string cs, string peerTarget, string peerCs, string db, CancellationToken ct)
+    {
+        if (AllowSelfPeer) return;
+        const string identitySql = "SELECT CAST(SERVERPROPERTY('MachineName') AS nvarchar(256)) + N'|' "
+            + "+ ISNULL(CAST(SERVERPROPERTY('InstanceName') AS nvarchar(256)), N'')";
+        string local;
+        string peer;
+        try
+        {
+            local = await Sql.ScalarAsync(target, cs, identitySql, ct).ConfigureAwait(false);
+            peer = await Sql.ScalarAsync(peerTarget, peerCs, identitySql, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (SqlServerError) { return; } // 身份查不到（权限等）：不据此拒绝，交给后面的还原
+        if (local.Length == 0 || peer.Length == 0 || !string.Equals(local, peer, StringComparison.OrdinalIgnoreCase))
+            return;
+        throw new SqlServerError(peerTarget,
+            $"对端实例与本机实例是同一个 SQL Server 实例（{peer}），拒绝执行种子：那会在本机实例上对生产库 {db} 执行 RESTORE … WITH NORECOVERY, REPLACE。"
+            + "请把 Settings[PeerHost] 改为对端主机名/IP（或留空使用集群配置的对端地址）");
+    }
+
+    /// <summary>
+    /// 种子还原的 MOVE 目标是对端默认数据/日志目录下的固定文件名，WITH REPLACE 会直接覆盖同名文件。还原前确认：
+    /// 目标没有被对端别的数据库占用（sys.master_files 里有别的 database_id 指向它）；目标在盘上存在却不属于任何数据库
+    /// （分离后留下的旧文件、人工拷贝的残留）同样拒绝——宁可让运维先挪走，也不静默覆盖。
+    /// 属于本库自己的文件（上一次种子留下的）不算冲突：重新种子本来就要覆盖它。
+    /// </summary>
+    private static async Task EnsureRestoreTargetsAreFreeAsync(
+        string target, string connectionString, string db, IReadOnlyList<string> targets, CancellationToken ct)
+    {
+        var quoted = string.Join(", ", targets.Select(SqlText.QuotePath));
+        List<Dictionary<string, string>> owners;
+        try
+        {
+            // 路径原样取回、大小写折叠统一交给 NormalizePhysicalPath：SQL 侧 LOWER 按实例排序规则折叠
+            // （Turkish_CI 把 I 折成 ı），与 C# 的 Invariant 口径不一致时非 ASCII 路径会被误判成无主孤儿拒绝种子。
+            // IN 匹配按实例排序规则（常态 CI 大小写不敏感）；CS 排序规则下大小写不吻合会漏配，
+            // 漏配由下方 xp_fileexist 孤儿探测兜住（Windows 文件系统本身大小写不敏感）——仍是宁拒不覆盖
+            owners = await Sql.QueryAsync(target, connectionString,
+                "SELECT RTRIM(mf.physical_name) AS path, ISNULL(DB_NAME(mf.database_id), N'') AS owner "
+                + $"FROM sys.master_files mf WHERE RTRIM(mf.physical_name) IN ({quoted})", ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (SqlServerError) { return; } // 查不到（权限等）：不据此拒绝，交给还原自己报独占/覆盖错误
+        var ownedByOthers = new List<string>();
+        var claimed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in owners)
+        {
+            var path = row.TryGetValue("path", out var p) ? p.Trim() : "";
+            var owner = row.TryGetValue("owner", out var o) ? o.Trim() : "";
+            if (path.Length == 0) continue;
+            claimed.Add(NormalizePhysicalPath(path));
+            if (owner.Length > 0 && !string.Equals(owner, db, StringComparison.OrdinalIgnoreCase))
+                ownedByOthers.Add($"{path}（数据库 {owner}）");
+        }
+        if (ownedByOthers.Count > 0)
+        {
+            throw new SqlServerError(target,
+                $"对端实例上将写入的种子文件已被别的数据库占用：{string.Join("；", ownedByOthers)}。拒绝还原以免覆盖别的数据库的文件："
+                + "请先把该数据库移走或改名，或在对端实例调整默认数据/日志目录后重试");
+        }
+
+        var orphans = new List<string>();
+        foreach (var candidate in targets.Where(t => !claimed.Contains(NormalizePhysicalPath(t))))
+        {
+            List<Dictionary<string, string>> exists;
+            try
+            {
+                // 扩展过程的原始列名同样没有本地化保证：接进表变量后按本模块自己起的列名读
+                exists = await Sql.QueryAsync(target, connectionString,
+                    "DECLARE @f TABLE (FileExists int, IsDirectory int, ParentDirectoryExists int); "
+                    + $"INSERT INTO @f EXEC master.dbo.xp_fileexist {SqlText.QuotePath(candidate)}; "
+                    + "SELECT FileExists, IsDirectory FROM @f", ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (SqlServerError) { continue; } // 探测不了（无权限等）：不据此拒绝
+            if (exists.Count > 0 && (exists[0].TryGetValue("FileExists", out var fileExists) ? fileExists.Trim() : "") == "1")
+                orphans.Add(candidate);
+        }
+        if (orphans.Count > 0)
+        {
+            throw new SqlServerError(target,
+                $"对端实例默认数据/日志目录下已存在不属于任何数据库的同名文件：{string.Join("；", orphans)}。拒绝还原以免覆盖来源不明的文件："
+                + "确认无用后请先删除或移走它们再重新种子（属于本库上一次种子的文件不受影响）");
+        }
+    }
+
+    /// <summary>物理路径比对口径：Trim + Invariant 小写。sys.master_files 取原串、折叠只在本侧做，
+    /// 两侧不再各自 LOWER（实例排序规则与 Invariant 对非 ASCII 的折叠不一致会把本库文件判成无主孤儿）。</summary>
+    private static string NormalizePhysicalPath(string path) => path.Trim().ToLowerInvariant();
+
+    /// <summary>
+    /// 续传素材「保鲜」：种子在等低峰窗口、等恢复暂停、失败退避期间，引擎每分钟都会重入到这里；把清单与它引用的
+    /// 本地分片的修改时间刷到当前，保留期清理就不会把跨保留期仍在续传的素材按旧文件回收（回收了就得全量重备份）。
+    /// 清单与本地分片不吻合时不动。
+    /// </summary>
+    private static void TouchResumeMaterials(string taskDir)
+    {
+        try
+        {
+            var manifestPath = Path.Combine(taskDir, SeedBackup.ManifestFileName);
+            var stripes = SeedBackup.TryParseManifest(ReadTextSafe(manifestPath));
+            if (stripes is null || !SeedBackup.LocalStripesMatch(taskDir, stripes)) return;
+            var now = DateTime.UtcNow;
+            File.SetLastWriteTimeUtc(manifestPath, now);
+            foreach (var s in stripes)
+                File.SetLastWriteTimeUtc(Path.Combine(taskDir, s.FileName), now);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     private static string WithTrailingSeparator(string? dir)

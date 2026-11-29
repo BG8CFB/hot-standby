@@ -5,8 +5,8 @@ using Npgsql;
 namespace Ha.Sync.PostgreSql;
 
 /// <summary>
-/// 安装向导/引擎重建期的设置校验：只读探测本机实例与对端实例，不写状态。
-/// 阻断项（返回错误）：槽名/口令/TLS/尺寸类设置非法；本机版本不受支持、wal_level 不对、max_wal_senders 过小、
+/// 安装向导/引擎重建期的设置校验：只读探测本机实例与对端实例，不写任务状态（备角色下会把可写的本机实例收敛为只读：
+/// 只碰数据库实例，与 MySQL 组同一口径）。阻断项（返回错误）：槽名/口令/TLS/尺寸类设置非法；本机版本不受支持、wal_level 不对、max_wal_senders 过小、
 /// 找不到与实例同版本的 pg 工具、显式填写的目录不存在；对端 PostgreSQL 端口可达但「以复制协议连过去」失败
 /// （pg_hba.conf 无 replication 条目 / 账号无 REPLICATION 权限 / 口令错）或两节点大版本不一致。
 /// 提示项（经 EventSink 走告警链，不阻断）：对端暂不可达、wal_log_hints 未开、复制槽保留 WAL 未设上限、
@@ -59,6 +59,18 @@ public sealed partial class PostgreSqlSyncProvider
             var ct = cts.Token;
 
             await using var admin = await OpenLocal(s, ct);
+
+            // 0) 备角色：本机不是恢复态就把实例收敛为只读（与 StartAsStandbyAsync / IStandbySafeState 同一口径）——
+            //    全新双机的备机在种子恢复前是可写的，直连写入会在恢复时被无声抹掉；降级失败的旧主更要立刻止写。
+            //    校验不过的任务同样执行（校验失败即 continue，没有别的机会）。只碰实例，不写任务状态；失败只告警
+            if (!onPrimary)
+            {
+                try { await ConvergeToStandbyReadOnlyAsync(admin, ct); }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    EventSink.Warn($"任务 {job.Id} 未能把本机实例收敛为只读: {Trunc(Describe(ex), 160)}");
+                }
+            }
 
             // 1) 版本
             var verText = await admin.ExecuteScalarAsync("SELECT version()", ct) ?? "";
@@ -121,10 +133,15 @@ public sealed partial class PostgreSqlSyncProvider
             else if (probeErr is not null)
                 return $"无法以复制协议连接对端 PostgreSQL {peer.Describe}（{Trunc(probeErr, 300)}）。"
                     + "请检查对端 pg_hba.conf 是否有允许来自本机的 host replication 条目、账号是否有 REPLICATION 权限、口令是否正确";
-            var peerVersionText = await PeerVersionTextAsync(peer, ct);
+            var (peerVersionText, peerVersionError) = await PeerVersionTextAsync(peer, ct);
             var peerVer = PgVersion.Parse(peerVersionText);
             if (peerVer is null)
-                return $"无法识别对端 PostgreSQL 版本（{Trunc(peerVersionText ?? "(空)", 80)}）";
+            {
+                // 查询失败（连接被拒、口令错）不是「版本串无法识别」：把原因如实报出来，别把异常文本当成版本号回显
+                return peerVersionError is null
+                    ? $"无法识别对端 PostgreSQL 版本（{Trunc(peerVersionText ?? "(空)", 80)}）"
+                    : $"读取对端 PostgreSQL {peer.Describe} 版本失败（{Trunc(peerVersionError, 160)}），无法核对两节点大版本";
+            }
             if (peerVer.Major != ver.Major)
                 return $"两节点 PostgreSQL 大版本不一致（本机 {ver.Major}，对端 {peerVer.Major}）——"
                     + "物理流复制要求两节点同一大版本，请先统一版本";
@@ -260,16 +277,17 @@ public sealed partial class PostgreSqlSyncProvider
         return code == 0 ? null : err;
     }
 
-    private static async Task<string?> PeerVersionTextAsync(PgConnSettings cs, CancellationToken ct)
+    /// <summary>对端 SELECT version()：成功给文本；失败给原因（Text=null）。</summary>
+    private static async Task<(string? Text, string? Error)> PeerVersionTextAsync(PgConnSettings cs, CancellationToken ct)
     {
         try
         {
             await using var peer = await OpenAt(cs, ct);
-            return await peer.ExecuteScalarAsync("SELECT version()", ct);
+            return (await peer.ExecuteScalarAsync("SELECT version()", ct), null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return Describe(ex);
+            return (null, Describe(ex));
         }
     }
 
@@ -295,7 +313,8 @@ public sealed partial class PostgreSqlSyncProvider
     // ---- 引擎 reconcile 复核（IPeerReplicaProbe）----
 
     /// <summary>
-    /// 本机作为主，对端是否真实挂载副本。口径=本机 pg_stat_replication 有备机连入（streaming=健康；startup/catchup=追赶中同样算在册）。
+    /// 本机作为主，对端是否真实挂载副本。口径=本机 pg_stat_replication 有 state=streaming 的备机连入
+    ///（backup 是本机 pg_basebackup 自己的连接，startup/catchup 是追赶中，都不算「副本在」）。
     /// 探测异常一律返回 true——宁可不重种子（备侧还有 rewind 重指等自愈路径），也不因瞬时连不上本机库就误触发一次
     /// 40s 级的 pg_basebackup 全量推送。真正的「对端是否需要种子」三态判定在 InitialSyncAsync 里做。
     /// </summary>
@@ -305,7 +324,7 @@ public sealed partial class PostgreSqlSyncProvider
         {
             var s = Settings(job);
             await using var admin = await OpenLocal(s, ct);
-            return (await GetReplicationRowsAsync(admin, ct)).Count > 0;
+            return await HasStreamingSenderAsync(admin, ct);
         }
         catch { return true; }
     }

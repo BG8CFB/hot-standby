@@ -83,11 +83,15 @@ public static class FileSyncRegress
         }
     }
 
-    public sealed class FakePeer : ISyncTransfer, IEnhancedSyncTransfer
+    public sealed class FakePeer : ISyncTransfer, IEnhancedSyncTransfer, IPeerMoveTransfer, IPeerDiskSpaceTransfer
     {
         private sealed class Node
         {
             public bool IsDir;
+            /// <summary>目录联接 / 符号链接：/list 回报带 IsReparsePoint，对它本身的列举被服务端的重解析点防线拒绝（400）。</summary>
+            public bool IsReparse;
+            /// <summary>首次落盘时的路径写法（对端的「磁盘真实大小写」，见 StatOnPeerAsync）。</summary>
+            public string StoredPath = "";
             public byte[] Data = Array.Empty<byte>();
             public DateTime MtimeUtc;
             public long Size => IsDir ? 0 : Data.LongLength;
@@ -105,6 +109,8 @@ public static class FileSyncRegress
         public readonly ConcurrentDictionary<string, int> Calls = new(StringComparer.OrdinalIgnoreCase);
         /// <summary>命中这些目录（规范化全路径）的 ListOnPeerAsync 抛出给定异常；null=IOException。</summary>
         public ConcurrentDictionary<string, Exception?> FailListDirs { get; } = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>命中这些目录的 ListOnPeerAsync 只失败这一次（瞬时的列举失败），之后照常。</summary>
+        public ConcurrentDictionary<string, Exception?> FailListOnceDirs { get; } = new(StringComparer.OrdinalIgnoreCase);
         /// <summary>命中这些目录的 ListOnPeerAsync 先挂起指定毫秒（无视取消）——模拟对端失联后 TCP 连接超时。</summary>
         public ConcurrentDictionary<string, int> HangListDirs { get; } = new(StringComparer.OrdinalIgnoreCase);
         /// <summary>同上，但尊重取消令牌——等价于真实 HTTP 通道（请求会被及时取消）。</summary>
@@ -114,12 +120,18 @@ public static class FileSyncRegress
         /// <summary>人为放置的 PUT 半成品：目标全路径 → (长度, 头 1MB 哈希)。</summary>
         public ConcurrentDictionary<string, PeerPartStat> Parts { get; } = new(StringComparer.OrdinalIgnoreCase);
         public int StatCalls, ListCalls, MkdirCalls, DeleteCalls, ReadCalls, DirDeleteCalls, HashCalls, PartStatCalls, PushCalls, StreamPushCalls;
+        /// <summary>对端改名（POST /move）调用数；DiskSpaceQueries=空间查询次数。</summary>
+        public int MoveCalls, DiskSpaceQueries;
+        /// <summary>对端目标盘空间（null=通道不支持空间查询 / 未知：Provider 不做预检）。</summary>
+        public PeerDiskSpace? DiskSpace;
         /// <summary>每一次推送落地时的对端状态（规范化全路径、长度、落盘 mtime、内容），按先后排列。
         /// 断言「某次比对刚结束时对端是什么」要看这里而不是当前字典：运行时的监控循环在首轮比对结束后约 500ms
         /// 会自行再比一轮，直接读字典会与它赛跑。</summary>
         public readonly ConcurrentQueue<PushedFile> PushHistory = new();
         public readonly List<long> GateChunks = new();
         public bool FailNextChecksum;
+        /// <summary>下一次带 resumeFrom 的推送被拒收（400），再下一次整传照常。</summary>
+        public bool RejectResumeOnce;
         public DateTime FakeNow = DateTime.UtcNow;
         /// <summary>推送时执行的钩子（本地路径、对端路径）；可在钩子里改写源文件制造「读取期间文件变化」。</summary>
         public Action<string, string>? BeforePush;
@@ -141,10 +153,12 @@ public static class FileSyncRegress
         private static string Canon(string p) => System.IO.Path.GetFullPath(p);
 
         public void PutFile(string path, string content, DateTime? mtimeUtc = null) =>
-            _peer[Canon(path)] = new Node { Data = Encoding.UTF8.GetBytes(content), MtimeUtc = mtimeUtc ?? FakeNow };
+            _peer[Canon(path)] = new Node { StoredPath = Canon(path), Data = Encoding.UTF8.GetBytes(content), MtimeUtc = mtimeUtc ?? FakeNow };
         public void PutBytes(string path, byte[] data, DateTime mtimeUtc) =>
-            _peer[Canon(path)] = new Node { Data = data, MtimeUtc = mtimeUtc };
-        public void PutDir(string path) => _peer[Canon(path)] = new Node { IsDir = true, MtimeUtc = FakeNow };
+            _peer[Canon(path)] = new Node { StoredPath = Canon(path), Data = data, MtimeUtc = mtimeUtc };
+        public void PutDir(string path) => _peer[Canon(path)] = new Node { StoredPath = Canon(path), IsDir = true, MtimeUtc = FakeNow };
+        /// <summary>对端目录联接 / 符号链接（带 IsReparsePoint 回报；列举它会被拒绝，同真实接收端的 ReparseHop 防线）。</summary>
+        public void PutLink(string path) => _peer[Canon(path)] = new Node { StoredPath = Canon(path), IsDir = true, IsReparse = true, MtimeUtc = FakeNow };
 
         public byte[]? Bytes(string path) => _peer.TryGetValue(Canon(path), out var n) && !n.IsDir ? n.Data : null;
         public string? Text(string path) => Bytes(path) is { } b ? Encoding.UTF8.GetString(b) : null;
@@ -171,7 +185,7 @@ public static class FileSyncRegress
             PushCalls++;
             Note("push");
             var data = File.ReadAllBytes(localPath);
-            _peer[Canon(remotePath)] = new Node { Data = data, MtimeUtc = FakeNow };
+            _peer[Canon(remotePath)] = new Node { StoredPath = Canon(remotePath), Data = data, MtimeUtc = FakeNow };
             PushHistory.Enqueue(new PushedFile(Canon(remotePath), data.LongLength, FakeNow, data));
             return Task.CompletedTask;
         }
@@ -191,6 +205,13 @@ public static class FileSyncRegress
                     Note("push-rejected");
                     throw kv.Value;
                 }
+            }
+            // 续传请求被对端拒收一次（模拟「半成品是旧版本前缀、头 1MB 吻合但拼接后全文件哈希不符」→ 400）：R3F-06
+            if (resumeFrom > 0 && RejectResumeOnce)
+            {
+                RejectResumeOnce = false;
+                Note("push-rejected");
+                throw new PeerRejectedException(400, "PUT 400 (Bad Request): {\"error\":\"SHA256 校验失败\"}");
             }
             var data = await Task.Run(() => File.ReadAllBytes(localPath), ct);
 
@@ -212,7 +233,7 @@ public static class FileSyncRegress
                 throw new InvalidOperationException("PUT 400 (Bad Request): SHA256 校验失败，半成品已保留（模拟）");
             }
 
-            _peer[Canon(remotePath)] = new Node { Data = data, MtimeUtc = sourceMtimeUtc ?? FakeNow };
+            _peer[Canon(remotePath)] = new Node { StoredPath = Canon(remotePath), Data = data, MtimeUtc = sourceMtimeUtc ?? FakeNow };
             PushHistory.Enqueue(new PushedFile(Canon(remotePath), data.LongLength, sourceMtimeUtc ?? FakeNow, data));
             Parts.TryRemove(Canon(remotePath), out _);
         }
@@ -250,7 +271,9 @@ public static class FileSyncRegress
             StatCalls++;
             Note("stat");
             if (!_peer.TryGetValue(Canon(remotePath), out var n)) return Task.FromResult<RemoteFileInfo?>(null);
-            return Task.FromResult<RemoteFileInfo?>(new RemoteFileInfo(Canon(remotePath), n.IsDir, n.Size, n.MtimeUtc));
+            // 回报落盘时的路径写法（磁盘真实大小写，与修复后的真实 /stat 一致，CORE2-29）：
+            // 客户端据此识别「仅大小写不同的改名」。字典键忽略大小写，TryGetValue 命中的是首插键，取它存的写法
+            return Task.FromResult<RemoteFileInfo?>(new RemoteFileInfo(n.StoredPath.Length == 0 ? Canon(remotePath) : n.StoredPath, n.IsDir, n.Size, n.MtimeUtc) { IsReparsePoint = n.IsReparse });
         }
 
         public async Task<List<RemoteFileInfo>> ListOnPeerAsync(string remoteDir, CancellationToken ct)
@@ -262,9 +285,13 @@ public static class FileSyncRegress
             if (HangListDirs.TryGetValue(dir, out var hangMs)) await Task.Delay(hangMs, CancellationToken.None); // 无视取消
             if (SlowListDirs.TryGetValue(dir, out var slowMs)) await Task.Delay(slowMs, ct);
             if (FailListDirs.TryGetValue(dir, out var err)) throw err ?? new IOException("模拟对端列举失败（网络抖动）");
+            if (FailListOnceDirs.TryRemove(dir, out var errOnce)) throw errOnce ?? new IOException("模拟对端瞬时的列举失败（扫描期间目录被创建又删除）");
+            // 受管根之下不得经过重解析点：列举一个目录联接本身，真实接收端回 400（TransferServer.RejectReparseAsync）
+            if (_peer.TryGetValue(dir, out var self) && self.IsReparse)
+                throw new InvalidOperationException("GET list 400: {\"ok\":false,\"error\":\"拒绝：路径经过重解析点（目录联接/符号链接）——同步目录内不允许存在链接\"}");
             return _peer
                 .Where(kv => string.Equals(System.IO.Path.GetDirectoryName(kv.Key), dir, StringComparison.OrdinalIgnoreCase))
-                .Select(kv => new RemoteFileInfo(kv.Key, kv.Value.IsDir, kv.Value.Size, kv.Value.MtimeUtc))
+                .Select(kv => new RemoteFileInfo(kv.Key, kv.Value.IsDir, kv.Value.Size, kv.Value.MtimeUtc) { IsReparsePoint = kv.Value.IsReparse })
                 .ToList();
         }
 
@@ -273,6 +300,9 @@ public static class FileSyncRegress
             DeleteCalls++;
             Note("delete");
             _peer.TryRemove(Canon(remotePath), out _);
+            // 删的是协议半成品（x.hotha.tmp）：它作为续传资产的记录一并消失
+            if (remotePath.EndsWith(".hotha.tmp", StringComparison.OrdinalIgnoreCase))
+                Parts.TryRemove(Canon(remotePath.Substring(0, remotePath.Length - ".hotha.tmp".Length)), out _);
             return Task.CompletedTask;
         }
 
@@ -280,8 +310,24 @@ public static class FileSyncRegress
         {
             MkdirCalls++;
             Note("mkdir");
-            _peer[Canon(remoteDir)] = new Node { IsDir = true, MtimeUtc = FakeNow };
+            _peer[Canon(remoteDir)] = new Node { StoredPath = Canon(remoteDir), IsDir = true, MtimeUtc = FakeNow };
             return Task.CompletedTask;
+        }
+
+        public Task MoveOnPeerAsync(string remoteFrom, string remoteTo, CancellationToken ct)
+        {
+            MoveCalls++;
+            Note("move");
+            if (!_peer.TryRemove(Canon(remoteFrom), out var node))
+                throw new PeerRejectedException(404, "POST move 404 (NotFound)");
+            _peer[Canon(remoteTo)] = node; // 同卷改名：内容与 mtime 原样
+            return Task.CompletedTask;
+        }
+
+        public Task<PeerDiskSpace?> GetPeerDiskSpaceAsync(string remoteDir, CancellationToken ct)
+        {
+            DiskSpaceQueries++;
+            return Task.FromResult(DiskSpace);
         }
 
         /// <summary>给出前若干字节后抛出的只读流（半截传输）。</summary>

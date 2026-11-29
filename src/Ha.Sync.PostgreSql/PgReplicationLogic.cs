@@ -18,10 +18,13 @@ internal static class PgReplicationLogic
 {
     internal const string Streaming = "streaming";
 
-    /// <summary>是否「正在流复制」：接收器 streaming，或正在建立连接（startup/catchup）——主库刚重启、备库刚起时的瞬态。</summary>
+    /// <summary>接收器是否「连上了、在收 WAL」：streaming，或 catchup（重连后回放积压、已连上在追）。
+    /// 不含 startup：那是接收器每次重连尝试的一瞬，卡住的备库（槽被回收、口令错、pg_hba 拒绝）每 5s 就有一次，
+    /// 把它当「在收」会在这一瞬把正要用来救它的种子当陈旧清掉、或让主侧跳过种子。</summary>
     internal static bool IsReceiving(string receiverStatus) =>
-        receiverStatus.Length > 0 && !receiverStatus.Equals("stopped", StringComparison.OrdinalIgnoreCase);
+        IsStreaming(receiverStatus) || string.Equals(receiverStatus, "catchup", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>是否已追上进入稳定流复制（就绪判据；catchup 仍在追、不算持有完整副本）。</summary>
     internal static bool IsStreaming(string receiverStatus) =>
         string.Equals(receiverStatus, Streaming, StringComparison.OrdinalIgnoreCase);
 

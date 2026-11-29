@@ -145,8 +145,12 @@ internal static class MySqlConfigFile
             };
             using var p = Process.Start(psi);
             if (p is null) return Array.Empty<string>();
+            // stderr 必须有人读：只重定向不读，子进程的输出超过管道缓冲（几 KB）就写阻塞，WaitForExit 永远等不到，
+            // 整个 StartAsync 被卡死。读取放线程池，主线程照常同步读 stdout、等退出
+            var errTask = p.StandardError.ReadToEndAsync();
             var output = p.StandardOutput.ReadToEnd();
             if (!p.WaitForExit(15000)) try { ProcessCompat.KillEntireProcessTree(p); } catch { /* 已退出 */ }
+            try { errTask.Wait(1000); } catch { /* stderr 读失败不影响解析 */ }
             return ParseDefaultOptionFiles(output);
         }
         catch
@@ -358,8 +362,9 @@ internal static class MySqlConfigFile
 
     private static Regex OptionRegex(string name)
     {
-        // 选项名的连字符与下划线等价（read_only / read-only）；行首锚定避免 super_read_only 误配 read_only
-        var pattern = @"^\s*" + string.Concat(name.Select(c => c is '-' or '_' ? "[-_]" : Regex.Escape(c.ToString()))) + @"\s*=";
+        // 选项名的连字符与下划线等价（read_only / read-only）；行首锚定避免 super_read_only 误配 read_only。
+        // 也认不带「=」的裸开关行（单独一行 read_only 等于 ON）：升主移除只读时漏掉它，MySQL 重启后主库就是只读的
+        var pattern = @"^\s*" + string.Concat(name.Select(c => c is '-' or '_' ? "[-_]" : Regex.Escape(c.ToString()))) + @"(?:\s*=|\s*$)";
         return new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled);
     }
 }

@@ -54,11 +54,29 @@ build\publish-all.cmd
 | --- | --- | --- |
 | net48 目录发布（AnyCPU，需 .NET Fx 4.8+） | Server 2008 R2 SP1 ~ Server 2025 / Win7 SP1 ~ Win11 | `dist\HotHA-Setup-<版本>.exe` |
 
-新版系统（Win10 2019+/Server 2019+）出厂自带 .NET Framework 4.8；老系统装包前先装 NDP48 离线包
-（安装器缺 4.8 时会明确提示并停止）。`dist\agent|gui|cli`（net10 单文件）仅供开发与本机 e2e 脚本使用，不进安装器。
-源码仍三轨多目标编译（net10/net48/net462，保证 Fx 兼容层被 Ha.Tests 覆盖），但不再按系统出多份安装器。
-因此 Server 2008（非 R2）不在支持范围——.NET Framework 4.8 装不上。Server 2008 R2 / Win7 默认未启用 TLS 1.2，
-装好第一台后执行一次 `hotha tls12 enable`（改的是全机注册表，见 `hotha help`）。
+出厂自带 .NET Framework 4.8 的系统：客户端 Win10 1903 起、服务器 Server 2022 起（Server 2019 出厂为
+4.7.2）；其余系统无需手工预装——安装包内嵌
+NDP48 离线安装器（构建前在仓库执行一次 `powershell -ExecutionPolicy Bypass -File build\get-redist.ps1` 下载，
+约 116MB），缺运行时的机器在安装过程中自动静默安装，需要重启时会提示、重启后重跑安装包继续；
+未内嵌时编出的安装包退回「提示去微软官网下载」行为。**明确不支持**（.NET Framework 4.8 装不上，
+安装器会在预检说明原因后拒绝）：Windows 8（非 8.1）、Windows 10 1507/1511、Server 2008（非 R2）、
+Vista、全部 32 位。`dist\agent|gui|cli`（net10 单文件）仅供开发与本机 e2e 脚本使用，不进安装器。
+源码仍三轨多目标编译（net10/net48/net462；Ha.Tests 只跑前两轨，net462 仅作 Fx 兼容层的编译期回归），
+不再按系统出多份安装器。Server 2008 R2 / Win7 默认未启用 TLS 1.2：安装时可在「附加任务」勾选自动启用，
+或装好第一台后执行一次 `hotha tls12 enable`（改的是全机注册表，`hotha tls12 disable` 可撤销）。
+
+### 无人值守安装（运维）
+
+```bat
+HotHA-Setup-x.y.z.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG /DIR="C:\Program Files\HotHA"
+```
+
+- `/SUPPRESSMSGBOXES` 必带：`/VERYSILENT` 仍会显示安装/卸载期错误框（如文件被占用），不带会挂起等待点击
+- `/NORESTART` 必带：需要重启时（如刚装完内嵌 .NET 4.8），不带 `/NORESTART` 的 `/VERYSILENT` 会直接重启机器
+- 可选任务默认全不勾：开机自启控制台加 `/TASKS="guiautostart"`；Win7/2008R2 自动开 TLS 1.2 加 `/TASKS="tls12"`（可逗号并列）
+- 常见退出码：`0` 成功；`1` 初始化失败（系统不支持/降级防护等预检不过）；`5` 安装中取消/中止；`7` 准备阶段失败（.NET 4.8 装不上等）；`8` 需重启后重跑（典型：刚静默装完 .NET 4.8）
+- 退出码 0 不代表服务已就位（服务安装失败时安装退出码仍为 0），部署脚本应以 `sc query HotHA` 显示 Running 为最终验收
+- 静默卸载：`unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`（集群数据默认保留；卸载器在静默模式下不询问删除数据，要删数据须装前/卸后手动执行 `hotha purge-data`）
 
 两台服务器各装一份 → 第一台（主节点）跑向导建集群（**向导只配置本机**：心跳 IP/端口、见证、VIP、同步任务——
 不询问对端地址）→ 完成时弹**一次性配对码**（之后也可在主页「对端节点」卡片点「添加对端」随时签码）→ 第二台向导

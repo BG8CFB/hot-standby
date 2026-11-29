@@ -319,6 +319,19 @@ public class ConfigSyncRegressTests : IDisposable
             Assert.Equal(ConfigReloadTier.EngineRestart, plan.Tier);
             Assert.True(plan.NeedsEngineRestart);
         }
+        // ENG2-21：心跳间隔归入需重启引擎的字段——发送节拍由心跳通道的专属线程按启动时间隔运行，热应用只改判定侧会让判死来回抖
+        var interval = Clone(current); interval.Heartbeat.IntervalMs = 10_000;
+        var intervalPlan = ClusterEngine.PlanConfigReload(current, interval);
+        Assert.Equal(ConfigReloadTier.EngineRestart, intervalPlan.Tier);
+        Assert.Contains(intervalPlan.Reasons, r => r.Contains("心跳间隔"));
+        // 判死阈值仍是热应用（只影响判定侧）
+        var threshold = Clone(current); threshold.Heartbeat.DeadThreshold = 9;
+        Assert.Equal(ConfigReloadTier.HotApply, ClusterEngine.PlanConfigReload(current, threshold).Tier);
+        // 计划内切换排空预算：集群级字段，热应用
+        var drain = Clone(current); drain.Switchover.DrainBudgetSec = 90;
+        var drainPlan = ClusterEngine.PlanConfigReload(current, drain);
+        Assert.Equal(ConfigReloadTier.HotApply, drainPlan.Tier);
+        Assert.Contains(drainPlan.Reasons, r => r.Contains("排空预算"));
         var port = Clone(current); port.TransferPort = 5392;
         var portPlan = ClusterEngine.PlanConfigReload(current, port);
         Assert.Equal(ConfigReloadTier.ServiceRestart, portPlan.Tier);

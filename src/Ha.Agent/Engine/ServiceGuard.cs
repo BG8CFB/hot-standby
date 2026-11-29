@@ -55,6 +55,15 @@ public static class ServiceGuard
     /// <summary>引擎升降角色时受控服务启停的总预算（全部服务并行，共享这一份）。</summary>
     public static readonly TimeSpan RoleChangeBudget = TimeSpan.FromSeconds(45);
 
+    /// <summary>「服务不存在（SCM 1060）」失败文本的固定前缀：配置笔误属于「没有这个服务可停 / 可起」，
+    /// 不是停启失败。引擎侧引用同一常量把它从失败清单里分出来（WARN + 跳过），不让一个拼写错误
+    /// 让全部计划内切换永久失败。同一程序集内自产自销，不走网络协议，前缀判定不受文案润色影响。</summary>
+    internal const string NotFoundMarker = "[服务不存在]";
+
+    /// <summary>失败文本是否是「服务不存在」（SCM 1060，配置笔误）。</summary>
+    internal static bool IsServiceNotFound(string error) =>
+        error.StartsWith(NotFoundMarker, StringComparison.Ordinal);
+
     private const uint ScManagerConnect = 0x0001;
     private const uint ServiceQueryStatus = 0x0004;
     private const int ScStatusProcessInfo = 0;
@@ -174,12 +183,16 @@ public static class ServiceGuard
         }
 
         var deadline = DateTime.UtcNow + totalBudget;
+        // 强杀后的「确认已停」也计入总预算：从总预算里预留一段，优雅等待提前到预留点结束。
+        // 调用方（计划内切换的请求超时）按总预算安排时限，预算之外再多等 15s 会让请求方先超时报「已取消」
+        var killBudget = totalBudget > TimeSpan.FromSeconds(10) ? TimeSpan.FromSeconds(5) : TimeSpan.FromTicks(totalBudget.Ticks / 2);
+        var gracefulDeadline = deadline - killBudget;
         var issued = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var cancelled = false;
         try
         {
             IssueStops(ordered, issued, errors);
-            while (DateTime.UtcNow < deadline && ordered.Any(s => !errors.ContainsKey(s) && SafeStatus(s) != ServiceControllerStatus.Stopped))
+            while (DateTime.UtcNow < gracefulDeadline && ordered.Any(s => !errors.ContainsKey(s) && SafeStatus(s) != ServiceControllerStatus.Stopped))
             {
                 await Task.Delay(500, ct).ConfigureAwait(false);
                 IssueStops(ordered, issued, errors);
@@ -200,7 +213,7 @@ public static class ServiceGuard
                 continue;
             }
             errors[svc] = issued.Contains(svc)
-                ? await ForceKillAsync(svc, graceful).ConfigureAwait(false) ?? graceful
+                ? await ForceKillAsync(svc, graceful, deadline - DateTime.UtcNow).ConfigureAwait(false) ?? graceful
                 : graceful;
         }
         return ordered.Where(errors.ContainsKey).Select(s => (s, errors[s])).ToList();
@@ -306,7 +319,7 @@ public static class ServiceGuard
         ex.InnerException is Win32Exception w32 && w32.NativeErrorCode != 0
             ? w32.NativeErrorCode switch
             {
-                1060 => $"服务 {serviceName} 不存在（请检查 GuardedServices 配置）",
+                1060 => $"{NotFoundMarker}服务 {serviceName} 不存在（请检查 GuardedServices 配置）",
                 1051 => $"服务 {serviceName} 有依赖它的服务仍在运行，暂时无法停止",
                 1061 => $"服务 {serviceName} 此刻不接受控制请求（状态切换中），稍后重试",
                 _ => $"{action}服务 {serviceName} 失败: {w32.Message}（Win32 错误 {w32.NativeErrorCode}）",
@@ -318,9 +331,10 @@ public static class ServiceGuard
 
     /// <summary>
     /// 强杀段：查服务 PID → KillEntireProcessTree（taskkill /T /F 等价，双轨兼容）→ 等 SCM 标记 Stopped。
-    /// 只在优雅停止超时后调用（服务拒绝停 / 挂死时兜底，保证切换动作可继续）。
+    /// 只在优雅停止超时后调用（服务拒绝停 / 挂死时兜底，保证切换动作可继续）。等 SCM 确认的时长受 waitBudget 约束
+    /// （总预算里预留的那一段），最多 15s。
     /// </summary>
-    private static async Task<string?> ForceKillAsync(string serviceName, string gracefulErr)
+    private static async Task<string?> ForceKillAsync(string serviceName, string gracefulErr, TimeSpan waitBudget)
     {
         try
         {
@@ -328,16 +342,16 @@ public static class ServiceGuard
             if (pid <= 0)
             {
                 // 进程与 SCM 状态不同步：状态尚未刷新不等于没停。等一小会儿再判，仍不是 Stopped 才报「查不到 PID」
-                if (await WaitStoppedBrieflyAsync(serviceName).ConfigureAwait(false)) return null;
+                if (await WaitStoppedBrieflyAsync(serviceName, waitBudget).ConfigureAwait(false)) return null;
                 return $"{gracefulErr}；强杀查询 PID 失败（服务可能已停止，SCM 状态未刷新）";
             }
             Process proc;
             try { proc = Process.GetProcessById((int)pid); }
             catch (ArgumentException) { return null; } // PID 已消失=进程已退，SCM 即将标记停止
             ProcessCompat.KillEntireProcessTree(proc);
-            return await WaitStoppedBrieflyAsync(serviceName).ConfigureAwait(false)
+            return await WaitStoppedBrieflyAsync(serviceName, waitBudget).ConfigureAwait(false)
                 ? null
-                : $"{gracefulErr}；强杀后 15s 仍未停止（PID {pid}），请人工检查";
+                : $"{gracefulErr}；强杀后 {Math.Max(1, waitBudget.TotalSeconds):0}s 内 SCM 仍未标记停止（PID {pid}），请人工检查";
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -345,9 +359,10 @@ public static class ServiceGuard
         }
     }
 
-    private static async Task<bool> WaitStoppedBrieflyAsync(string serviceName)
+    private static async Task<bool> WaitStoppedBrieflyAsync(string serviceName, TimeSpan budget)
     {
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(15);
+        if (budget > TimeSpan.FromSeconds(15)) budget = TimeSpan.FromSeconds(15);
+        var deadline = DateTime.UtcNow + budget;
         while (DateTime.UtcNow < deadline)
         {
             if (SafeStatus(serviceName) == ServiceControllerStatus.Stopped) return true;
