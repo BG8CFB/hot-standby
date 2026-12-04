@@ -286,7 +286,7 @@ internal static class VipNetsh
 
 /// <summary>
 /// 虚拟 IP 管理：把 VIP 作为附加地址绑定到网卡 / 解绑 / 免费 ARP 通告。
-/// 实现方式（行业标准）：netsh interface ipv4 add/delete address —— 与 WSFC 一致，
+/// 实现方式（行业标准）：netsh interface ipv4 add/delete address —— 与 WSFC（Windows 故障转移群集）一致，
 /// 兼容 Windows Server 2008R2 ~ 2025 与 Win10/11（netsh 语法多年稳定）。
 /// 地址归属：HotHA 追加的 VIP 用 store=active，不进网卡的持久配置；网卡自有的地址（静态配置、DHCP 租约）
 /// 一律拒绝绑定与解绑——否则解绑会把节点自己的主 IP 从网卡上删掉。
@@ -590,7 +590,7 @@ public sealed partial class VipManager : IDisposable
         return null;
     }
 
-    /// <summary>当前持有 VIP 的网卡的故障描述（P0-1 活动网卡检测）。返回 null=网卡健康或 VIP 不在本机。
+    /// <summary>当前持有 VIP 的网卡的故障描述（活动网卡检测）。返回 null=网卡健康或 VIP 不在本机。
     /// Up 之外的状态（Down/NotPresent/LowerLayerDown 等）都算故障——网卡在但链路断同样不可服务。</summary>
     public string? HoldingAdapterError()
     {

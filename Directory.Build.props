@@ -11,7 +11,7 @@
     <LangVersion>latest</LangVersion>
     <Company>HotHA Project</Company>
     <Product>HotHA 双机热备</Product>
-    <Copyright>Open Source (MIT)</Copyright>
+    <Copyright>Open Source (GPL-3.0)</Copyright>
     <Description>HotHA Windows 双机热备：虚拟IP漂移 + 数据库同步 + 文件同步</Description>
   </PropertyGroup>
   <!-- 测试可见 internal 成员（仓库级统一声明，避免各 csproj 重复）：

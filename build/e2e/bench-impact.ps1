@@ -1,7 +1,7 @@
 ﻿# HotHA 业务影响实测：同步开 vs 关的 DB 吞吐、文件 IO、限速有效性
-# 方法对齐报告：同负载各 3 轮取均值；pgbench（PG 物理复制=全库负载都走复制）、
+# 方法：同负载各 3 轮取均值；pgbench（PG 物理复制=全库负载都走复制）、
 # mysqlslap（create-schema=hotha_demo，负载落在被复制库）、文件负载（2000×4KB 写+全量读）。
-# 结果以 RESULT|key|value 行输出（尾部汇总），供回填验证记录。
+# 结果以 RESULT|key|value 行输出（尾部汇总），供汇总记录。
 # 前置：dist\agent 已发布；本机便携版 PG/MySQL（E:\hotstandby-dbtest）已解压。
 # 用法：powershell -ExecutionPolicy Bypass -File build\e2e\bench-impact.ps1 [-Force]（-Force：本机装有真实 HotHA 产品/配置时仍然运行，默认拒跑）
 param([switch]$Force)

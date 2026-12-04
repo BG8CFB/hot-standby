@@ -1,5 +1,7 @@
 # 参考项目（refs/）
 
+[English](README.en.md) | **简体中文**
+
 HotHA 开发期间参考过的同类开源仓库，均为浅克隆（`--depth 1`），**已 gitignore、不入库**。数据核实于 2026-10-19（GitHub API：star / 最近推送）。
 
 以下按与 HotHA 架构的对应关系分四组；看代码时建议从「对应 HotHA 的哪一层」入手。

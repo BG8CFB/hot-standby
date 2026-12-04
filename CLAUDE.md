@@ -1,12 +1,15 @@
 # CLAUDE.md
 
+**简体中文** | [English](CLAUDE.en.md)
+
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## 项目概览
 
-HotHA：Windows 双机热备软件，虚拟 IP 高可用 + 数据库同步（MySQL 5.7/8.0 原生复制、SQL Server 2012~2022 日志传送、PostgreSQL 10~17 流复制）+ 文件实时同步，无共享存储。产品形态 = 单个 Inno Setup 中文安装包（后台服务 HotHA + 管理控制台 GUI + CLI `hotha`）。
+HotHA：Windows 双机热备软件，虚拟 IP 高可用 + 数据库同步（MySQL 5.7/8.0 原生复制、SQL Server 2012~2022 日志传送、PostgreSQL 10~17 流复制）+ 文件实时同步，无共享存储。产品形态 = 单个 Inno Setup 中文安装包（后台服务 HotHA + 管理控制台 GUI + CLI `hotha`）。仓库已按 GPL-3.0 公开开源；面向用户的文档是中英双语的 [README.md](README.md) / [README.en.md](README.en.md) 与 [docs/TESTING.md](docs/TESTING.md) / [docs/TESTING.en.md](docs/TESTING.en.md)；开发向说明 [tools/UxShots/README.md](tools/UxShots/README.md)、[refs/README.md](refs/README.md) 同样各有英文版。改动其一须同步另一语言版本。
 
 - [1.md](1.md)：原始需求任务书，最高纪律在第四章「实现真实性」：**禁止任何假实现**（空方法、占位代码、只搭界面不接逻辑均不算完成）；标记「已完成」必须附实测证据；交付汇报逐条区分「已实现并验证 / 部分实现 / 未实现」。
+- 测试层级与验证结论见 [docs/TESTING.md](docs/TESTING.md)（中英双语，面向公开仓库的读者）。
 
 ## 常用命令
 
@@ -59,7 +62,6 @@ Ha.Agent ────────────┼─        TCP 5391 跨节点数
   ├─ ClusterEngine   │   状态机 Init→Negotiate→Primary|Standby；按职责拆成 EngineObservation（观测）/
   │                  │   RolePlanner（判定）/ TransitionExecutor（串行执行）/ TransitionJournal（变更日志）
   ├─ SyncProviderHost│   防脑裂三条件：心跳丢失 + ping 见证可达 + ping 对端 IP 不通，缺一不切
-  ├─ SyncProviderHost│   防脑裂三条件：心跳丢失 + ping 见证可达 + ping 对端 IP 不通，缺一不切
   ├─ ControlServer   │   （无仲裁降级：宁可不接管也不脑裂）
   └─ CompositeProviderFactory
 ```
@@ -87,5 +89,6 @@ Ha.Agent ────────────┼─        TCP 5391 跨节点数
 - `build/` 下 PowerShell 脚本须兼容 Windows PowerShell 5.1（无 `Start-Process -Environment` 等）；`publish-all.cmd` 保持纯 ASCII（cmd 按 OEM 936 代码页解析，非 ASCII 会乱码）。PS 5.1 把无 BOM 的 UTF-8 当 ANSI 读（中文全乱码、正则失配）——`build/` 脚本须保存为 UTF-8 **带 BOM**，读 Agent 日志（UTF-8 无 BOM 落盘）须显式 `-Encoding UTF8`。
 - `build/` 的布局：安装器输入与 `publish-all.cmd`、`host-guard.ps1` 在根；测试脚本按用途在 `e2e/`、`dbtest/`、`hyperv/`。子目录里的脚本求仓库根要上两级 `$root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent`，引宿主机保护写 `. (Join-Path (Split-Path $PSScriptRoot -Parent) 'host-guard.ps1')`，互调别的脚本走 `$root\build\<子目录>\<脚本>.ps1`。
 - 源码注释为中文，风格重「为什么」：大量记录实测教训（如 NU1605 探测、单文件 bundle 反射发现、CS0104 撞名），改动前先读所在文件头注释，不要与已踩过的坑对抗。
+- 部分注释按章节号或条目号引用开发期的内部工作文档：两份界面设计规格（「规格 1/2」「规格 2/2」）、引擎设计说明（「DESIGN §x」）、代码审计的缺陷编号（「审计缺陷 Cn」）、评审轮次的条目编号（「GUI-nn」「R3G-nn」）。这些文档只在开发期内部使用，不随仓库发布；引用处的编号只作维护者索引，不是缺失的文件。
 - 临时验证脚本放 `.ai_temp/`（已 gitignore），用完删除；`dist/`、`TestResults/` 均不入库。
 - WPF：`GridViewColumn` 不支持 `Width="*"`（启动即崩）；带初值的控件事件可能在 `InitializeComponent` 内触发（末段字段尚 null，需 guard）。

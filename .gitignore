@@ -23,10 +23,12 @@ build/redist/
 TestResults/
 __pycache__/
 
-# cloned upstream repos for research (do not commit)
-vmware-mcp-research/
-
-
 # 参考开源项目浅克隆（仅本地参考不入库；导航与清单见 refs/README.md）
 refs/*
 !refs/README.md
+!refs/README.en.md
+
+# 本地 AI 助手配置
+.claude/
+.kilo/
+.kilocode/

@@ -69,4 +69,4 @@
   · 卸载：unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART（集群数据默认保留；卸载器在静默
     模式下不询问删除数据，要删数据须装前/卸后手动执行 hotha purge-data）
 
-【技术支持】开源软件，按 MIT 协议提供。
+【技术支持】开源软件，按 GPL-3.0 协议提供。问题与建议：https://github.com/BG8CFB/hot-standby/issues
