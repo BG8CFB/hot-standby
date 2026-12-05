@@ -247,7 +247,7 @@ public sealed partial class FileSyncProvider
     public async Task<string?> FullMirrorAsync(SyncJobDefinition job, CancellationToken ct)
     {
         if (TryGetRuntime(job.Id, out var existing) && !existing.PushMode)
-            return "仅主节点可执行完全镜像（备机数据将被权威端覆盖；备机侧请使用「切换/接管」）";
+            return "仅主节点可执行完全镜像（备机数据将被权威端覆盖；备机侧请使用「接管」）";
         JobRuntime rt;
         try { rt = GetOrCreate(job, pushMode: true); }
         catch (InvalidOperationException ex) { return ex.Message; }

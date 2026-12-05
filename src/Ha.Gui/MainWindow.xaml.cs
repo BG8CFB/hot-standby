@@ -1585,6 +1585,8 @@ public partial class MainWindow : Window, IShell, ILifetimeSource
         MessageBoxEx.Show(this, new MsgBoxOptions("关于 HotHA", $"HotHA {AppInfo.DisplayVersion}")
         {
             Supplement = "Windows 双机热备：虚拟 IP 高可用，数据库同步（MySQL / SQL Server / PostgreSQL）与文件目录实时同步，不需要共享存储。\n\n" +
+                "许可证：GPL-3.0（全文见安装目录下的 LICENSE.txt）\n" +
+                "源码：https://github.com/BG8CFB/hot-standby\n\n" +
                 "配置目录：" + AppPaths.ConfigDir,
             Tone = MsgBoxTone.Info,
         });

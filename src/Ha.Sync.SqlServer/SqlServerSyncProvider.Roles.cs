@@ -115,7 +115,7 @@ public sealed partial class SqlServerSyncProvider
             catch (SqlServerError) when (ct.IsCancellationRequested) { throw new OperationCanceledException(ct); }
             catch (SqlServerError err) { return SafeMessage(err); }
             EventSink.Error($"任务 [{job.Name}] 本机数据库 {db} 是只读状态的无效副本（日志链未在本机建立），现已按要求恢复可写并对外服务："
-                + "其中的数据可能落后于主节点，请尽快核对业务数据并在对端执行「重新种子」");
+                + "其中的数据可能落后于主节点，请尽快核对业务数据并在对端执行「完全重新同步」");
             MarkPromoted(job, rt);
             return null;
         }

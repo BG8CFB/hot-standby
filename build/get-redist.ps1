@@ -53,7 +53,7 @@ if ($Check) {
 
 if (Test-Redist $exe) { Write-Host "离线包已就位且校验通过：$exe"; exit 0 }
 
-Write-Host "下载 $url -> $exe（约 111MB）..."
+Write-Host "下载 $url -> $exe（约 116 MB）..."
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $tmp = "$exe.partial"
 # 关闭进度条（PS 5.1 的 IWR 进度渲染会把大文件下载拖慢一个数量级）

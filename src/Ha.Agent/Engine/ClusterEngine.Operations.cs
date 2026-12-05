@@ -394,7 +394,7 @@ public sealed partial class ClusterEngine
         if (pre is not null) return pre;
         NodeRole role;
         lock (_stateLock) role = _role;
-        if (role != NodeRole.Primary) return "仅主节点可执行完全镜像（备机数据将被权威端覆盖；备机侧请使用「切换/接管」）";
+        if (role != NodeRole.Primary) return "仅主节点可执行完全镜像（备机数据将被权威端覆盖；备机侧请使用「接管」）";
         var job = _cfg.SyncJobs.FirstOrDefault(j => j.Id == jobId);
         if (job is null) return $"任务不存在: {jobId}";
 

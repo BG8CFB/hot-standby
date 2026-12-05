@@ -409,7 +409,7 @@ public sealed class ControlServer : IAsyncDisposable
                     lock (_verifyLock)
                     {
                         if (_verifyCts is not null)
-                            return ControlResponse.Fail("校验正在进行中（可用「校验▶停止」停止后再启动）");
+                            return ControlResponse.Fail("校验正在进行中（可用「停止校验」停止后再启动）");
                         _verifyCts = new CancellationTokenSource();
                     }
                     var jobId = req.JobId;

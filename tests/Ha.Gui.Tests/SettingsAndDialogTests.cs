@@ -374,6 +374,27 @@ public class SettingsAndDialogTests
         });
     }
 
+    [Theory]
+    [InlineData(@"C:\Program Files\HotHA\HotHA.Gui.exe")]
+    [InlineData(@"C:\热备 HA 测试\HotHA.Gui.exe")]
+    [InlineData(@"C:\HotHA\HotHA.Gui.exe")]
+    public void 开机自启_程序路径的引号以转义形式交给schtasks(string exe)   // 安装目录带空格时计划任务也要建得出来
+    {
+        string? seen = null;
+        ConsoleAutostart.Runner = args => { seen = args; return (0, "", true); };
+        try
+        {
+            Assert.Null(ConsoleAutostart.Enable(exe));
+        }
+        finally
+        {
+            ConsoleAutostart.Runner = null;
+        }
+        // schtasks 只认 \" 为 /TR 值里的引号：整条命令收成一个参数，任务里 Command 是带引号的路径、Arguments 是 --tray。
+        // 期望值用拼接写（外层普通引号包住 /TR 的值，路径自身的引号各带一个反斜杠），不照抄产品里的转义写法
+        Assert.Equal("/Create /F /TN HotHA.GuiAutostart /TR \"" + "\\\"" + exe + "\\\"" + " --tray\" /SC ONLOGON /RL HIGHEST /IT", seen);
+    }
+
     [Fact]
     public void 设置页只有规格列出的分组_连接设置里的开发者信息已移除()   // UX-24 / UX-27
     {

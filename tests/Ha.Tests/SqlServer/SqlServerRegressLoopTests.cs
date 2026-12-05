@@ -114,7 +114,7 @@ public sealed class SqlServerRegressLoopTests : SqlServerEnvBase
 
         var alert = Warns().Concat(Errors()).First(m => m.Contains("备份盘空间"));
         Assert.Contains("不会被自动删除", alert);
-        Assert.Contains("重新种子", alert);
+        Assert.Contains("完全重新同步", alert);
         Assert.Equal("critical", SqlServerSyncProvider.SpaceAlertLevelOf(500L << 20, 10L << 30, 15, 5));
         Assert.Equal("warn", SqlServerSyncProvider.SpaceAlertLevelOf(1024L << 20, 10L << 30, 15, 5));
         Assert.Equal("", SqlServerSyncProvider.SpaceAlertLevelOf(5L << 30, 10L << 30, 15, 5));

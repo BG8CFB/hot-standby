@@ -90,7 +90,7 @@ function Reset-Cluster([bool]$aPrefer){
     # 实测教训：cluster.json 不携带 Token，各节点 token.txt 由引擎独立随机生成 →
     # 两节点 Token 不一致 → 心跳 HMAC 互拒（双方各自「从未收到心跳」→A 单机成主/B 待命）
     # 且种子推送 401（POST mkdir Unauthorized）→ 同步链路全灭。配对语义=生产向导的
-    # 「导出对端配置」（文件携带 Token），此处等价于把 A 的 token.txt 复制到 B。
+    # 「导出对端配置文件」（文件携带 Token），此处等价于把 A 的 token.txt 复制到 B。
     foreach ($vm in @{ip=$A_Biz;cfg=(MkCfg $aPrefer $VmA $A_Hb $VmB $B_Hb 'A')},
                      @{ip=$B_Biz;cfg=(MkCfg (-not $aPrefer) $VmB $B_Hb $VmA $A_Hb 'B')}) {
         Invoke-VM $vm.ip { param($cfg,$path,$dir)

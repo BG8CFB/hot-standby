@@ -376,7 +376,7 @@ public sealed partial class ClusterEngine : IAsyncDisposable
             {
                 lock (_stateLock) _pendingPair = true;
                 _log.Info($"引擎待配对：本机 {cfg.Self.Name}（{cfg.Self.LocalAddress}）已就绪，对端地址未配置——"
-                    + "等待对端凭配对码加入（管理控制台「添加对端」签码；加入后对端地址自动回写并热重载）");
+                    + "等待对端凭配对码加入（管理控制台「出示配对码」签码；加入后对端地址自动回写并热重载）");
                 return;
             }
 

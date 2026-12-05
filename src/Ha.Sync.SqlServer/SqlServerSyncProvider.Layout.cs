@@ -75,7 +75,7 @@ public sealed partial class SqlServerSyncProvider
             {
                 EventSink.Warn($"任务 [{job.Name}] 的备份目录 {root} 根下有 {flat.Count} 个旧版日志/种子文件，"
                     + $"但该目录被多个 SQL Server 任务共用，无法逐个文件判定归属，未自动归入任务目录 {taskDir}。"
-                    + "这种部署在升级前各任务的日志链已互相混装：请对各任务执行「重新种子」后手工清理根目录");
+                    + "这种部署在升级前各任务的日志链已互相混装：请对各任务执行「完全重新同步」后手工清理根目录");
             }
             return;
         }
@@ -770,7 +770,7 @@ public sealed partial class SqlServerSyncProvider
         var text = $"备份目录 {taskDir} 所在卷剩余 {freeGb:0.0} GB（{(available * 100.0 / total):0}%），未送达对端的日志 {backlogFiles} 个、{backlogBytes / 1024.0 / 1024 / 1024:0.0} GB。"
             + "空间耗尽后 BACKUP LOG 会失败，主库事务日志将无法截断、持续增长直至数据库拒绝写入。"
             + "处理办法：① 恢复对端或网络，积压会自动送达并按保留期清理；② 把 BackupDir 迁到更大的卷；"
-            + "③ 确认对端不再需要续链后，执行「重新种子」（会全量重推并清理积压）；"
+            + "③ 确认对端不再需要续链后，执行「完全重新同步」（会全量重推并清理积压）；"
             + ManualCleanupHint(taskDir)
             + "未送达的日志不会被自动删除——删除会造成日志链断裂。";
         if (level == "critical") EventSink.Error($"任务 [{job.Name}] 备份盘空间严重不足：{text}");

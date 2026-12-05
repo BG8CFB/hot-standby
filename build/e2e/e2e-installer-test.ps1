@@ -1,6 +1,6 @@
-﻿# HotHA 安装包验收：静默安装 → 服务 Running → 静默卸载 → 配置保留断言
+﻿# HotHA 安装包验收：静默安装 → 服务 Running → 覆盖升级（配置保留 + 开机自启任务）→ 静默卸载
 # 用法（必须提权）：powershell -ExecutionPolicy Bypass -File build\e2e\e2e-installer-test.ps1 [-InstallDir 目录] [-Force] [-DryRun]
-#   -InstallDir  安装目录，缺省 %TEMP%\hotha-insttest
+#   -InstallDir  安装目录，缺省 %TEMP%\hotha insttest（目录名带空格：路径带空格才测得出命令行的引号问题）
 #   -Force       本机检测到真实 HotHA 产品/配置时仍然运行（默认拒绝，exit 2）
 #   -DryRun      只做前置检查并打印计划：不安装、不卸载、不备份、不改任何文件
 #
@@ -16,7 +16,7 @@
 #     备份目录留在 %TEMP% 下，须手工恢复到 %ProgramData%\HotHA。
 # 退出码：0 全部通过；1 有断言失败或脚本异常；2 被前置检查拒绝；3 配置目录恢复失败。
 param(
-    [string]$InstallDir = (Join-Path $env:TEMP 'hotha-insttest'),
+    [string]$InstallDir = (Join-Path $env:TEMP 'hotha insttest'),
     [switch]$Force,
     [switch]$DryRun
 )
@@ -177,9 +177,12 @@ try {
     Check '防火墙规则 HotHA-Heartbeat/Transfer 已放行' ($fw -match 'HotHA-Heartbeat' -and $fw -match 'HotHA-Transfer')
 
     # 4) 升级保护预演：写入配置 → 重装（覆盖升级）→ 配置保留
+    #    覆盖升级顺带选上「开机自动运行管理控制台」任务（/MERGETASKS= 在默认勾选之外追加）。安装目录带空格时
+    #    schtasks 才会暴露 /TR 的引号问题：任务要真的建成，动作是带引号的完整程序路径 + --tray
+    #    （路径没包住时任务照样建得出来，但程序会被拆成空格前的那半截）
     New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
     Set-Content "$cfgDir\cluster.json" -Value '{"version":1,"name":"upgrade-test","marker":"KEEP-ME"}' -Encoding UTF8
-    $p2 = Start-Process -FilePath $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$InstallDir`"" -Wait -PassThru
+    $p2 = Start-Process -FilePath $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/MERGETASKS=`"guiautostart`"","/DIR=`"$InstallDir`"" -Wait -PassThru
     Check '覆盖升级退出码 0' ($p2.ExitCode -eq 0) "exit=$($p2.ExitCode)"
     Start-Sleep 3
     $svc2 = Get-Service HotHA -ErrorAction SilentlyContinue
@@ -187,6 +190,8 @@ try {
     $cfgAfter = Get-Content "$cfgDir\cluster.json" -Raw -ErrorAction SilentlyContinue
     Check '升级后配置保留（marker 存在）' ($cfgAfter -match 'KEEP-ME')
     Check '升级备份已生成（.bak-prev）' (Test-Path "$cfgDir\cluster.json.bak-prev")
+    $taskXml = (& schtasks.exe /Query /TN HotHA.GuiAutostart /XML 2>&1 | Out-String)
+    Check '开机自启任务已建成（程序 = 带引号的完整路径，参数 = --tray）' ($taskXml -match '<Command>"[^"]*\\HotHA\.Gui\.exe"</Command>' -and $taskXml -match '<Arguments>--tray</Arguments>')
 
     # 5) 静默卸载（数据默认保留）
     $uninst = Get-ChildItem "$InstallDir" -Filter 'unins*.exe' | Select-Object -First 1
@@ -197,6 +202,8 @@ try {
         Check '静默卸载退出码 0' ($p3.ExitCode -eq 0)
         Start-Sleep 2
         Check '服务已卸载' ($null -eq (Get-Service HotHA -ErrorAction SilentlyContinue))
+        & schtasks.exe /Query /TN HotHA.GuiAutostart 2>&1 | Out-Null
+        Check '卸载后开机自启任务已移除' ($LASTEXITCODE -ne 0) "exit=$LASTEXITCODE"
         Check '配置数据保留（卸载不清数据）' ((Test-Path "$cfgDir\cluster.json"))
     } else {
         Check '卸载程序存在' $false
@@ -214,6 +221,8 @@ finally {
         if ($leftover) { Start-Process -FilePath $leftover.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru | Out-Null }
         elseif (Test-Path $cli) { & $cli uninstall 2>$null | Out-Null }
     }
+    # 第 4 步建出的开机自启任务不随 CLI 卸载走（只有安装器的卸载器会删它）：失败路径上也不留在机器上
+    & schtasks.exe /Delete /F /TN HotHA.GuiAutostart 2>&1 | Out-Null
     Stop-TestAgentProcesses
     try {
         Exit-HotHaConfigSandbox $cfgDir $backupRoot $existedBefore

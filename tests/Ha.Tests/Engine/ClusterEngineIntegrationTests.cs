@@ -795,8 +795,17 @@ public class ClusterEngineIntegrationTests : IAsyncLifetime
             Assert.Equal(NodeRole.Standby, engineA.Snapshot().MyRole);
             Assert.Contains(logA.Snapshot(), e => e.Message.Contains("双主冲突")); // 走的是仲裁降级路径
 
-            // 本机重新升主（epoch 再 +1）：同 epoch + 对端名字更大 → 本机留任
-            Assert.Null(await engineA.AcceptPeerDirectedTakeoverAsync());
+            // 本机重新升主（epoch 再 +1）：同 epoch + 对端名字更大 → 本机留任。
+            // 角色翻到备节点先于让位收尾结束，收尾完成前请求升主会被按「忙」拒绝（指令未受理、没有副作用），所以只在忙的时候
+            // 等一等再请求；其它失败照旧直接让用例失败
+            string? promoteError;
+            var promoteDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(15);
+            do
+            {
+                promoteError = await engineA.AcceptPeerDirectedTakeoverAsync();
+                if (PeerCommandResult.IsBusy(promoteError)) await Task.Delay(200);
+            } while (PeerCommandResult.IsBusy(promoteError) && DateTime.UtcNow < promoteDeadline);
+            Assert.Null(promoteError);
             var epoch2 = LastLoggedEpoch(logA);
             Assert.True(epoch2 > epoch, $"重新升主后 epoch 必须更高（{epoch} → {epoch2}）");
             await using var biggerPeer = new Ha.Net.HeartbeatChannel("ZZZ-TIE-PEER", "127.0.0.1", 25397, token);

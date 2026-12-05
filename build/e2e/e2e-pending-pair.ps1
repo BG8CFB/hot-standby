@@ -51,7 +51,7 @@ function Get-Status([string]$token) {
     Invoke-PipeOp ('{"op":"status","token":"' + $token + '"}')
 }
 
-# A 初始配置：对端地址留空（向导「稍后添加对端」形态）
+# A 初始配置：对端地址留空（待配对形态）
 $cfgA = @{
     version = 1; name = 'pp-e2e'; preferPrimary = $true
     self  = @{ name = 'E2E-A'; localAddress = '127.0.0.1' }

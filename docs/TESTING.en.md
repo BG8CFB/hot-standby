@@ -6,16 +6,18 @@ This document describes how HotHA is verified — the test layers, what each cov
 
 ## Test layers
 
-| Layer | Scope | How to run | Current result (v1.4.0) |
+| Layer | Scope | How to run | Current result (v1.4.1) |
 | --- | --- | --- | --- |
 | Unit / integration tests | Contracts, configuration models and migration, control protocol, cluster engine state machine, VIP management, transfer channel, the three database adapters, file synchronization | `dotnet test tests/Ha.Tests -f net10.0-windows`, then `-f net48` (one after the other) | 1834 cases: 1816 passed / 0 failed / 18 skipped |
-| GUI smoke tests | State mapping and rendering of the WPF console's pages, dialogs, and wizards | `dotnet test tests/Ha.Gui.Tests` | 339 / 339 passed |
+| GUI smoke tests | State mapping and rendering of the WPF console's pages, dialogs, and wizards | `dotnet test tests/Ha.Gui.Tests` | 342 / 342 passed |
 | Single-host e2e | Two processes on one machine simulating a pair: kill-and-takeover, heartbeat blackout, power loss, dual-primary convergence, failback, file sync, operational commands | `build/e2e/*.ps1` | Passed |
 | Real database engines | MySQL 5.7 / 8.0 / 8.4, PostgreSQL 10 – 17, and SQL Server 2012 / 2022 in Docker or portable instances | `build/dbtest/*.ps1`, `build/e2e/e2e-db-*.ps1` | Passed |
 | Two-VM matrix | Fault injection on two Hyper-V or VMware virtual machines: install, pairing, power loss, network cut, adapter failure, full disk, rejoin and catch-up, uninstall and upgrade | `build/hyperv/*.ps1` (Hyper-V scripts; the one-off environment scripts of the VMware round are not published with the repository) | Passed |
 | Impact benchmark | Database throughput and file I/O with synchronization on versus off | `build/e2e/bench-impact.ps1` | Passed |
 
 The 18 skipped cases are opt-in tests that need a real database container (14) or a real engine (4). They do not run by default; start the containers with the `build/dbtest` scripts and trigger them separately.
+
+v1.4.1 changed only wording, comments, bundled files, and the version number — no engine or sync logic. The unit/integration and GUI smoke layers were re-run on v1.4.1 (results in the table above); the other four layers keep their v1.4.0 results and were not re-run. The v1.4.1 installer was additionally checked on a Windows Server 2016 virtual machine: a silent in-place upgrade from v1.4.0 (service, version registration, the bundled license files, the task switches of unattended installation) and a silent uninstall.
 
 ## Measured results for key scenarios
 

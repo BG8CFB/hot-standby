@@ -83,6 +83,7 @@ Ha.Agent ────────────┼─        TCP 5391 跨节点数
 - net10/net4x 分轨引用模式：net10 用 NuGet 包（EventLog/ServiceController/System.Management），net4x 用框架程序集 `<Reference>`；Npgsql 按 TFM 分版本（10.x 仅 net10；net4x 锁 8.0.8，最后一个支持 .NET Fx 的版本线）。改包版本时注意注释里的 NU1605 传递依赖下限。
 - 单文件/SelfContained/RID 属性只在 `publish-all.cmd` 按轨传入，不常驻 csproj（否则连带 net4x 轨强制 RID）。
 - 产物（2026-10 起单包化，用户决定）：**交付 = 单一 `dist/HotHA-Setup-x.y.z.exe`**（统一打包 net48 轨，一个包适配 Server 2008 R2 SP1 ~ Server 2025，目标机需 .NET Fx 4.8+，安装器内置预检与引导）；`dist/agent|gui|cli`（net10 单文件）仅开发/本机 e2e 用，不进安装器；net462 轨仍可编译（csproj 三轨保留供 Ha.Tests 覆盖 Fx 兼容层）但不再发布。
+- 随包许可证文件：安装器把仓库根的 `LICENSE`（装为 `LICENSE.txt`）与 `THIRD-PARTY-NOTICES.txt` 装进 `{app}`（[installer.iss](build/installer.iss) 的 [Files] 段）。第三方声明由 [third-party-notices.ps1](build/third-party-notices.ps1) 按 `dist/legacy48/*/*.deps.json` 与 NuGet 缓存里的 nuspec 生成，`publish-all.cmd` 收尾时以 `-Check` 核对，不一致即构建失败；依赖变更后先发布、再重新生成并提交。遇到脚本 `$LicenseTexts` 表外的许可证时它会报错，须先把该许可证的全文加进表里。
 
 ## 编码与脚本约定
 

@@ -193,7 +193,7 @@ public sealed class PendingPairEngineTests : IDisposable
         Name = "pending-test",
         PreferPrimary = true,
         Self = new NodeInfo { Name = "NODE-A", LocalAddress = "127.0.0.1", PeerAddress = "" },
-        Peer = new NodeInfo { Name = "", PeerAddress = "" }, // 向导「稍后添加对端」形态
+        Peer = new NodeInfo { Name = "", PeerAddress = "" }, // 待配对形态：对端地址与配对码都还没有
         Heartbeat = new HeartbeatConfig { IntervalMs = 300, DeadThreshold = 3, Port = hbPort },
         Vip = new VipConfig { Ip = "203.0.113.77", PrefixLength = 24 } // TEST-NET-3：不绑（PendingPair 不走主循环）
     };

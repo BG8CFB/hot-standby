@@ -24,8 +24,8 @@ using Ha.Cli;
 //   hotha selftest               本机自检（不依赖服务运行）
 //   hotha vip add|del <ip>/<len> 手工加/删虚拟 IP（测试用）
 //   hotha diag                   一键诊断包
-//   hotha tls12 [status|enable|disable]  查看/开启/撤销 TLS 1.2（Server 2008/2008 R2/Win7 的 SChannel 默认关闭，
-//                                采集端连 HTTPS / 数据库驱动 TLS 握手会失败时先跑本命令）
+//   hotha tls12 [status|enable|disable]  查看/开启/撤销 TLS 1.2（Server 2008 R2 / Win7 的 SChannel 默认关闭，
+//                                数据库加密连接与启用 SSL 的 SMTP 告警邮件握手会失败时先跑本命令）
 //   hotha rawop <json>|@文件     JSON 直传控制管道（联调/脚本用）
 // 退出码：0 成功 / 1 失败 / 2 用法错误 / 3 交互确认未通过。
 

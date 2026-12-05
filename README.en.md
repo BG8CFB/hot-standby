@@ -45,7 +45,7 @@ HotHA-Setup-x.y.z.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG /DIR="C:\Pro
 
 - Always pass `/SUPPRESSMSGBOXES`: even with `/VERYSILENT`, error boxes during install or uninstall (for example, files in use) still appear and wait forever for a click.
 - Always pass `/NORESTART`: when a restart is needed (for example, right after the bundled .NET 4.8 is installed), `/VERYSILENT` without `/NORESTART` reboots the machine immediately.
-- Optional tasks are off by default: add `/TASKS="guiautostart"` to launch the console at startup, or `/TASKS="tls12"` to enable TLS 1.2 on Win7 / 2008 R2 (comma-separate to combine).
+- Launching the console at startup and enabling TLS 1.2 are off by default; the desktop shortcut task is checked by default. Add `/MERGETASKS="guiautostart"` for the former and `/MERGETASKS="tls12"` for the latter on Win7 / 2008 R2 (comma-separate to combine). Do not use `/TASKS=` for these: it selects only the tasks you list and deselects the rest, so the desktop shortcut is no longer created.
 - Exit codes: `0` success; `1` initialization failed (unsupported OS, downgrade protection, or another failed pre-check); `5` cancelled or aborted during installation; `7` preparation failed (.NET 4.8 could not be installed, etc.); `8` rerun required after a restart.
 - Exit code 0 does not mean the service is ready (it is still 0 when the service installation fails). Deployment scripts should treat `sc query HotHA` reporting `Running` as the final acceptance check.
 - Silent uninstall: `unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`. Cluster data is kept by default; run `hotha purge-data` to delete it.
@@ -142,12 +142,13 @@ build\publish-all.cmd
 
 - The source is multi-targeted to net10.0-windows, net48, and net462. The installer packages the net48 build; `dist\agent|gui|cli` (net10 single-file) are for development and local e2e runs only and are not shipped.
 - The bundled .NET Framework 4.8 offline installer must be downloaded once by running `powershell -ExecutionPolicy Bypass -File build\get-redist.ps1` in the repository (about 116 MB). Without it, the installer falls back to directing users to the Microsoft website.
+- `THIRD-PARTY-NOTICES.txt`, the notices for the third-party components shipped in the installer, is generated from the publish output by `build\third-party-notices.ps1`. After changing dependencies, run `build\publish-all.cmd` first, then run that script and commit the regenerated file, then run `build\publish-all.cmd` again (it verifies the notices at the end and fails the build if they do not match).
 - Stop the real service (`Stop-Service HotHA`) before running `Ha.Tests`: the service's control pipe has the same name as the one the tests use and takes over the connections.
 - Test results and verification records: [Testing](docs/TESTING.en.md).
 - Language: the management console, installer, and command-line output are Simplified Chinese only. The developer notes are Chinese as well (`1.md`, `CLAUDE.md`, `AGENTS.md`); the English overview is this README, [CLAUDE.en.md](CLAUDE.en.md), and [Testing](docs/TESTING.en.md).
 
 ## License
 
-[GPL-3.0](LICENSE)
+[GPL-3.0](LICENSE). The full license text ships with the installer (`LICENSE.txt` in the install directory). This repository is the Corresponding Source of HotHA; the installer in each Release is built from the source at the matching tag.
 
-The bundled .NET Framework 4.8 offline installer is an official Microsoft redistributable. The Simplified Chinese installer language file (`build/ChineseSimplified.isl`) comes from [kira-96/Inno-Setup-Chinese-Simplified-Translation](https://github.com/kira-96/Inno-Setup-Chinese-Simplified-Translation).
+The copyright notices and full license texts of the third-party NuGet components shipped in the installer (MIT and PostgreSQL licenses) are listed in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), which is installed alongside the program. The bundled .NET Framework 4.8 offline installer is an official Microsoft redistributable. The Simplified Chinese installer language file (`build/ChineseSimplified.isl`) comes from [kira-96/Inno-Setup-Chinese-Simplified-Translation](https://github.com/kira-96/Inno-Setup-Chinese-Simplified-Translation).

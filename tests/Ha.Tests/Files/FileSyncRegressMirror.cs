@@ -454,10 +454,16 @@ public sealed class FileSyncRegressMirrorTests
         Assert.Equal("deep", h.Peer.Text(Path.Combine(h.Dest, rel.ToString(), "deep.bin")));
     }
 
+    /// <summary>跑一条 cmd 内部命令（建目录联接）并等它结束；命令失败直接让用例失败。
+    /// 不设短时限：机器负载高时起一个 cmd.exe 可能明显变慢，到点就走的话后面的断言会落在没建出来的联接上，
+    /// 报出的是不相干的错误。120 秒是兜底，正常几毫秒就结束。</summary>
     private static void RunCmd(string args)
     {
         var psi = new ProcessStartInfo("cmd.exe", "/c " + args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
         using var p = Process.Start(psi)!;
-        p.WaitForExit(10000);
+        var exited = p.WaitForExit(120_000);
+        if (!exited) { try { p.Kill(); p.WaitForExit(5000); } catch { /* 恰好已退出 */ } }
+        Assert.True(exited, $"cmd 命令 120 秒内没有结束：{args}");
+        Assert.True(p.ExitCode == 0, $"cmd 命令失败（退出码 {p.ExitCode}）：{args}");
     }
 }

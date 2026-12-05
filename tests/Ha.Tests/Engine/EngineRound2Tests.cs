@@ -122,7 +122,9 @@ public class EngineRound2Tests : IDisposable
             Assert.Equal(NodeRole.Standby, engine.Snapshot().MyRole);
             Assert.Equal(0, timeline.Count("R.Vip.Bind"));
             Assert.NotEqual("AutoFailback", engine.Snapshot().LastFailoverReason);
-            Assert.Contains("上次回切未完成", engine.Snapshot().FailbackGate);
+            // 「仍以主节点身份运行」的日志先于回切失败原因进入快照，等快照里读得到再断言
+            await WaitFor(() => engine.Snapshot().FailbackGate?.Contains("上次回切未完成") == true, TimeSpan.FromSeconds(5),
+                "快照的回切门控应说明上次回切未完成");
 
             // 再给足一次防抖重试（30s）的时间：结果一样，永远不升主、不绑 VIP
             await Task.Delay(TimeSpan.FromSeconds(33));

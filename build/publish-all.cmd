@@ -101,6 +101,10 @@ rem Built binaries must carry the version just read from Directory.Build.props -
 rem stale dist leftovers and props/version drift (audit BLD-07).
 powershell -NoProfile -Command "if ((Get-Item 'dist\legacy48\agent\Ha.Agent.exe').VersionInfo.FileVersion -notlike '%APPVER%*') { Write-Host '[ERROR] Ha.Agent.exe FileVersion mismatch: ' (Get-Item 'dist\legacy48\agent\Ha.Agent.exe').VersionInfo.FileVersion; exit 1 }"
 if errorlevel 1 goto :failver
+rem The third-party notices must list exactly the packages that ship in dist\legacy48 (MIT / PostgreSQL
+rem attribution). A stale file would make the installer leave out required notices, so drift fails the build.
+powershell -NoProfile -ExecutionPolicy Bypass -File build\third-party-notices.ps1 -Check
+if errorlevel 1 goto :failnotices
 
 echo.
 echo Release complete - ONE deliverable for all target OSes:
@@ -125,6 +129,13 @@ exit /b 1
 echo.
 echo [ERROR] Version check failed (Directory.Build.props got "%APPVER%", or binary
 echo         FileVersion does not match it).
+exit /b 1
+
+:failnotices
+echo.
+echo [ERROR] THIRD-PARTY-NOTICES.txt does not match the packages in dist\legacy48.
+echo         Run: powershell -ExecutionPolicy Bypass -File build\third-party-notices.ps1
+echo         Commit the regenerated file, then re-run publish-all.cmd.
 exit /b 1
 
 :failsetup

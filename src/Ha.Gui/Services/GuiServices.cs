@@ -83,56 +83,6 @@ public static class Zh
 }
 
 /// <summary>
-/// 开机自启（控制台最小化到托盘）：注册表 Run 键对 requireAdministrator 程序每次登录弹 UAC，不可用；
-/// 改用计划任务 ONLOGON + /RL HIGHEST + /IT（省略 /RU//RP：任务绑定当前提权用户，由任务计划服务
-/// 以完整令牌触发，免密免 UAC——提权进程注册是前置条件，GUI/安装器均满足）。
-/// 任务 /TR 带 --tray 参数：启动即最小化到托盘（见 App.OnStartup）。卸载时随安装器移除。
-/// </summary>
-public static class AutostartTask
-{
-    private const string TaskName = "HotHA.GuiAutostart";
-
-    /// <summary>任务是否已注册（事实源，非 GuiSettings 偏好）。</summary>
-    public static bool Exists() => Run("schtasks.exe", "/Query /TN " + TaskName).exit == 0;
-
-    /// <summary>注册/覆盖任务。返回 null=成功，否则错误文本。</summary>
-    public static string? Create()
-    {
-        var exe = System.Reflection.Assembly.GetExecutingAssembly().Location;
-        if (string.IsNullOrEmpty(exe)) return "无法定位程序路径";
-        var (_, _, err) = Run("schtasks.exe",
-            $"/Create /F /TN {TaskName} /TR \"\\\"{exe}\\\" --tray\" /SC ONLOGON /RL HIGHEST /IT");
-        return err is null ? null : $"计划任务创建失败（退出码 {err}）";
-    }
-
-    /// <summary>移除任务。返回 null=成功（含任务本就不存在），否则错误文本。</summary>
-    public static string? Delete()
-    {
-        var (exit, _, _) = Run("schtasks.exe", "/Delete /F /TN " + TaskName);
-        return exit is 0 or 16 ? null : "计划任务删除失败（退出码 " + exit + "）"; // 16=任务不存在，幂等通过
-    }
-
-    private static (int exit, string _, string? err) Run(string fileName, string arguments)
-    {
-        try
-        {
-            var psi = new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = fileName,
-                Arguments = arguments,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardError = true,
-            };
-            using var p = System.Diagnostics.Process.Start(psi)!;
-            p.WaitForExit(10000);
-            return (p.HasExited ? p.ExitCode : -1, "", p.HasExited && p.ExitCode != 0 ? p.ExitCode.ToString() : null);
-        }
-        catch (Exception ex) { return (-1, "", ex.Message); }
-    }
-}
-
-/// <summary>
 /// Dictionary 取值兜底：net48/net462 无 CollectionExtensions.GetValueOrDefault，且兼容层
 /// 不能加同名扩展（net10 上与系统扩展产生 CS0121 歧义），故按程序集内 helper 落地。
 /// fallback 缺省 ""：对既有调用点（行填充/插值/IsNullOrWhiteSpace）与 null 语义等价。

@@ -45,7 +45,7 @@ HotHA-Setup-x.y.z.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG /DIR="C:\Pro
 
 - `/SUPPRESSMSGBOXES` 必带：`/VERYSILENT` 仍会弹出安装 / 卸载期的错误框（如文件被占用），不带会一直挂起等待点击。
 - `/NORESTART` 必带：需要重启时（如刚装完内嵌的 .NET 4.8），不带 `/NORESTART` 的 `/VERYSILENT` 会直接重启机器。
-- 可选任务默认全不勾：开机自启控制台加 `/TASKS="guiautostart"`；Win7 / 2008 R2 自动启用 TLS 1.2 加 `/TASKS="tls12"`（可逗号并列）。
+- 开机自启控制台与启用 TLS 1.2 两项任务默认不勾，桌面快捷方式任务默认勾选。要开机自启加 `/MERGETASKS="guiautostart"`；Win7 / 2008 R2 自动启用 TLS 1.2 加 `/MERGETASKS="tls12"`（可逗号并列）。不要用 `/TASKS=` 做这两件事：它只选中列出的任务、其余全部取消，桌面快捷方式也不会再创建。
 - 退出码：`0` 成功；`1` 初始化失败（系统不支持、降级防护等预检不过）；`5` 安装中取消或中止；`7` 准备阶段失败（.NET 4.8 装不上等）；`8` 需重启后重跑。
 - 退出码 0 不代表服务已就位（服务安装失败时退出码仍为 0），部署脚本应以 `sc query HotHA` 显示 `Running` 作为最终验收。
 - 静默卸载：`unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`。集群数据默认保留；要删除数据须手动执行 `hotha purge-data`。
@@ -141,12 +141,13 @@ build\publish-all.cmd
 
 - 源码三轨多目标编译：net10.0-windows、net48、net462。安装包统一打包 net48 轨；`dist\agent|gui|cli`（net10 单文件）仅供开发与本机 e2e 使用，不进安装包。
 - 安装包内嵌的 .NET Framework 4.8 离线安装器需先在仓库执行一次 `powershell -ExecutionPolicy Bypass -File build\get-redist.ps1` 下载（约 116 MB）；未下载时编出的安装包改为「提示去微软官网下载」。
+- 随包的第三方组件声明 `THIRD-PARTY-NOTICES.txt` 由 `build\third-party-notices.ps1` 按发布产物生成；升级依赖后先运行 `build\publish-all.cmd`，再运行该脚本重新生成并提交，然后重跑 `build\publish-all.cmd`（它收尾时会核对这份声明，核对不过即构建失败）。
 - 运行 `Ha.Tests` 前先停止本机正在运行的真实服务（`Stop-Service HotHA`）：服务的控制管道与测试用例同名，会抢占连接。
 - 测试结果与验证记录见 [测试与验证](docs/TESTING.md)。
 - 语言：管理控制台、安装向导与命令行输出只有简体中文；开发笔记（`1.md`、`CLAUDE.md`、`AGENTS.md`）同为中文，英文概览见 [README.en.md](README.en.md)、[CLAUDE.en.md](CLAUDE.en.md) 与[测试与验证（英文）](docs/TESTING.en.md)。
 
 ## 许可证
 
-[GPL-3.0](LICENSE)
+[GPL-3.0](LICENSE)。许可证全文随安装包附送（安装目录下的 `LICENSE.txt`）；本仓库是 HotHA 的对应源码，Releases 里的安装包由对应标签下的源码构建。
 
-安装器内嵌的 .NET Framework 4.8 离线安装器是微软官方可再分发组件；安装器中文语言文件（`build/ChineseSimplified.isl`）来自 [kira-96/Inno-Setup-Chinese-Simplified-Translation](https://github.com/kira-96/Inno-Setup-Chinese-Simplified-Translation)。
+安装包随附的第三方 NuGet 组件（MIT 与 PostgreSQL 许可证）的版权声明与许可全文列在 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)，该文件随安装包装入安装目录。安装器内嵌的 .NET Framework 4.8 离线安装器是微软官方可再分发组件；安装器中文语言文件（`build/ChineseSimplified.isl`）来自 [kira-96/Inno-Setup-Chinese-Simplified-Translation](https://github.com/kira-96/Inno-Setup-Chinese-Simplified-Translation)。

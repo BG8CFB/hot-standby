@@ -286,7 +286,7 @@ public sealed class ClusterConfig
     /// （无回声）。0=尚未参与同步的存量配置，ConfigMigrator 会把真实配置基线化为 1。</summary>
     public long ConfigRevision { get; set; }
 
-    /// <summary>向导配对 Token（审计缺陷 C3）：仅存在于向导「导出对端配置」产生的文件中，
+    /// <summary>向导配对 Token（审计缺陷 C3）：仅存在于向导「导出对端配置文件」产生的文件中，
     /// 对端 Agent 加载时采纳为本机 Token（AdoptPairingToken）后即清空回写——保证默认部署
     /// 双机 Token 自动一致（否则各自随机生成 → HTTP 互 401、心跳 HMAC 互拒）。
     /// 常规运行中的本机 cluster.json 不携带此字段。</summary>

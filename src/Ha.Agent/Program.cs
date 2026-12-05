@@ -270,7 +270,7 @@ namespace Ha.Agent
                     : "已生成本机集群通信 Token，但配置目录不可写、未能落盘——本 Token 只在本次运行期间有效，"
                       + "服务重启后会换新，与另一台服务器的配对将失效；请检查配置目录的权限与磁盘空间。");
             if (tokenCreated)
-                log.Info("两节点配对推荐用向导「导出对端配置」（文件自动携带 Token，对端导入即配对）；"
+                log.Info("两节点配对推荐用向导「导出对端配置文件」（文件自动携带 Token，对端导入即配对）；"
                     + "或复制 token.txt 到对端同路径 / 两节点设置相同的 HOTHA_TOKEN 环境变量");
             // Token 经 provider 按请求解析（Func 重载）：备节点向导在线加入（/pair）采纳主节点 Token 后，
             // config.save 热重载即令本服务端自然切换到新 Token，无需重启服务（引擎重启亦重读）

@@ -85,12 +85,13 @@ chinesesimp.ViewReadme=查看快速上手文档(&R)
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "附加任务:"
-; 开机自启（2026-10-24 需求：托盘常驻）：默认不勾 opt-in；静默安装用 /TASKS="guiautostart" 显式开启。
+; 开机自启（2026-10-24 需求：托盘常驻）：默认不勾 opt-in；静默安装用 /MERGETASKS="guiautostart" 在默认勾选之外追加
+; （/TASKS= 是整体替换默认勾选集，带上它连桌面快捷方式也不建）。随包 README 的无人值守一节与此同口径。
 ; 计划任务 ONLOGON + /RL HIGHEST + /IT 免密免 UAC（GUI 为 requireAdministrator，Run 键方案每次登录弹 UAC 不可用）
 Name: "guiautostart"; Description: "开机自动运行管理控制台（最小化到托盘）(&A)"; GroupDescription: "附加任务:"; Flags: unchecked
 ; TLS 1.2（决策 4）：只做检测与建议，不自动改全机注册表——仅当用户显式勾选才执行
-; hotha tls12 enable（该任务只在 Win7/2008 R2 且未启用时出现）。静默安装 /TASKS=tls12 显式开启。
-Name: "tls12"; Description: "启用 TLS 1.2（Win7 / Server 2008 R2 默认未开启，影响数据库 TLS 与 HTTPS 连接）(&T)"; GroupDescription: "附加任务:"; Flags: unchecked; Check: IsTls12Needed
+; hotha tls12 enable（该任务只在 Win7/2008 R2 且未启用时出现）。静默安装用 /MERGETASKS="tls12" 追加。
+Name: "tls12"; Description: "启用 TLS 1.2（Win7 / Server 2008 R2 默认未开启，影响数据库加密连接与启用 SSL 的 SMTP 告警邮件）(&T)"; GroupDescription: "附加任务:"; Flags: unchecked; Check: IsTls12Needed
 
 [Files]
 ; 单包统一 net48 轨（framework-dependent，一个安装包适配 Server 2008 R2 SP1 ~ Server 2025 全部目标系统）：
@@ -100,10 +101,14 @@ Source: "..\dist\legacy48\cli\*"; DestDir: "{app}"; Flags: ignoreversion recurse
 Source: "..\dist\legacy48\gui\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 #ifdef HasNdp48
 ; .NET 4.8 离线包：压缩进安装包但不装进 {app}（dontcopy），缺运行时的机器在 PrepareToInstall
-; 里 ExtractTemporaryFile 解压到临时目录静默安装（决策 1；+~111MB 体积属预期）
+; 里 ExtractTemporaryFile 解压到临时目录静默安装（决策 1；+~116 MB 体积属预期）
 Source: "redist\{#RedistName}"; Flags: dontcopy
 #endif
 Source: "README.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+; 许可证随包（GPL-3.0 §4/§6：随程序给接收者一份许可证；第三方库的许可证要求保留版权声明与许可文本）。
+; 不加 skipifsourcedoesntexist：文件缺失时让编译报错，不静默缺席
+Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [InstallDelete]
 ; 安装第一步执行（官方 [InstallDelete] 文档），清理旧版遗留：
@@ -155,9 +160,11 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 [Run]
 ; 服务安装/升级不在此段（[Run] 无法检查退出码，INS-05）——移入 [Code] 的 CurStepChanged(ssPostInstall)，
 ; 失败时弹窗且不写版本登记。开机自启与 TLS 1.2 失败无碍主流程，保留在此：
-; /TR 内层引号包路径+--tray 参数（启动即最小化到托盘）；对安装时所用的管理员账户生效
-; （换账户登录请在控制台「选项」里重新勾选开机自启，随包 README 有说明）
-Filename: "{sys}\schtasks.exe"; Parameters: "/Create /F /TN HotHA.GuiAutostart /TR """"""{app}\{#MyAppExeName}"""" --tray"" /SC ONLOGON /RL HIGHEST /IT"; Flags: runhidden logoutput; Tasks: guiautostart
+; /TR 的值是任务要执行的整条命令。程序路径带空格（默认安装目录就带），路径自身的引号必须以 \" 写进命令行，
+; schtasks 才会把 "C:\Program Files\HotHA\HotHA.Gui.exe" --tray 收成一个参数（任务里 Command 带引号、Arguments 为 --tray）；
+; 用 "" 转义或把路径裸着放进外层引号，路径都会在空格处被拆开，schtasks 报「无效参数/选项」，任务建不出来。
+; 对安装时所用的管理员账户生效（换账户登录请在控制台「设置」页的「控制台」分组里重新勾选开机自启，随包 README 有说明）
+Filename: "{sys}\schtasks.exe"; Parameters: "/Create /F /TN HotHA.GuiAutostart /TR ""\""{app}\{#MyAppExeName}\"" --tray"" /SC ONLOGON /RL HIGHEST /IT"; Flags: runhidden logoutput; Tasks: guiautostart
 ; TLS 1.2 开启（决策 4：仅用户勾选 tls12 任务时执行；输出进安装日志便于核对改了哪些开关）
 Filename: "{app}\hotha.exe"; Parameters: "tls12 enable"; Flags: runhidden logoutput; Tasks: tls12
 ; C28 修复：postinstall 条目默认 runasoriginaluser——以安装器提权前的「原始用户」非提升令牌
@@ -572,7 +579,7 @@ begin
     Result := ''
   else
     Result := 'HotHA 需要 Microsoft .NET Framework 4.8 或更高版本，本安装包未内嵌其离线安装器。' + #13#10 + #13#10 +
-      '请从微软官网下载 NDP48-x86-x64-AllOS-ENU.exe 安装（约 111MB），完成后重新运行本安装程序。' + #13#10 + #13#10 +
+      '请从微软官网下载 NDP48-x86-x64-AllOS-ENU.exe 安装（约 116 MB），完成后重新运行本安装程序。' + #13#10 + #13#10 +
       '构建侧：在仓库 build\ 目录执行 powershell -File build\get-redist.ps1 下载离线包后' + #13#10 +
       '重新运行 publish-all.cmd，即可打出内嵌 .NET 4.8 的安装包。';
 end;
@@ -651,7 +658,7 @@ begin
   if IsTls12Needed() then
     Result := Result + NewLine + NewLine +
       '注意: 本机未启用 TLS 1.2（Win7 / Server 2008 R2 默认关闭）:' + NewLine +
-      '  数据库 TLS 连接与对端 HTTPS 会握手失败。建议勾选「启用 TLS 1.2」任务，' + NewLine +
+      '  数据库加密连接与启用 SSL 的 SMTP 告警邮件会握手失败。建议勾选「启用 TLS 1.2」任务，' + NewLine +
       '  或安装后在命令提示符执行 hotha tls12 enable（修改全机注册表，可用 tls12 disable 撤销）。';
   if IsSha2PatchMissing() then
     Result := Result + NewLine + NewLine +

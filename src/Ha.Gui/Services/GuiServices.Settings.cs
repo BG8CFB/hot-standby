@@ -564,7 +564,10 @@ public static class ConsoleAutostart
 
     internal static string? Enable(string exe)
     {
-        var (exit, error, exited) = Run($"/Create /F /TN {TaskName} /TR \"{ProcessCompat.QuoteArgument(exe)} --tray\" /SC ONLOGON /RL HIGHEST /IT");
+        // schtasks 按自己的规则切分命令行：/TR 的值里要带引号，只能写成 \"（"\"C:\Program Files\HotHA\HotHA.Gui.exe\" --tray"），
+        // 它才把整条命令收成一个参数，任务里 Command 是带引号的完整路径、Arguments 是 --tray。
+        // 写成 "" 或把路径裸着放进外层引号，路径都会在空格处被拆开——默认安装目录就带空格，任务建不出来
+        var (exit, error, exited) = Run($"/Create /F /TN {TaskName} /TR \"\\\"{exe}\\\" --tray\" /SC ONLOGON /RL HIGHEST /IT");
         return exited && exit == 0 ? null : Text("创建开机自启任务失败", exit, error, exited);
     }
 
